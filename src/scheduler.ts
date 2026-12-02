@@ -5,6 +5,7 @@ import {
   issueBlobUploadUrl,
   verifyUploadedObject,
 } from "./storage";
+import { normalizeMatches } from "./strength";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 
 const LEASE_TTL_SEC = 1800;
@@ -747,13 +748,22 @@ export async function completeLease(
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const winRate = Number(rep.win_rate ?? 0.5);
     const elo = rep.elo_estimate === null || rep.elo_estimate === undefined ? null : Number(rep.elo_estimate);
+    const firstSample = Array.isArray(rep.sample_games)
+      ? (rep.sample_games[0] as { opponent?: string } | undefined)
+      : undefined;
+    const matches = normalizeMatches({
+      win_rate: winRate,
+      games_played: gamesPlayed,
+      summary: rep.summary_json,
+      sample_opponent: firstSample?.opponent ?? null,
+    });
 
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE eval_results
          SET status = 'completed', node_id = ?, user_id = ?, elo_estimate = ?, win_rate = ?,
              games_played = ?, wall_sec = ?, report_key = ?, summary_json = ?,
-             sample_games_json = ?, completed_at = ?
+             sample_games_json = ?, matches_json = ?, completed_at = ?
          WHERE run_id = ? AND milestone = ?`,
       ).bind(
         lease.node_id,
@@ -765,6 +775,7 @@ export async function completeLease(
         reportArt.object_key,
         JSON.stringify(rep.summary_json ?? {}),
         JSON.stringify(rep.sample_games ?? []),
+        JSON.stringify(matches),
         nowIso,
         run.id,
         milestone,

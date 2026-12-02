@@ -7,6 +7,11 @@
   "observability": {
     "enabled": true
   },
+  // public/app.js 由 web/*.ts 生成，dev 和 deploy 时自动构建，不进 git
+  "build": {
+    "command": "npm run build:web",
+    "watch_dir": ["web", "src"]
+  },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

@@ -1,7 +1,8 @@
 import { writeAudit } from "./audit";
 import type { Identity } from "./auth";
 import { getServiceSettings, updateServiceSettings } from "./settings";
-import type { ApprovalStatus, Env, RegistrationMode } from "./types";
+import { NOTICE_KINDS } from "./types";
+import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } from "./types";
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
@@ -41,16 +42,38 @@ export async function getAdminState(env: Env) {
 export async function handleAdminSettingsPatch(
   env: Env,
   admin: Identity,
-  body: { registration_mode?: unknown; spot_check_prob?: unknown },
+  body: {
+    registration_mode?: unknown;
+    spot_check_prob?: unknown;
+    gpu_hour_rate?: unknown;
+    cost_currency?: unknown;
+    cost_basis?: unknown;
+  },
 ) {
   const mode = body.registration_mode;
   if (mode !== undefined && mode !== "approval" && mode !== "invite" && mode !== "open") {
     return Response.json({ error: "Invalid registration_mode" }, { status: 400 });
   }
+  const rate = body.gpu_hour_rate;
+  if (
+    rate !== undefined &&
+    rate !== null &&
+    (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > 10_000)
+  ) {
+    return Response.json({ error: "gpu_hour_rate must be null or a number in 0..10000" }, { status: 400 });
+  }
+  const currency = body.cost_currency;
+  if (currency !== undefined && currency !== "CNY" && currency !== "USD") {
+    return Response.json({ error: "cost_currency must be CNY or USD" }, { status: 400 });
+  }
   await updateServiceSettings(env.DB, {
     registration_mode: mode as RegistrationMode | undefined,
     spot_check_prob:
       body.spot_check_prob !== undefined ? Number(body.spot_check_prob) : undefined,
+    gpu_hour_rate: rate as number | null | undefined,
+    cost_currency: currency as CostCurrency | undefined,
+    cost_basis:
+      body.cost_basis !== undefined ? String(body.cost_basis).trim().slice(0, 200) : undefined,
   });
   await writeAudit(env.DB, admin.id, "admin.settings.update", "service_settings", "1", body);
   return Response.json(await getServiceSettings(env.DB));
@@ -223,4 +246,46 @@ export async function handleAdminNodeQuarantine(
     quarantined: quarantine,
   });
   return Response.json({ ok: true });
+}
+
+/** 公告只增不改：没有编辑和删除接口，写错了就再发一条更正。 */
+export async function handleAdminCreateNotice(
+  env: Env,
+  admin: Identity,
+  runId: string,
+  body: { kind?: unknown; body?: unknown; round?: unknown; occurred_at?: unknown },
+) {
+  const text = typeof body.body === "string" ? body.body.trim() : "";
+  if (!text || text.length > 2000) {
+    return Response.json({ error: "body must be 1..2000 characters" }, { status: 400 });
+  }
+  const kind = (body.kind ?? "note") as NoticeKind;
+  if (!NOTICE_KINDS.includes(kind)) {
+    return Response.json({ error: `kind must be one of ${NOTICE_KINDS.join(", ")}` }, { status: 400 });
+  }
+  const round = body.round === undefined || body.round === null ? null : Number(body.round);
+  if (round !== null && (!Number.isInteger(round) || round < 0)) {
+    return Response.json({ error: "round must be a non-negative integer" }, { status: 400 });
+  }
+  const nowIso = new Date().toISOString();
+  let occurredAt = nowIso;
+  if (body.occurred_at !== undefined && body.occurred_at !== null) {
+    const t = new Date(String(body.occurred_at)).getTime();
+    if (!Number.isFinite(t) || t > Date.now() + 60_000) {
+      return Response.json({ error: "occurred_at must be a past ISO timestamp" }, { status: 400 });
+    }
+    occurredAt = new Date(t).toISOString();
+  }
+  const run = await env.DB.prepare(`SELECT id FROM training_runs WHERE id = ?`).bind(runId).first();
+  if (!run) return Response.json({ error: "Run not found" }, { status: 404 });
+
+  const notice = await env.DB.prepare(
+    `INSERT INTO run_notices (run_id, kind, round, body, author_user_id, occurred_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     RETURNING id, run_id, kind, round, body, occurred_at, created_at`,
+  )
+    .bind(runId, kind, round, text, admin.id, occurredAt, nowIso)
+    .first();
+  await writeAudit(env.DB, admin.id, "admin.notice.create", "training_run", runId, { kind, round });
+  return Response.json({ notice }, { status: 201 });
 }

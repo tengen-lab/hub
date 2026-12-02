@@ -4,13 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:web": "esbuild web/app.ts --bundle --minify --format=esm --target=es2022 --sourcemap --charset=utf8 --outfile=public/app.js",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "db:migrations:local": "wrangler d1 migrations apply tengen-hub --local",
     "db:migrations:remote": "wrangler d1 migrations apply tengen-hub --remote",
     "test": "vitest run",
     "test:e2e": "node scripts/e2e_rust_worker_smoke.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",

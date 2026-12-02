@@ -334,12 +334,77 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(detail.metrics).toHaveLength(2);
     expect(detail.evals).toHaveLength(1);
     expect(detail.evals[0].win_rate).toBeCloseTo(0.75);
+    expect(detail.evals[0].matches).toEqual([
+      { anchor: "base", kind: "internal", our_budget: null, anchor_budget: null, rule: null, games: 8, wins: 6, draws: null, losses: 2, score: 0.75 },
+    ]);
+    // Rows written before migration 0002 have no matches_json and are normalised on read
+    ctx.sqlite.exec("UPDATE eval_results SET matches_json = NULL");
 
     const ovRes = await ctx.request("/api/v1/dashboard/overview");
-    const ov = (await ovRes.json()) as { leaderboard: any[] };
+    const ov = (await ovRes.json()) as { leaderboard: any[]; runs: any[]; latest_sample: any };
+    expect(ov.runs[0].ratings).toEqual([
+      expect.objectContaining({ milestone: 2, status: "completed", matches: detail.evals[0].matches }),
+    ]);
+    expect(ov.latest_sample).toMatchObject({ run_id: runId, game: "go9", record: { moves: [40, 20, 41] } });
     const spinEntry = ov.leaderboard.find((u) => u.display_name === "SpinActor");
     expect(spinEntry.evals_contributed).toBe(640);
     expect(spinEntry.games_contributed).toBe(12);
     expect(spinEntry.eval_matches_contributed).toBe(8);
+  });
+
+  it("publishes append-only run notices, prices GPU hours only when configured, and guards both", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { registration_mode: "open" } });
+    const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+    const adminKey = ((await (
+      await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "k" } })
+    ).json()) as { key: string }).key;
+    const runId = ((await (
+      await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { title: "N", game: "go9", arm: "mini" } })
+    ).json()) as { run: { id: string } }).run.id;
+    const url = `/api/v1/admin/runs/${runId}/notices`;
+
+    // Only an admin browser session may publish
+    const body = { kind: "restart", round: 3, body: "显存不够，重启了一次。" };
+    expect((await ctx.request(url, { body })).status).toBe(401);
+    expect((await ctx.request(url, { cookie: bob.cookie, body })).status).toBe(403);
+    expect((await ctx.request(url, { key: adminKey, body })).status).toBe(403);
+    const created = await ctx.request(url, { cookie: admin.cookie, body });
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as { notice: object }).notice).toMatchObject({ run_id: runId, ...body });
+
+    for (const bad of [{ body: "" }, { body: "x", kind: "boom" }, { body: "x", round: -1 }, { body: "x", occurred_at: "2999-01-01" }]) {
+      expect((await ctx.request(url, { cookie: admin.cookie, body: bad })).status).toBe(400);
+    }
+    expect((await ctx.request("/api/v1/admin/runs/run_nope/notices", { cookie: admin.cookie, body })).status).toBe(404);
+
+    const detail = async () => (await (await ctx.request(`/api/v1/runs/${runId}`)).json()) as any;
+    const overview = async () => (await (await ctx.request("/api/v1/dashboard/overview")).json()) as any;
+    expect((await detail()).notices).toHaveLength(1);
+    expect((await overview()).notices[0]).toMatchObject({ run_title: "N", author_name: "Admin" });
+
+    // No price configured -> no invented money
+    ctx.sqlite.exec("UPDATE user_profiles SET gpu_seconds = 7200 WHERE role = 'admin'");
+    expect((await overview()).summary.cost.estimated).toBeNull();
+    const price = (b: object, cookie = admin.cookie) =>
+      ctx.request("/api/v1/admin/settings", { cookie, method: "PATCH", body: b });
+    expect((await price({ gpu_hour_rate: 1.5 }, bob.cookie)).status).toBe(403);
+    expect((await price({ gpu_hour_rate: "1.5" })).status).toBe(400);
+    expect((await price({ gpu_hour_rate: 1.5, cost_currency: "CNY", cost_basis: "按量价" })).status).toBe(200);
+    const s = (await overview()).summary;
+    expect(s.cost).toEqual({ gpu_hour_rate: 1.5, currency: "CNY", basis: "按量价", estimated: 3 });
+    expect(s.registration_mode).toBe("open"); // price change leaves other settings alone
+    expect((await price({ gpu_hour_rate: null })).status).toBe(200);
+    expect((await overview()).summary.cost.estimated).toBeNull();
+  });
+
+  it("refuses every route, including signed blobs, when the signing secret is missing or weak", async () => {
+    for (const secret of ["", "too-short"]) {
+      const ctx = createTestEnv({ BETTER_AUTH_SECRET: secret });
+      for (const path of ["/", "/api/v1/dashboard/overview", "/api/v1/blobs/x?op=get&exp=9999999999&sig=00"]) {
+        await expect(ctx.request(path)).rejects.toThrow("BETTER_AUTH_SECRET");
+      }
+    }
   });
 });

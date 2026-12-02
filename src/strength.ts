@@ -1,0 +1,119 @@
+// 把各驱动格式不一的评测报告规整成“对某个对手、某档算力、某条规则的战绩”。
+// 只搬运报告里真实存在的对局数，不在这里推算 Elo；误差和可信判定由前端 strength.js 统一计算。
+
+export type AnchorKind = "external" | "internal" | "smoke" | "unknown";
+
+export interface EvalMatch {
+  anchor: string;
+  kind: AnchorKind;
+  our_budget: number | null;
+  anchor_budget: number | null;
+  rule: string | null;
+  games: number;
+  wins: number | null;
+  draws: number | null;
+  losses: number | null;
+  score: number;
+}
+
+function anchorKind(name: string): AnchorKind {
+  if (/rapfi|pikafish|katago|stockfish/i.test(name)) return "external";
+  // rust-rollout 驱动评测时双方都随机落子，只验证流程，不反映网络强弱。
+  if (name === "rust_rollout_baseline") return "smoke";
+  if (name === "unknown") return "unknown";
+  return "internal";
+}
+
+function num(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function fromRow(raw: unknown, anchor: string, budgetKey: string): EvalMatch | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  const games = num(row.games) ?? 0;
+  const wins = num(row.wins);
+  const draws = num(row.draws);
+  const losses = num(row.losses);
+  const score = num(row.score) ?? (games > 0 && wins !== null ? (wins + 0.5 * (draws ?? 0)) / games : null);
+  if (games <= 0 || score === null) return null;
+  return {
+    anchor,
+    kind: anchorKind(anchor),
+    our_budget: num(row.our_evals),
+    anchor_budget: num(row[budgetKey]),
+    rule: typeof row.rule_name === "string" ? row.rule_name : null,
+    games,
+    wins,
+    draws,
+    losses,
+    score,
+  };
+}
+
+export function normalizeMatches(args: {
+  win_rate: number | null;
+  games_played: number;
+  summary: unknown;
+  sample_opponent?: string | null;
+}): EvalMatch[] {
+  const summary = (args.summary && typeof args.summary === "object" ? args.summary : {}) as Record<
+    string,
+    unknown
+  >;
+  const out: (EvalMatch | null)[] = [];
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  for (const r of list(summary.rapfi_rows)) out.push(fromRow(r, "Rapfi", "rapfi_max_node"));
+  for (const r of list(summary.pikafish_rows)) out.push(fromRow(r, "Pikafish", "pikafish_nodes"));
+  for (const r of [...list(summary.katago_rows), ...list(summary.rows)]) {
+    const row = (r ?? {}) as Record<string, unknown>;
+    const name = String(row.opponent_label ?? row.opponent ?? "").trim();
+    if (name) out.push(fromRow(r, name, "opponent_visits"));
+  }
+  const rows = out.filter((m): m is EvalMatch => m !== null);
+  if (rows.length) return rows;
+
+  // 没有逐对手明细时退回到顶层胜率。scale 评测脚本不写顶层胜率，驱动会补 0.5 和 0 盘，这里必须丢弃。
+  if (args.games_played <= 0 || args.win_rate === null) return [];
+  const anchor = String(summary.opponent ?? args.sample_opponent ?? "unknown") || "unknown";
+  return [
+    {
+      anchor,
+      kind: anchorKind(anchor),
+      our_budget: num(summary.our_evals),
+      anchor_budget: num(summary.opponent_budget),
+      rule: typeof summary.rule === "string" ? summary.rule : null,
+      games: args.games_played,
+      wins: num(summary.wins),
+      draws: num(summary.draws),
+      losses: num(summary.losses),
+      score: args.win_rate,
+    },
+  ];
+}
+
+function parse(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 优先用完成评测时存下的结果；迁移前的旧行现算。 */
+export function matchesForRow(row: Record<string, unknown>): EvalMatch[] {
+  if (row.status !== "completed") return [];
+  const stored = parse(row.matches_json);
+  if (Array.isArray(stored)) return stored as EvalMatch[];
+  const samples = parse(row.sample_games_json);
+  const first = Array.isArray(samples) ? (samples[0] as { opponent?: string } | undefined) : undefined;
+  return normalizeMatches({
+    win_rate: num(row.win_rate),
+    games_played: num(row.games_played) ?? 0,
+    summary: parse(row.summary_json),
+    sample_opponent: first?.opponent ?? (row.sample_opponent as string | null) ?? null,
+  });
+}

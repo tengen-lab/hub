@@ -1,5 +1,6 @@
 import { writeAudit } from "./audit";
 import {
+  assertAuthSecret,
   authenticate,
   createAuth,
   createWorkerKey,
@@ -18,16 +19,32 @@ import {
 } from "./scheduler";
 import { getServiceSettings } from "./settings";
 import { sha256OfBuffer, verifyBlobSignature } from "./storage";
+import { matchesForRow } from "./strength";
 import {
   getAdminState,
   handleAdminCreateInvite,
+  handleAdminCreateNotice,
   handleAdminCreateRun,
   handleAdminNodeQuarantine,
   handleAdminPatchRun,
   handleAdminSettingsPatch,
   handleAdminUserApprove,
 } from "./admin";
-import type { Env, WorkerRole } from "./types";
+import type { Env, ServiceSettings, WorkerRole } from "./types";
+
+const SPA_ROUTES = new Set(["/", "/login", "/connect", "/games", "/nodes", "/admin"]);
+
+function estimateCost(settings: ServiceSettings, seconds: number) {
+  return {
+    gpu_hour_rate: settings.gpu_hour_rate,
+    currency: settings.cost_currency,
+    basis: settings.cost_basis,
+    estimated:
+      settings.gpu_hour_rate === null
+        ? null
+        : Math.round((seconds / 3600) * settings.gpu_hour_rate * 100) / 100,
+  };
+}
 
 async function readJson<T = Record<string, unknown>>(request: Request): Promise<T | null> {
   try {
@@ -39,7 +56,16 @@ async function readJson<T = Record<string, unknown>>(request: Request): Promise<
 
 async function getDashboardOverview(env: Env) {
   await sweepExpiredLeases(env.DB);
-  const [settings, runsRes, nodesRes, leaderboardRes, latestMetricsRes] = await Promise.all([
+  const [
+    settings,
+    runsRes,
+    nodesRes,
+    leaderboardRes,
+    latestMetricsRes,
+    evalsRes,
+    noticesRes,
+    sampleRow,
+  ] = await Promise.all([
     getServiceSettings(env.DB),
     env.DB.prepare(
       `SELECT r.*,
@@ -68,11 +94,51 @@ async function getDashboardOverview(env: Env) {
        LIMIT 30`,
     ).all(),
     env.DB.prepare(
-      `SELECT COUNT(*) AS total_users FROM user_profiles WHERE approval_status = 'approved'`,
-    ).first<{ total_users: number }>(),
+      `SELECT COUNT(CASE WHEN approval_status = 'approved' THEN 1 END) AS total_users,
+              COALESCE(SUM(gpu_seconds), 0) AS total_gpu_seconds
+       FROM user_profiles`,
+    ).first<{ total_users: number; total_gpu_seconds: number }>(),
+    env.DB.prepare(
+      `SELECT run_id, milestone, status, win_rate, elo_estimate, games_played, completed_at, matches_json,
+              CASE WHEN matches_json IS NULL THEN summary_json END AS summary_json,
+              CASE WHEN matches_json IS NULL THEN json_extract(sample_games_json, '$[0].opponent') END AS sample_opponent
+       FROM eval_results ORDER BY run_id, milestone ASC`,
+    ).all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
+              r.title AS run_title, p.display_name AS author_name
+       FROM run_notices n
+       JOIN training_runs r ON r.id = n.run_id
+       LEFT JOIN user_profiles p ON p.user_id = n.author_user_id
+       ORDER BY n.occurred_at DESC, n.id DESC LIMIT 12`,
+    ).all(),
+    env.DB.prepare(
+      `SELECT e.run_id, e.milestone, e.completed_at, r.game, r.title AS run_title,
+              json_extract(e.sample_games_json, '$[0]') AS record_json
+       FROM eval_results e JOIN training_runs r ON r.id = e.run_id
+       WHERE e.status = 'completed' AND json_array_length(e.sample_games_json) > 0
+       ORDER BY e.completed_at DESC LIMIT 1`,
+    ).first<Record<string, unknown> & { record_json: string }>(),
   ]);
 
-  const runs = runsRes.results ?? [];
+  const ratingsByRun = new Map<string, unknown[]>();
+  for (const e of evalsRes.results ?? []) {
+    const runId = String(e.run_id);
+    if (!ratingsByRun.has(runId)) ratingsByRun.set(runId, []);
+    ratingsByRun.get(runId)!.push({
+      milestone: e.milestone,
+      status: e.status,
+      completed_at: e.completed_at,
+      elo_estimate: e.elo_estimate,
+      matches: matchesForRow(e),
+    });
+  }
+  const runs: Record<string, unknown>[] = (runsRes.results ?? []).map((r) => ({
+    ...r,
+    ratings: ratingsByRun.get(String(r.id)) ?? [],
+  }));
+  const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
+  const startedAt = runs.map((r) => String(r.created_at)).sort()[0] ?? null;
   const nodes = nodesRes.results ?? [];
   const onlineNodes = nodes.filter(
     (n: Record<string, unknown>) => n.status === "online" || n.status === "idle",
@@ -102,11 +168,26 @@ async function getDashboardOverview(env: Env) {
       total_games: totalGames,
       registration_mode: settings.registration_mode,
       board_url: env.BOARD_URL || null,
+      total_gpu_seconds: gpuSeconds,
+      cost: estimateCost(settings, gpuSeconds),
+      streaming_since: startedAt,
+      server_time: new Date().toISOString(),
     },
     runs,
     nodes,
     leaderboard: leaderboardRes.results ?? [],
     games: GAME_CATALOG,
+    notices: noticesRes.results ?? [],
+    latest_sample: sampleRow
+      ? {
+          run_id: sampleRow.run_id,
+          run_title: sampleRow.run_title,
+          game: sampleRow.game,
+          milestone: sampleRow.milestone,
+          completed_at: sampleRow.completed_at,
+          record: JSON.parse(sampleRow.record_json),
+        }
+      : null,
   };
 }
 
@@ -116,7 +197,8 @@ async function getRunDetail(env: Env, runId: string) {
     .first();
   if (!run) return null;
 
-  const [metricsRes, evalsRes, shardsRes, leasesRes] = await Promise.all([
+  const [settings, metricsRes, evalsRes, shardsRes, leasesRes, noticesRes, usageRes] = await Promise.all([
+    getServiceSettings(env.DB),
     env.DB.prepare(
       `SELECT * FROM round_metrics WHERE run_id = ? ORDER BY round ASC`,
     )
@@ -154,27 +236,52 @@ async function getRunDetail(env: Env, runId: string) {
     )
       .bind(runId)
       .all(),
+    env.DB.prepare(
+      `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
+              p.display_name AS author_name
+       FROM run_notices n
+       LEFT JOIN user_profiles p ON p.user_id = n.author_user_id
+       WHERE n.run_id = ?
+       ORDER BY n.occurred_at DESC, n.id DESC LIMIT 100`,
+    )
+      .bind(runId)
+      .all(),
+    // 按租约计时，失败和超时的也算：过期租约只算到最后一次心跳。
+    env.DB.prepare(
+      `SELECT role, status, COUNT(*) AS leases,
+              SUM(MAX(0, (julianday(CASE WHEN status = 'completed' OR status = 'failed' THEN completed_at ELSE heartbeat_at END)
+                - julianday(leased_at)) * 86400.0)) AS seconds
+       FROM task_leases WHERE run_id = ?
+       GROUP BY role, status`,
+    )
+      .bind(runId)
+      .all<{ role: string; status: string; leases: number; seconds: number }>(),
   ]);
+  const usage = usageRes.results ?? [];
+  const leaseSeconds = usage.reduce((a, u) => a + Number(u.seconds ?? 0), 0);
 
   return {
     run,
     metrics: metricsRes.results ?? [],
-    evals: evalsRes.results ?? [],
+    evals: (evalsRes.results ?? []).map((e) => ({ ...e, matches: matchesForRow(e) })),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
+    notices: noticesRes.results ?? [],
+    usage: { lease_seconds: leaseSeconds, breakdown: usage, cost: estimateCost(settings, leaseSeconds) },
   };
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    assertAuthSecret(env);
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
     const origin = new URL(env.BETTER_AUTH_URL).origin;
-    const auth = createAuth(env);
 
     // Better Auth handler (email/password, OAuth, RFC 8628 Device Flow)
     if (path.startsWith("/api/auth/")) {
+      const auth = await createAuth(env);
       const response = await auth.handler(request);
       if (path === "/api/auth/device/token" && method === "POST") {
         return deviceTokenResponse(env, auth, request, response);
@@ -248,6 +355,7 @@ export default {
 
     // Authenticated endpoints (Browser session or Bearer tengen_ API key)
     if (path.startsWith("/api/v1/")) {
+      const auth = await createAuth(env);
       const authResult = await authenticate(request, env, auth);
       if (!authResult) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -459,6 +567,11 @@ export default {
           const body = await readJson(request);
           return handleAdminCreateRun(env, identity, body ?? {});
         }
+        const noticeMatch = path.match(/^\/api\/v1\/admin\/runs\/([^/]+)\/notices$/);
+        if (method === "POST" && noticeMatch) {
+          const body = await readJson(request);
+          return handleAdminCreateNotice(env, identity, decodeURIComponent(noticeMatch[1]), body ?? {});
+        }
         const patchRunMatch = path.match(/^\/api\/v1\/admin\/runs\/([^/]+)$/);
         if (method === "PATCH" && patchRunMatch) {
           const body = await readJson(request);
@@ -485,7 +598,7 @@ export default {
     }
 
     // Serve static frontend SPA (fallback to /index.html on client routes)
-    if (path === "/" || path === "/login" || path === "/connect" || path.startsWith("/runs/")) {
+    if (SPA_ROUTES.has(path) || path.startsWith("/runs/")) {
       return env.ASSETS.fetch(new Request(new URL("/index.html", origin), request));
     }
     return env.ASSETS.fetch(request);

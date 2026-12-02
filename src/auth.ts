@@ -78,10 +78,19 @@ export async function getUserProfile(
 export type Auth = ReturnType<typeof buildAuth>;
 let cached: { db: D1Database; signature: string; auth: Auth } | undefined;
 
-export function createAuth(env: Env): Auth {
+/** 密钥同时用于会话和 Blob 的 HMAC 签名；不合格时整个服务拒绝响应，而不是带着弱密钥运行。 */
+export function assertAuthSecret(env: Env): void {
   if (!env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32) {
     throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters");
   }
+}
+
+/**
+ * Better Auth 在构造时就开始异步初始化（`$context`）。Workers 不允许一个请求等待另一个已结束请求
+ * 创建的 promise，所以必须在本请求内等它完成，再放进 isolate 级缓存；否则首个请求若是静态页面，
+ * 该 isolate 之后的所有登录态接口都会 500。
+ */
+export async function createAuth(env: Env): Promise<Auth> {
   const signature = JSON.stringify([
     env.BETTER_AUTH_URL,
     env.BETTER_AUTH_SECRET,
@@ -94,7 +103,10 @@ export function createAuth(env: Env): Auth {
     env.GITHUB_CLIENT_SECRET,
   ]);
   if (cached?.db !== env.DB || cached.signature !== signature) {
-    cached = { db: env.DB, signature, auth: buildAuth(env) };
+    const auth = buildAuth(env);
+    await auth.$context;
+    cached = { db: env.DB, signature, auth };
+    return auth;
   }
   return cached.auth;
 }

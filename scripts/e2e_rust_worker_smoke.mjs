@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -76,7 +76,8 @@ async function waitForServerReady(timeoutMs = 30000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/dashboard/overview`);
+      // 首个请求特意打静态首页：曾有缺陷让这种情况下同一 isolate 的登录态接口全部 500
+      const res = await fetch(`${BASE_URL}/`);
       if (res.ok) return;
     } catch {}
     await new Promise((r) => setTimeout(r, 400));
@@ -91,22 +92,28 @@ async function main() {
   const workerCfgBob = join(persistDir, "bob-worker.json");
 
   console.log(`[e2e] Using binary=${BIN} persist=${persistDir}`);
-  await runCmd(
-    "npx",
-    [
-      "wrangler",
-      "d1",
-      "execute",
-      "tengen-hub",
-      "--local",
-      "--persist-to",
-      persistDir,
-      "--yes",
-      "--file",
-      "migrations/0001_init.sql",
-    ],
-    { cwd: HUB_DIR },
-  );
+  const migrations = readdirSync(join(HUB_DIR, "migrations"))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of migrations) {
+    await runCmd(
+      "npx",
+      [
+        "wrangler",
+        "d1",
+        "execute",
+        "tengen-hub",
+        "--local",
+        "--persist-to",
+        persistDir,
+        "--yes",
+        "--file",
+        `migrations/${file}`,
+      ],
+      { cwd: HUB_DIR },
+    );
+  }
+  console.log(`[e2e] Applied migrations: ${migrations.join(", ")}`);
 
   const server = spawn(
     "npx",
@@ -141,6 +148,8 @@ async function main() {
   try {
     await waitForServerReady();
     console.log("[e2e] wrangler dev healthy");
+    const anonymous = await jsonReq("/api/v1/me");
+    assert.equal(anonymous.status, 401, `/api/v1/me after a static first hit: ${JSON.stringify(anonymous.data)}`);
 
     const admin = await signupAndLogin("admin@tengen.local", "AdminMaster");
     assert.equal(admin.user.role, "admin");

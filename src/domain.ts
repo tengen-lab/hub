@@ -1,0 +1,78 @@
+// 领域类型：不依赖 Cloudflare 运行时，Worker 和前端（web/）共用。
+export type RegistrationMode = "approval" | "invite" | "open";
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "suspended";
+export type UserRole = "admin" | "contributor";
+export type WorkerRole = "actor" | "evaluator" | "learner";
+
+export type CostCurrency = "CNY" | "USD";
+
+export interface ServiceSettings {
+  registration_mode: RegistrationMode;
+  spot_check_prob: number;
+  /** 每 GPU 小时单价；null 表示管理员尚未设定，页面不得显示花费。 */
+  gpu_hour_rate: number | null;
+  cost_currency: CostCurrency;
+  cost_basis: string;
+  updated_at: string;
+}
+
+export const NOTICE_KINDS = [
+  "restart",
+  "preemption",
+  "opening_book",
+  "hyperparam",
+  "data",
+  "eval",
+  "note",
+] as const;
+export type NoticeKind = (typeof NOTICE_KINDS)[number];
+
+export interface UserProfile {
+  user_id: string;
+  display_name: string;
+  role: UserRole;
+  approval_status: ApprovalStatus;
+  can_learn: number;
+  invite_code_used: string | null;
+  evals_contributed: number;
+  games_contributed: number;
+  eval_matches_contributed: number;
+  gpu_seconds: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrainingRunRow {
+  id: string;
+  title: string;
+  game: string;
+  arm: string;
+  seed: number;
+  status: "active" | "paused" | "completed" | "archived";
+  priority: number;
+  current_round: number;
+  target_rounds: number;
+  evals_per_round: number;
+  evals_per_shard: number;
+  shards_per_round: number;
+  milestone_interval: number;
+  max_model_lag_rounds: number;
+  max_pending_shards: number;
+  total_evals: number;
+  total_games: number;
+  total_rows: number;
+  total_flops: number;
+  latest_actor_model_key: string | null;
+  latest_actor_model_sha256: string | null;
+  latest_actor_model_size: number | null;
+  latest_resume_key: string | null;
+  latest_resume_sha256: string | null;
+  latest_resume_size: number | null;
+  latest_meta_key: string | null;
+  latest_meta_sha256: string | null;
+  latest_meta_size: number | null;
+  config_overrides_json: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
