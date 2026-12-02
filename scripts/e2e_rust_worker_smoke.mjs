@@ -1,0 +1,267 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import assert from "node:assert/strict";
+
+const HUB_DIR = resolve(import.meta.dirname, "..");
+const TENGEN_BIN =
+  process.env.TENGEN_BIN ||
+  resolve(HUB_DIR, "..", "engine", "target", "release", "tengen");
+const WORKTREE_BIN = "/path/to/engine";
+import { existsSync } from "node:fs";
+const BIN = existsSync(TENGEN_BIN) ? TENGEN_BIN : WORKTREE_BIN;
+
+const PORT = 18787;
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+const PASSWORD = "e2e-strong-password-123";
+
+function runCmd(cmd, args, opts = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const proc = spawn(cmd, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...opts,
+    });
+    let out = "";
+    let err = "";
+    proc.stdout.on("data", (d) => (out += d.toString()));
+    proc.stderr.on("data", (d) => (err += d.toString()));
+    proc.on("close", (code) => {
+      if (code === 0) resolvePromise({ code, out, err });
+      else reject(new Error(`${cmd} ${args.join(" ")} exited ${code}\nSTDOUT:\n${out}\nSTDERR:\n${err}`));
+    });
+  });
+}
+
+async function jsonReq(path, { method, body, cookie, headers } = {}) {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: method ?? (body === undefined ? "GET" : "POST"),
+    headers: {
+      origin: BASE_URL,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(cookie ? { cookie } : {}),
+      ...(headers ?? {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = text;
+  }
+  return { status: res.status, headers: res.headers, data };
+}
+
+async function signupAndLogin(email, name) {
+  const s = await jsonReq("/api/auth/sign-up/email", {
+    body: { email, password: PASSWORD, name },
+  });
+  assert.equal(s.status, 200, `Signup ${email} failed: ${JSON.stringify(s.data)}`);
+  const l = await jsonReq("/api/auth/sign-in/email", {
+    body: { email, password: PASSWORD },
+  });
+  assert.equal(l.status, 200, `Login ${email} failed: ${JSON.stringify(l.data)}`);
+  const cookie = l.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .join("; ");
+  const me = await jsonReq("/api/v1/me", { cookie });
+  assert.equal(me.status, 200);
+  return { cookie, user: me.data.user };
+}
+
+async function waitForServerReady(timeoutMs = 30000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${BASE_URL}/api/v1/dashboard/overview`);
+      if (res.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  throw new Error(`Timed out waiting for wrangler dev at ${BASE_URL}`);
+}
+
+async function main() {
+  assert.ok(existsSync(BIN), `Missing compiled tengen binary at ${BIN}`);
+  const persistDir = mkdtempSync(join(tmpdir(), "tengen-hub-e2e-"));
+  const workerCfgAdmin = join(persistDir, "admin-worker.json");
+  const workerCfgBob = join(persistDir, "bob-worker.json");
+
+  console.log(`[e2e] Using binary=${BIN} persist=${persistDir}`);
+  await runCmd(
+    "npx",
+    [
+      "wrangler",
+      "d1",
+      "execute",
+      "tengen-hub",
+      "--local",
+      "--persist-to",
+      persistDir,
+      "--yes",
+      "--file",
+      "migrations/0001_init.sql",
+    ],
+    { cwd: HUB_DIR },
+  );
+
+  const server = spawn(
+    "npx",
+    [
+      "wrangler",
+      "dev",
+      "--local",
+      "--ip",
+      "127.0.0.1",
+      "--port",
+      String(PORT),
+      "--persist-to",
+      persistDir,
+      "--var",
+      "BETTER_AUTH_SECRET:e2e-local-secret-at-least-thirty-two-chars-long",
+      "--var",
+      `BETTER_AUTH_URL:${BASE_URL}`,
+      "--var",
+      "ADMIN_EMAIL:admin@tengen.local",
+      "--var",
+      "BOOTSTRAP_FIRST_USER_ADMIN:true",
+      "--var",
+      "REQUIRE_EMAIL_VERIFICATION:false",
+    ],
+    { cwd: HUB_DIR, stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  let serverLogs = "";
+  server.stdout.on("data", (d) => (serverLogs += d.toString()));
+  server.stderr.on("data", (d) => (serverLogs += d.toString()));
+
+  try {
+    await waitForServerReady();
+    console.log("[e2e] wrangler dev healthy");
+
+    const admin = await signupAndLogin("admin@tengen.local", "AdminMaster");
+    assert.equal(admin.user.role, "admin");
+    assert.equal(admin.user.can_learn, true);
+
+    const bob = await signupAndLogin("bob@tengen.local", "BobGPU");
+    assert.equal(bob.user.approval_status, "pending");
+
+    const approveBob = await jsonReq(`/api/v1/admin/users/${bob.user.id}/approve`, {
+      cookie: admin.cookie,
+      body: { approval_status: "approved", can_learn: false },
+    });
+    assert.equal(approveBob.status, 200);
+
+    const adminKeyRes = await jsonReq("/api/v1/account/keys", {
+      cookie: admin.cookie,
+      body: { name: "admin-learner" },
+    });
+    assert.equal(adminKeyRes.status, 201);
+    const adminKey = adminKeyRes.data.key;
+
+    const bobKeyRes = await jsonReq("/api/v1/account/keys", {
+      cookie: bob.cookie,
+      body: { name: "bob-actor-eval" },
+    });
+    assert.equal(bobKeyRes.status, 201);
+    const bobKey = bobKeyRes.data.key;
+
+    const createRun = await jsonReq("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: {
+        title: "Go9 E2E Rust Smoke",
+        game: "go9",
+        arm: "mini",
+        target_rounds: 2,
+        evals_per_round: 256,
+        evals_per_shard: 128,
+        shards_per_round: 2,
+        milestone_interval: 2,
+      },
+    });
+    assert.equal(createRun.status, 201);
+    const runId = createRun.data.run.id;
+
+    // 1. Register both CLI configs against real Hub
+    await runCmd(BIN, [
+      "--config", workerCfgAdmin,
+      "login", "--hub", BASE_URL, "--token", adminKey, "--name", "e2e-learner", "--roles", "learner",
+    ]);
+    await runCmd(BIN, [
+      "--config", workerCfgBob,
+      "login", "--hub", BASE_URL, "--token", bobKey, "--name", "e2e-actor", "--roles", "actor,evaluator",
+    ]);
+
+    // Ensure Bob CLI is rejected if requesting forbidden learner role
+    let rejected = false;
+    try {
+      await runCmd(BIN, [
+        "--config", workerCfgBob,
+        "join", "--roles", "learner", "--driver", "rust-rollout", "--once",
+      ]);
+    } catch {
+      rejected = true;
+    }
+    assert.equal(rejected, true, "Bob CLI requesting learner role must fail");
+
+    // 2. Round 0 -> 1 bootstrap on real Rust Learner
+    await runCmd(BIN, [
+      "--config", workerCfgAdmin,
+      "join", "--roles", "learner", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
+    ]);
+
+    // 3. Two Self-Play shards on contributor Rust Actor
+    for (let i = 0; i < 2; i++) {
+      await runCmd(BIN, [
+        "--config", workerCfgBob,
+        "join", "--roles", "actor", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
+      ]);
+    }
+
+    // 4. Round 1 -> 2 on Rust Learner (creates milestone=2)
+    await runCmd(BIN, [
+      "--config", workerCfgAdmin,
+      "join", "--roles", "learner", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
+    ]);
+
+    // 5. Milestone 2 evaluation on contributor Rust Evaluator
+    await runCmd(BIN, [
+      "--config", workerCfgBob,
+      "join", "--roles", "evaluator", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
+    ]);
+
+    const runDetail = await jsonReq(`/api/v1/runs/${runId}`);
+    assert.equal(runDetail.status, 200);
+    assert.equal(runDetail.data.run.current_round, 2);
+    assert.equal(runDetail.data.run.status, "completed");
+    assert.equal(runDetail.data.metrics.length, 2);
+    assert.equal(runDetail.data.evals.length, 1);
+    assert.equal(runDetail.data.evals[0].status, "completed");
+
+    const overview = await jsonReq("/api/v1/dashboard/overview");
+    assert.equal(overview.status, 200);
+    const bobBoard = overview.data.leaderboard.find((u) => u.display_name === "BobGPU");
+    assert.ok(bobBoard, "BobGPU must appear on leaderboard");
+    assert.ok(bobBoard.evals_contributed >= 256);
+    assert.ok(bobBoard.eval_matches_contributed >= 8);
+
+    console.log(
+      `[e2e] PASS: run=${runId} rounds=${runDetail.data.run.current_round}/2 ` +
+      `eval_win_rate=${runDetail.data.evals[0].win_rate} bob_evals=${bobBoard.evals_contributed}`,
+    );
+  } catch (err) {
+    console.error("[e2e] Server logs:\n" + serverLogs);
+    throw err;
+  } finally {
+    server.kill("SIGTERM");
+    rmSync(persistDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,226 @@
+import { writeAudit } from "./audit";
+import type { Identity } from "./auth";
+import { getServiceSettings, updateServiceSettings } from "./settings";
+import type { ApprovalStatus, Env, RegistrationMode } from "./types";
+
+export async function getAdminState(env: Env) {
+  const settings = await getServiceSettings(env.DB);
+  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }] =
+    await Promise.all([
+      env.DB.prepare(
+        `SELECT u.id, u.email, u.name, p.display_name, p.role, p.approval_status,
+                p.can_learn, p.invite_code_used, p.evals_contributed, p.games_contributed,
+                p.eval_matches_contributed, p.created_at
+         FROM "user" u
+         JOIN user_profiles p ON p.user_id = u.id
+         ORDER BY p.created_at DESC`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT * FROM invite_codes ORDER BY created_at DESC LIMIT 50`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT n.*, p.display_name AS owner_name
+         FROM worker_nodes n
+         JOIN user_profiles p ON p.user_id = n.user_id
+         ORDER BY n.last_seen_at DESC`,
+      ).all(),
+    ]);
+
+  return {
+    settings,
+    users,
+    invites,
+    runs,
+    nodes,
+  };
+}
+
+export async function handleAdminSettingsPatch(
+  env: Env,
+  admin: Identity,
+  body: { registration_mode?: unknown; spot_check_prob?: unknown },
+) {
+  const mode = body.registration_mode;
+  if (mode !== undefined && mode !== "approval" && mode !== "invite" && mode !== "open") {
+    return Response.json({ error: "Invalid registration_mode" }, { status: 400 });
+  }
+  await updateServiceSettings(env.DB, {
+    registration_mode: mode as RegistrationMode | undefined,
+    spot_check_prob:
+      body.spot_check_prob !== undefined ? Number(body.spot_check_prob) : undefined,
+  });
+  await writeAudit(env.DB, admin.id, "admin.settings.update", "service_settings", "1", body);
+  return Response.json(await getServiceSettings(env.DB));
+}
+
+export async function handleAdminUserApprove(
+  env: Env,
+  admin: Identity,
+  userId: string,
+  body: { approval_status?: ApprovalStatus; can_learn?: boolean },
+) {
+  const status: ApprovalStatus = body.approval_status ?? "approved";
+  if (!["pending", "approved", "rejected", "suspended"].includes(status)) {
+    return Response.json({ error: "Invalid approval_status" }, { status: 400 });
+  }
+  const canLearn = body.can_learn === undefined ? null : body.can_learn ? 1 : 0;
+  await env.DB.prepare(
+    `UPDATE user_profiles
+     SET approval_status = ?,
+         can_learn = COALESCE(?, can_learn),
+         updated_at = ?
+     WHERE user_id = ?`,
+  )
+    .bind(status, canLearn, new Date().toISOString(), userId)
+    .run();
+  await writeAudit(env.DB, admin.id, "admin.user.update", "user", userId, {
+    approval_status: status,
+    can_learn: canLearn,
+  });
+  return Response.json({ ok: true });
+}
+
+export async function handleAdminCreateInvite(
+  env: Env,
+  admin: Identity,
+  body: { note?: string; max_uses?: number; grants_learn?: boolean; code?: string },
+) {
+  const rawCode =
+    body.code?.trim() ||
+    `TG-${crypto.randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase()}`;
+  const maxUses = Math.max(1, Math.min(1000, Math.floor(Number(body.max_uses ?? 5))));
+  const grantsLearn = body.grants_learn ? 1 : 0;
+  const nowIso = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO invite_codes (code, created_by, note, grants_learn, max_uses, used_count, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?)`,
+  )
+    .bind(rawCode, admin.id, String(body.note ?? ""), grantsLearn, maxUses, nowIso)
+    .run();
+  await writeAudit(env.DB, admin.id, "admin.invite.create", "invite_code", rawCode, {
+    max_uses: maxUses,
+    grants_learn: grantsLearn,
+  });
+  return Response.json(
+    { code: rawCode, max_uses: maxUses, grants_learn: grantsLearn === 1 },
+    { status: 201 },
+  );
+}
+
+export async function handleAdminCreateRun(
+  env: Env,
+  admin: Identity,
+  body: Record<string, unknown>,
+) {
+  const game = String(body.game ?? "").trim();
+  const arm = String(body.arm ?? "").trim();
+  const title = String(body.title ?? `${game} ${arm}`).trim();
+  if (!game || !arm) {
+    return Response.json({ error: "game and arm are required" }, { status: 400 });
+  }
+  const runId = `run_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  const nowIso = new Date().toISOString();
+  const seed = Math.floor(Number(body.seed ?? 17));
+  const priority = Math.floor(Number(body.priority ?? 10));
+  const targetRounds = Math.max(1, Math.floor(Number(body.target_rounds ?? 64)));
+  const evalsPerRound = Math.max(64, Math.floor(Number(body.evals_per_round ?? 32768)));
+  const evalsPerShard = Math.max(64, Math.floor(Number(body.evals_per_shard ?? 16384)));
+  const shardsPerRound = Math.max(1, Math.floor(Number(body.shards_per_round ?? 2)));
+  const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 8)));
+  const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 4)));
+  const maxPending = Math.max(1, Math.floor(Number(body.max_pending_shards ?? 12)));
+  const overrides =
+    body.config_overrides && typeof body.config_overrides === "object"
+      ? JSON.stringify(body.config_overrides)
+      : "{}";
+
+  await env.DB.prepare(
+    `INSERT INTO training_runs (
+       id, title, game, arm, seed, status, priority,
+       current_round, target_rounds, evals_per_round, evals_per_shard,
+       shards_per_round, milestone_interval, max_model_lag_rounds, max_pending_shards,
+       config_overrides_json, created_by, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      runId,
+      title,
+      game,
+      arm,
+      seed,
+      priority,
+      targetRounds,
+      evalsPerRound,
+      evalsPerShard,
+      shardsPerRound,
+      milestoneInterval,
+      maxLag,
+      maxPending,
+      overrides,
+      admin.id,
+      nowIso,
+      nowIso,
+    )
+    .run();
+
+  await writeAudit(env.DB, admin.id, "admin.run.create", "training_run", runId, {
+    game,
+    arm,
+    target_rounds: targetRounds,
+  });
+
+  const created = await env.DB.prepare(`SELECT * FROM training_runs WHERE id = ?`)
+    .bind(runId)
+    .first();
+  return Response.json({ run: created }, { status: 201 });
+}
+
+export async function handleAdminPatchRun(
+  env: Env,
+  admin: Identity,
+  runId: string,
+  body: { status?: unknown; priority?: unknown },
+) {
+  const status =
+    body.status === undefined
+      ? null
+      : ["active", "paused", "completed", "archived"].includes(String(body.status))
+        ? String(body.status)
+        : "INVALID";
+  if (status === "INVALID") {
+    return Response.json({ error: "Invalid run status" }, { status: 400 });
+  }
+  const priority =
+    body.priority === undefined ? null : Math.floor(Number(body.priority));
+  await env.DB.prepare(
+    `UPDATE training_runs
+     SET status = COALESCE(?, status),
+         priority = COALESCE(?, priority),
+         updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(status, priority, new Date().toISOString(), runId)
+    .run();
+  await writeAudit(env.DB, admin.id, "admin.run.patch", "training_run", runId, body);
+  return Response.json({ ok: true });
+}
+
+export async function handleAdminNodeQuarantine(
+  env: Env,
+  admin: Identity,
+  nodeId: string,
+  quarantine: boolean,
+) {
+  await env.DB.prepare(
+    `UPDATE worker_nodes SET status = ?, current_run_id = NULL, current_role = NULL WHERE id = ?`,
+  )
+    .bind(quarantine ? "quarantined" : "idle", nodeId)
+    .run();
+  await writeAudit(env.DB, admin.id, "admin.node.quarantine", "worker_node", nodeId, {
+    quarantined: quarantine,
+  });
+  return Response.json({ ok: true });
+}

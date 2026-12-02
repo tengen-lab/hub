@@ -1,0 +1,442 @@
+import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
+import { apiKey } from "@better-auth/api-key";
+import { deviceAuthorization } from "better-auth/plugins";
+import { writeAudit } from "./audit";
+import {
+  getServiceSettings,
+  isAdminEmail,
+  shouldBootstrapFirstUserAdmin,
+} from "./settings";
+import type { ApprovalStatus, Env, UserProfile, UserRole, WorkerRole } from "./types";
+
+export const WORKER_CLIENT_ID = "tengen-worker";
+
+export interface Identity {
+  id: string;
+  email: string;
+  name: string;
+  profile: UserProfile;
+  allowedRoles: WorkerRole[];
+  keyId?: string;
+}
+
+export interface Throttled {
+  retryAfter: number;
+}
+
+export function rolesForProfile(
+  profile: Pick<UserProfile, "role" | "approval_status" | "can_learn">,
+  permissionsRaw?: unknown,
+): WorkerRole[] {
+  if (profile.approval_status !== "approved") return [];
+  const baseAllowed = new Set<WorkerRole>(["actor", "evaluator"]);
+  if (profile.role === "admin" || profile.can_learn === 1) {
+    baseAllowed.add("learner");
+  }
+  if (permissionsRaw === undefined) {
+    return [...baseAllowed];
+  }
+  let parsed = permissionsRaw;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const workerPerms = (parsed as Record<string, unknown>).worker;
+  if (!Array.isArray(workerPerms)) return [];
+  const out: WorkerRole[] = [];
+  for (const r of workerPerms) {
+    if ((r === "actor" || r === "evaluator" || r === "learner") && baseAllowed.has(r)) {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+export function profilePermissions(profile: Pick<UserProfile, "role" | "can_learn">): Record<string, string[]> {
+  const roles = ["actor", "evaluator"];
+  if (profile.role === "admin" || profile.can_learn === 1) {
+    roles.push("learner");
+  }
+  return { worker: roles };
+}
+
+export async function getUserProfile(
+  db: D1Database,
+  userId: string,
+): Promise<UserProfile | null> {
+  return db
+    .prepare(`SELECT * FROM user_profiles WHERE user_id = ?`)
+    .bind(userId)
+    .first<UserProfile>();
+}
+
+export type Auth = ReturnType<typeof buildAuth>;
+let cached: { db: D1Database; signature: string; auth: Auth } | undefined;
+
+export function createAuth(env: Env): Auth {
+  if (!env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32) {
+    throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters");
+  }
+  const signature = JSON.stringify([
+    env.BETTER_AUTH_URL,
+    env.BETTER_AUTH_SECRET,
+    env.REQUIRE_EMAIL_VERIFICATION,
+    env.ADMIN_EMAIL,
+    env.BOOTSTRAP_FIRST_USER_ADMIN,
+    env.GOOGLE_CLIENT_ID,
+    env.GOOGLE_CLIENT_SECRET,
+    env.GITHUB_CLIENT_ID,
+    env.GITHUB_CLIENT_SECRET,
+  ]);
+  if (cached?.db !== env.DB || cached.signature !== signature) {
+    cached = { db: env.DB, signature, auth: buildAuth(env) };
+  }
+  return cached.auth;
+}
+
+export function enabledProviders(env: Env): ("google" | "github")[] {
+  const out: ("google" | "github")[] = [];
+  if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) out.push("google");
+  if (env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET) out.push("github");
+  return out;
+}
+
+async function sendEmail(env: Env, to: string, subject: string, text: string) {
+  if (!env.RESEND_API_KEY) return;
+  const resp = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${env.RESEND_API_KEY}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      from: env.RESEND_FROM_EMAIL ?? "Tengen Hub <noreply@tengen.local>",
+      to: [to],
+      subject,
+      text,
+    }),
+  });
+  if (!resp.ok) throw new Error(`Resend HTTP ${resp.status}`);
+}
+
+async function tryValidateInvite(
+  db: D1Database,
+  codeRaw: string | null | undefined,
+): Promise<{ code: string; grants_learn: number } | null> {
+  const code = codeRaw?.trim();
+  if (!code) return null;
+  const row = await db
+    .prepare(
+      `SELECT code, grants_learn, max_uses, used_count, expires_at
+       FROM invite_codes WHERE code = ?`,
+    )
+    .bind(code)
+    .first<{
+      code: string;
+      grants_learn: number;
+      max_uses: number;
+      used_count: number;
+      expires_at: string | null;
+    }>();
+  if (!row) return null;
+  if (row.used_count >= row.max_uses) return null;
+  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null;
+  return { code: row.code, grants_learn: row.grants_learn };
+}
+
+function buildAuth(env: Env) {
+  const requireVerify = (env.REQUIRE_EMAIL_VERIFICATION ?? "false").toLowerCase() === "true";
+  const baseUrl = new URL(env.BETTER_AUTH_URL);
+
+  return betterAuth({
+    appName: "Tengen Hub",
+    baseURL: env.BETTER_AUTH_URL,
+    secret: env.BETTER_AUTH_SECRET,
+    database: env.DB,
+    trustedOrigins: [baseUrl.origin],
+    telemetry: { enabled: false },
+    emailAndPassword: {
+      enabled: true,
+      requireEmailVerification: requireVerify,
+      minPasswordLength: 8,
+      sendResetPassword: async ({ user, url }) => {
+        await sendEmail(env, user.email, "Tengen Hub Password Reset", `Reset link: ${url}`);
+      },
+    },
+    emailVerification: {
+      sendOnSignUp: requireVerify,
+      autoSignInAfterVerification: true,
+      sendVerificationEmail: async ({ user, url }) => {
+        await sendEmail(env, user.email, "Verify your Tengen Hub email", `Verify: ${url}`);
+      },
+    },
+    socialProviders: {
+      ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+        ? {
+            google: {
+              clientId: env.GOOGLE_CLIENT_ID,
+              clientSecret: env.GOOGLE_CLIENT_SECRET,
+              requireEmailVerification: true,
+            },
+          }
+        : {}),
+      ...(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
+        ? {
+            github: {
+              clientId: env.GITHUB_CLIENT_ID,
+              clientSecret: env.GITHUB_CLIENT_SECRET,
+              requireEmailVerification: true,
+            },
+          }
+        : {}),
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user, context) => {
+            const existingCount = await env.DB.prepare(
+              'SELECT COUNT(*) AS cnt FROM "user"',
+            ).first<{ cnt: number }>();
+            const isFirst = (existingCount?.cnt ?? 0) === 0;
+            const willBeAdmin =
+              isAdminEmail(env, user.email) || (isFirst && shouldBootstrapFirstUserAdmin(env));
+            if (willBeAdmin) return;
+
+            const settings = await getServiceSettings(env.DB);
+            if (settings.registration_mode === "invite") {
+              const inviteHeader =
+                context?.headers?.get("x-tengen-invite-code") ??
+                context?.request?.headers?.get("x-tengen-invite-code");
+              const validInvite = await tryValidateInvite(env.DB, inviteHeader);
+              if (!validInvite) {
+                throw new APIError("BAD_REQUEST", {
+                  code: "INVITE_REQUIRED",
+                  message: "Registration currently requires a valid invite code",
+                });
+              }
+            }
+          },
+          after: async (user, context) => {
+            const countRow = await env.DB.prepare(
+              'SELECT COUNT(*) AS cnt FROM user_profiles WHERE role = \'admin\'',
+            ).first<{ cnt: number }>();
+            const hasAdmin = (countRow?.cnt ?? 0) > 0;
+            const makeAdmin =
+              isAdminEmail(env, user.email) || (!hasAdmin && shouldBootstrapFirstUserAdmin(env));
+
+            const settings = await getServiceSettings(env.DB);
+            const inviteHeader =
+              context?.headers?.get("x-tengen-invite-code") ??
+              context?.request?.headers?.get("x-tengen-invite-code");
+            const validInvite = makeAdmin
+              ? null
+              : await tryValidateInvite(env.DB, inviteHeader);
+
+            let role: UserRole = makeAdmin ? "admin" : "contributor";
+            let approval: ApprovalStatus = "pending";
+            let canLearn = 0;
+            let inviteUsed: string | null = null;
+
+            if (makeAdmin) {
+              approval = "approved";
+              canLearn = 1;
+            } else if (validInvite) {
+              approval = "approved";
+              canLearn = validInvite.grants_learn;
+              inviteUsed = validInvite.code;
+              await env.DB.prepare(
+                `UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses`,
+              )
+                .bind(validInvite.code)
+                .run();
+            } else if (settings.registration_mode === "open") {
+              approval = "approved";
+            }
+
+            const now = new Date().toISOString();
+            await env.DB.prepare(
+              `INSERT INTO user_profiles (
+                 user_id, display_name, role, approval_status, can_learn,
+                 invite_code_used, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+              .bind(
+                user.id,
+                user.name || user.email.split("@")[0] || "Contributor",
+                role,
+                approval,
+                canLearn,
+                inviteUsed,
+                now,
+                now,
+              )
+              .run();
+
+            await writeAudit(env.DB, user.id, "user.register", "user", user.id, {
+              role,
+              approval_status: approval,
+              mode: settings.registration_mode,
+              invite_used: inviteUsed,
+            });
+          },
+        },
+      },
+    },
+    session: {
+      expiresIn: 60 * 60 * 24 * 7,
+      cookieCache: { enabled: false },
+    },
+    advanced: {
+      disableCSRFCheck: false,
+      disableOriginCheck: false,
+      ipAddress: { ipAddressHeaders: ["cf-connecting-ip"] },
+      useSecureCookies: baseUrl.protocol === "https:",
+      defaultCookieAttributes: { httpOnly: true, sameSite: "lax" },
+    },
+    plugins: [
+      deviceAuthorization({
+        verificationUri: `${baseUrl.origin}/connect`,
+        expiresIn: "10m",
+        interval: "2s",
+        validateClient: (clientId) => clientId === WORKER_CLIENT_ID,
+      }),
+      apiKey({
+        defaultPrefix: "tengen_",
+        requireName: true,
+        keyExpiration: { minExpiresIn: 1, maxExpiresIn: 365 },
+        enableSessionForAPIKeys: false,
+        rateLimit: { enabled: false },
+      }),
+    ],
+  });
+}
+
+export async function createWorkerKey(
+  auth: Auth,
+  userId: string,
+  profile: Pick<UserProfile, "role" | "can_learn">,
+  name: string,
+  expiresInDays: number | null = 365,
+) {
+  const created = await auth.api.createApiKey({
+    body: {
+      userId,
+      name,
+      permissions: profilePermissions(profile),
+      expiresIn: expiresInDays ? expiresInDays * 24 * 60 * 60 : null,
+    },
+  });
+  return {
+    id: created.id,
+    key: created.key,
+    expires_at: created.expiresAt ?? null,
+    permissions: profilePermissions(profile),
+  };
+}
+
+export async function deviceTokenResponse(
+  env: Env,
+  auth: Auth,
+  request: Request,
+  response: Response,
+): Promise<Response> {
+  if (!response.ok) return response;
+  const data = (await response.clone().json()) as { access_token?: string };
+  if (!data?.access_token) return response;
+  const ctx = await auth.$context;
+  const session = await ctx.internalAdapter.findSession(data.access_token);
+  if (!session) {
+    return Response.json({ error: "access_denied" }, { status: 403 });
+  }
+  try {
+    const profile = await getUserProfile(env.DB, session.user.id);
+    if (!profile || profile.approval_status !== "approved") {
+      return Response.json(
+        {
+          error: "access_denied",
+          error_description: "Account is awaiting administrator approval",
+        },
+        { status: 403 },
+      );
+    }
+    const key = await createWorkerKey(auth, session.user.id, profile, "Tengen Worker CLI");
+    await writeAudit(env.DB, session.user.id, "device.authorize", "apikey", key.id, {
+      ip: request.headers.get("cf-connecting-ip"),
+    });
+    return Response.json({
+      access_token: key.key,
+      token_type: "Bearer",
+      user: {
+        id: session.user.id,
+        email: session.user.email,
+        name: profile.display_name,
+      },
+    });
+  } finally {
+    await ctx.internalAdapter.deleteSession(data.access_token);
+  }
+}
+
+export async function authenticate(
+  request: Request,
+  env: Env,
+  auth: Auth,
+): Promise<Identity | Throttled | null> {
+  const authHeader = request.headers.get("authorization");
+  if (authHeader !== null) {
+    const token = authHeader.match(/^Bearer\s+(\S+)$/i)?.[1];
+    if (!token) return null;
+    const verified = await auth.api.verifyApiKey({ body: { key: token } });
+    if (!verified.valid || !verified.key) {
+      if (verified.error?.code === "RATE_LIMITED") {
+        const details = (verified.error as { details?: { tryAgainIn?: number } }).details;
+        return {
+          retryAfter: Math.max(1, Math.ceil((details?.tryAgainIn ?? 60_000) / 1000)),
+        };
+      }
+      return null;
+    }
+    const userRow = await env.DB.prepare(
+      'SELECT id, email, name FROM "user" WHERE id = ?',
+    )
+      .bind(verified.key.referenceId)
+      .first<{ id: string; email: string; name: string }>();
+    if (!userRow) return null;
+    const profile = await getUserProfile(env.DB, userRow.id);
+    if (!profile) return null;
+    return {
+      id: userRow.id,
+      email: userRow.email,
+      name: profile.display_name || userRow.name,
+      profile,
+      allowedRoles: rolesForProfile(profile, verified.key.permissions),
+      keyId: verified.key.id,
+    };
+  }
+
+  if (
+    request.method !== "GET" &&
+    request.method !== "HEAD" &&
+    request.headers.get("origin") &&
+    request.headers.get("origin") !== new URL(env.BETTER_AUTH_URL).origin
+  ) {
+    return null;
+  }
+
+  const session = await auth.api.getSession({ headers: request.headers });
+  if (!session) return null;
+  const profile = await getUserProfile(env.DB, session.user.id);
+  if (!profile) return null;
+  return {
+    id: session.user.id,
+    email: session.user.email,
+    name: profile.display_name || session.user.name,
+    profile,
+    allowedRoles: rolesForProfile(profile),
+  };
+}

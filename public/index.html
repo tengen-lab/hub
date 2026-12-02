@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>天元分布式训练中心 · Tengen Hub</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <div class="brand-title">天元分布式训练中心 <span class="badge-sub">Tengen Hub</span></div>
+        <div class="brand-sub">通用多棋种零先验自对弈 · Actor / Learner / Evaluator</div>
+      </div>
+    </div>
+    <div class="top-pulse" id="topPulse">
+      <span class="pill">在线节点 <strong id="statNodes">-</strong></span>
+      <span class="pill">实时吞吐 <strong id="statSps">-</strong> <small>evals/s</small></span>
+      <span class="pill">累计评估 <strong id="statEvals">-</strong></span>
+      <span class="pill">对局数 <strong id="statGames">-</strong></span>
+    </div>
+    <div class="top-actions">
+      <a id="boardNavLink" class="btn btn-ghost hidden" href="#" target="_blank" rel="noopener">实验记录看板 ↗</a>
+      <button id="toggleAutoPoll" class="btn btn-ghost" title="切换 5 秒自动刷新">自动刷新: 开</button>
+      <button id="authActionBtn" class="btn btn-primary">注册 / 登录</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="runs">实时训练与曲线</button>
+    <button class="tab" data-tab="workers">算力节点拓扑</button>
+    <button class="tab" data-tab="leaderboard">算力贡献榜</button>
+    <button class="tab" data-tab="connect">接入与我的节点</button>
+    <button class="tab hidden" id="adminTabBtn" data-tab="admin">管理员后台</button>
+  </nav>
+
+  <main class="container">
+    <!-- Tab 1: Live Runs -->
+    <section id="tab-runs" class="tab-panel active">
+      <div class="section-head">
+        <h2>训练任务总览</h2>
+        <div id="modeBadge" class="badge">注册模式: -</div>
+      </div>
+      <div id="runsGrid" class="runs-grid"></div>
+      <div id="runDetailBox" class="panel hidden"></div>
+    </section>
+
+    <!-- Tab 2: Cluster Workers -->
+    <section id="tab-workers" class="tab-panel">
+      <div class="section-head">
+        <h2>全网算力节点</h2>
+        <span class="muted">Actor 负责生成棋谱分片，Evaluator 旁路打天梯与外引擎，Learner 锁比例吸收分片更新权重</span>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>节点</th>
+              <th>归属者</th>
+              <th>显卡 / 硬件</th>
+              <th>允许角色</th>
+              <th>当前状态</th>
+              <th>实时速度</th>
+              <th>贡献评估量</th>
+              <th>最近心跳</th>
+            </tr>
+          </thead>
+          <tbody id="workersTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab 3: Leaderboard -->
+    <section id="tab-leaderboard" class="tab-panel">
+      <div class="section-head">
+        <h2>社区与集群贡献榜</h2>
+        <span class="muted">统计口径与任务租金一致：自对弈评估量、产谱局数、外部评测盘数、有效 GPU 时长</span>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>贡献者</th>
+              <th>身份</th>
+              <th>在线节点</th>
+              <th>自对弈评估</th>
+              <th>产谱局数</th>
+              <th>评测对局</th>
+              <th>GPU 小时</th>
+            </tr>
+          </thead>
+          <tbody id="leaderboardTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab 4: Connect & Account -->
+    <section id="tab-connect" class="tab-panel">
+      <div id="deviceApproveCard" class="panel accent-panel hidden">
+        <h3>终端设备授权 (`tengen login`)</h3>
+        <p class="muted">确认网页端输入或 URL 自带的授权码，为本地/云端 GPU 客户端签发可随时撤销的 Worker Token。</p>
+        <div class="inline-form">
+          <input id="deviceUserCodeInput" type="text" placeholder="例如 ABCD-1234" />
+          <button id="approveDeviceBtn" class="btn btn-primary">确认授权此客户端</button>
+        </div>
+        <div id="deviceApproveMsg" class="msg"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel" id="accountBox"></div>
+        <div class="panel">
+          <h3>三步接入分布式算力节点</h3>
+          <ol class="steps-list">
+            <li>在此页注册账号（按当前站点策略：管理员审批 / 邀请码 / 开放注册）。</li>
+            <li>在拥有显卡（Spin / WSL / Colab / 自备机器）的终端构建或下载 <code>tengen</code>：
+              <pre class="code-block"><code>cargo build --release -p tengen-worker
+./target/release/tengen login --hub <span id="originEcho1"></span></code></pre>
+            </li>
+            <li>按需拉取任务（支持 <code>actor</code> / <code>evaluator</code> / 仅管理员可用的 <code>learner</code>）：
+              <pre class="code-block"><code>./target/release/tengen join --roles actor,evaluator --driver pytorch --device cuda:0</code></pre>
+            </li>
+          </ol>
+          <h4>支持的通用棋规插件（纯 Rust 内核）</h4>
+          <div id="gamesCatalogList" class="chip-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Admin -->
+    <section id="tab-admin" class="tab-panel">
+      <div class="two-col">
+        <div class="panel">
+          <h3>准入策略与邀请码管理</h3>
+          <div class="form-row">
+            <label>新用户注册准入模式</label>
+            <select id="adminRegModeSelect">
+              <option value="approval">审批制（注册后需管理员通过）</option>
+              <option value="invite">邀请码制（持有效邀请码注册）</option>
+              <option value="open">开放注册（注册即自动通过）</option>
+            </select>
+            <button id="saveRegModeBtn" class="btn btn-primary">保存策略</button>
+          </div>
+          <hr class="sep" />
+          <h4>生成邀请码</h4>
+          <div class="inline-form">
+            <input id="inviteNoteInput" type="text" placeholder="备注（如 好友A / 实验室卡）" />
+            <input id="inviteMaxUsesInput" type="number" value="5" min="1" max="500" style="width:84px" />
+            <label class="chk"><input id="inviteGrantsLearn" type="checkbox" /> 授予 Learner 权限</label>
+            <button id="createInviteBtn" class="btn btn-secondary">生成邀请码</button>
+          </div>
+          <div id="inviteListBox" class="mini-list"></div>
+        </div>
+
+        <div class="panel">
+          <h3>新建训练任务</h3>
+          <div class="form-grid">
+            <label>标题 <input id="newRunTitle" type="text" placeholder="五子棋 b6c512 分布式扩训" /></label>
+            <label>棋种
+              <select id="newRunGame">
+                <option value="go9">go9（9路围棋）</option>
+                <option value="gomoku15_multirule">gomoku15_multirule（五子棋全规则）</option>
+                <option value="xiangqi">xiangqi（中国象棋）</option>
+                <option value="othello8">othello8（8x8 黑白棋）</option>
+                <option value="othello4">othello4（4x4 快速验证）</option>
+              </select>
+            </label>
+            <label>模型规格 Arm <input id="newRunArm" type="text" value="b3c128" /></label>
+            <label>总轮数 Rounds <input id="newRunRounds" type="number" value="64" min="1" /></label>
+            <label>每轮总评估 Evals/Round <input id="newRunEvalsRound" type="number" value="32768" min="64" /></label>
+            <label>每片评估 Evals/Shard <input id="newRunEvalsShard" type="number" value="16384" min="64" /></label>
+            <label>每轮吸收分片数 <input id="newRunShardsRound" type="number" value="2" min="1" /></label>
+            <label>评测间隔 Milestone Interval <input id="newRunMsInterval" type="number" value="8" min="1" /></label>
+          </div>
+          <div class="form-actions">
+            <button id="createRunBtn" class="btn btn-primary">发布训练任务</button>
+            <span id="createRunMsg" class="msg"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel table-wrap" style="margin-top:16px">
+        <h3>用户审批与角色权限管理</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>用户</th>
+              <th>邮箱</th>
+              <th>身份 / 状态</th>
+              <th>Learner 权限</th>
+              <th>累计贡献</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="adminUsersTbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Interactive Board Replay Modal -->
+  <div id="replayModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="replayTitle">对局棋谱回放</h3>
+          <div id="replayMeta" class="muted"></div>
+        </div>
+        <button id="closeReplayBtn" class="btn btn-ghost">关闭 ✕</button>
+      </div>
+      <div id="replayBoardWrap" class="board-wrap"></div>
+      <div class="replay-controls">
+        <button id="replayFirst" class="btn btn-ghost">|◀</button>
+        <button id="replayPrev" class="btn btn-ghost">◀ 上一步</button>
+        <span id="replayPlyLabel" class="mono">0 / 0</span>
+        <button id="replayNext" class="btn btn-ghost">下一步 ▶</button>
+        <button id="replayLast" class="btn btn-ghost">▶|</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

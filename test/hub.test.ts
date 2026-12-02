@@ -1,0 +1,345 @@
+import { describe, expect, it } from "vitest";
+import { createTestEnv } from "./helpers";
+import { issueBlobDownloadUrl } from "../src/storage";
+
+async function uploadToSignedUrl(
+  request: ReturnType<typeof createTestEnv>["request"],
+  signedUrl: string,
+  content: string,
+) {
+  const path = new URL(signedUrl).pathname + new URL(signedUrl).search;
+  const buf = new TextEncoder().encode(content);
+  const putRes = await request(path, {
+    method: "PUT",
+    rawBody: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+  });
+  expect(putRes.status).toBe(200);
+  return (await putRes.json()) as { object_key: string; sha256: string; size_bytes: number };
+}
+
+describe("tengen/hub control plane, registration modes & distributed scheduler", () => {
+  it("enforces admin bootstrap, 3 registration modes, invite codes, and learner RBAC", async () => {
+    const ctx = createTestEnv();
+
+    // 1. Admin auto-bootstraps
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    expect(admin.user.role).toBe("admin");
+    expect(admin.user.approval_status).toBe("approved");
+    expect(admin.user.can_learn).toBe(true);
+
+    // 2. Default mode is 'approval': new contributor starts pending and cannot mint keys
+    const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+    expect(bob.user.approval_status).toBe("pending");
+    const blockedKey = await ctx.request("/api/v1/account/keys", {
+      cookie: bob.cookie,
+      body: { name: "bob-key" },
+    });
+    expect(blockedKey.status).toBe(403);
+
+    // Admin approves Bob (actor/evaluator only, can_learn=false)
+    const appRes = await ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, {
+      cookie: admin.cookie,
+      body: { approval_status: "approved", can_learn: false },
+    });
+    expect(appRes.status).toBe(200);
+
+    const bobKeyRes = await ctx.request("/api/v1/account/keys", {
+      cookie: bob.cookie,
+      body: { name: "bob-gpu" },
+    });
+    expect(bobKeyRes.status).toBe(201);
+    const bobKey = ((await bobKeyRes.json()) as { key: string }).key;
+
+    // Bob registers node -> learner role must NOT be allowed
+    const regBob = await ctx.request("/api/v1/nodes/register", {
+      key: bobKey,
+      body: {
+        node_name: "bob-4090",
+        machine_fingerprint: "fp-bob-1",
+        roles: ["actor", "evaluator"],
+        capabilities: { gpu_name: "RTX 4090", cpu_cores: 16, python_available: true, supported_games: ["go9"] },
+      },
+    });
+    expect(regBob.status).toBe(200);
+    const bobNode = (await regBob.json()) as { node_id: string; allowed_roles: string[]; can_learn: boolean };
+    expect(bobNode.can_learn).toBe(false);
+    expect(bobNode.allowed_roles).toEqual(["actor", "evaluator"]);
+
+    // Bob trying to lease as learner gets 403
+    const forbiddenLease = await ctx.request("/api/v1/tasks/lease", {
+      key: bobKey,
+      body: { node_id: bobNode.node_id, roles: ["learner"], games: ["go9"] },
+    });
+    expect(forbiddenLease.status).toBe(403);
+
+    // 3. Switch to 'invite' mode: signup without invite rejected, signup with invite approved immediately
+    const setInv = await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { registration_mode: "invite" },
+    });
+    expect(setInv.status).toBe(200);
+
+    const failInv = await ctx.request("/api/auth/sign-up/email", {
+      body: { email: "carol@tengen.local", password: "password-1234", name: "Carol" },
+    });
+    expect(failInv.status).toBe(400);
+
+    const invRes = await ctx.request("/api/v1/admin/invites", {
+      cookie: admin.cookie,
+      body: { note: "For Carol", max_uses: 1, grants_learn: false },
+    });
+    const invCode = ((await invRes.json()) as { code: string }).code;
+
+    const carol = await ctx.signupAndLogin("carol@tengen.local", { name: "Carol", inviteCode: invCode });
+    expect(carol.user.approval_status).toBe("approved");
+
+    // 4. Switch to 'open' mode: signup auto-approved
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { registration_mode: "open" },
+    });
+    const dave = await ctx.signupAndLogin("dave@tengen.local", { name: "Dave" });
+    expect(dave.user.approval_status).toBe("approved");
+  });
+
+  it("orchestrates full Learner(r0->1) -> Actor(shards) -> Learner(r1->2) -> Evaluator(m2) + R2 SigV4 URLs", async () => {
+    const ctx = createTestEnv({
+      R2_S3_ENDPOINT: "https://account123.r2.cloudflarestorage.com",
+      R2_BUCKET_NAME: "tengen-hub-artifacts",
+      R2_ACCESS_KEY_ID: "AKIDTEST",
+      R2_SECRET_ACCESS_KEY: "SECRETTESTKEY",
+    });
+
+    // Verify SigV4 presigned URL generation does not throw and contains standard params
+    const r2Url = await issueBlobDownloadUrl(ctx.env, "http://127.0.0.1:8787", "runs/r1/m.pt");
+    expect(r2Url).toContain("X-Amz-Algorithm=AWS4-HMAC-SHA256");
+    expect(r2Url).toContain("X-Amz-Signature=");
+
+    // Now test full state machine with HMAC Blob URLs
+    ctx.env.R2_S3_ENDPOINT = undefined;
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { registration_mode: "open" },
+    });
+    const workerUser = await ctx.signupAndLogin("actor@tengen.local", { name: "SpinActor" });
+
+    // Device authorization flow -> key exchange
+    const dcRes = await ctx.request("/api/auth/device/code", {
+      body: { client_id: "tengen-worker", scope: "worker:all" },
+    });
+    expect(dcRes.status).toBe(200);
+    const dc = (await dcRes.json()) as { device_code: string; user_code: string };
+
+    const claimRes = await ctx.request(`/api/auth/device?user_code=${encodeURIComponent(dc.user_code)}`, {
+      cookie: workerUser.cookie,
+    });
+    expect(claimRes.status).toBe(200);
+
+    const approveRes = await ctx.request("/api/auth/device/approve", {
+      cookie: workerUser.cookie,
+      body: { userCode: dc.user_code },
+    });
+    expect(approveRes.status).toBe(200);
+
+    const tokRes = await ctx.request("/api/auth/device/token", {
+      body: {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: dc.device_code,
+        client_id: "tengen-worker",
+      },
+    });
+    expect(tokRes.status).toBe(200);
+    const actorKey = ((await tokRes.json()) as { access_token: string }).access_token;
+    expect(actorKey.startsWith("tengen_")).toBe(true);
+
+    // Admin creates Learner API key and Run
+    const learnKey = ((await (await ctx.request("/api/v1/account/keys", {
+      cookie: admin.cookie,
+      body: { name: "admin-learner" },
+    })).json()) as { key: string }).key;
+
+    const runRes = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: {
+        title: "Go9 Hub Test",
+        game: "go9",
+        arm: "mini",
+        target_rounds: 2,
+        evals_per_round: 640,
+        evals_per_shard: 320,
+        shards_per_round: 2,
+        milestone_interval: 2,
+      },
+    });
+    expect(runRes.status).toBe(201);
+    const runId = ((await runRes.json()) as { run: { id: string } }).run.id;
+
+    // Register Learner + Actor nodes
+    const learnerNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: learnKey,
+      body: { node_name: "a100-learner", machine_fingerprint: "fp-l", roles: ["learner"], capabilities: { gpu_name: "A100", cpu_cores: 16 } },
+    })).json()) as { node_id: string }).node_id;
+
+    const actorNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: actorKey,
+      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { gpu_name: "2080 Ti", cpu_cores: 16 } },
+    })).json()) as { node_id: string }).node_id;
+
+    // Before r=1 exists, Actor gets null lease
+    const emptyLease = await ctx.request("/api/v1/tasks/lease", {
+      key: actorKey,
+      body: { node_id: actorNodeId, roles: ["actor"], games: ["go9"] },
+    });
+    expect(((await emptyLease.json()) as { lease: unknown }).lease).toBeNull();
+
+    // Learner leases bootstrap round 0 -> 1
+    const l1Resp = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: learnKey,
+      body: { node_id: learnerNodeId, roles: ["learner"], games: ["go9"] },
+    })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
+    expect(l1Resp.lease.payload.kind).toBe("learn_round");
+    expect(l1Resp.lease.payload.from_round).toBe(0);
+    expect(l1Resp.lease.payload.target_round).toBe(1);
+
+    const a1Art = await uploadToSignedUrl(ctx.request, l1Resp.lease.payload.actor_model_upload_url, "actor_r1");
+    const r1Art = await uploadToSignedUrl(ctx.request, l1Resp.lease.payload.resume_upload_url, "resume_r1");
+    const comp1 = await ctx.request(`/api/v1/tasks/${l1Resp.lease.lease_id}/complete`, {
+      key: learnKey,
+      body: {
+        node_id: learnerNodeId,
+        report: {
+          kind: "learn_done",
+          from_round: 0,
+          new_round: 1,
+          evals_added: 640,
+          games_added: 12,
+          rows_added: 180,
+          flops_added: 1e11,
+          loss_total: 1.4,
+          loss_policy: 1.0,
+          loss_value: 0.4,
+          wall_sec: 1.2,
+          ingested_shard_ids: [],
+          rejected_shard_ids: [],
+          actor_model: a1Art,
+          resume_ckpt: r1Art,
+        },
+      },
+    });
+    expect(comp1.status).toBe(200);
+
+    // Actor generates 2 shards for model_round=1
+    for (let i = 0; i < 2; i++) {
+      const spLease = (await (await ctx.request("/api/v1/tasks/lease", {
+        key: actorKey,
+        body: { node_id: actorNodeId, roles: ["actor"], games: ["go9"] },
+      })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
+      expect(spLease.lease.payload.kind).toBe("self_play_batch");
+      const shArt = await uploadToSignedUrl(ctx.request, spLease.lease.payload.shard_upload_url, `shard_${i}`);
+      const spComp = await ctx.request(`/api/v1/tasks/${spLease.lease.lease_id}/complete`, {
+        key: actorKey,
+        body: {
+          node_id: actorNodeId,
+          report: {
+            kind: "self_play_done",
+            model_round: 1,
+            evals_spent: 320,
+            games_count: 6,
+            rows_count: 90,
+            wall_sec: 0.8,
+            signature_json: '{"game":"go9"}',
+            shard: shArt,
+          },
+        },
+      });
+      expect(spComp.status).toBe(200);
+    }
+
+    // Learner leases round 1 -> 2 (milestone_interval=2 -> expects milestone upload URLs)
+    const l2Resp = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: learnKey,
+      body: { node_id: learnerNodeId, roles: ["learner"], games: ["go9"] },
+    })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
+    expect(l2Resp.lease.payload.shards).toHaveLength(2);
+    expect(l2Resp.lease.payload.milestone_ckpt_upload_url).toBeTruthy();
+
+    const a2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.actor_model_upload_url, "actor_r2");
+    const r2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.resume_upload_url, "resume_r2");
+    const m2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.milestone_ckpt_upload_url, "ckpt_m2");
+    const shardIds = l2Resp.lease.payload.shards.map((s: any) => s.shard_id);
+
+    const comp2 = await ctx.request(`/api/v1/tasks/${l2Resp.lease.lease_id}/complete`, {
+      key: learnKey,
+      body: {
+        node_id: learnerNodeId,
+        report: {
+          kind: "learn_done",
+          from_round: 1,
+          new_round: 2,
+          evals_added: 640,
+          games_added: 12,
+          rows_added: 180,
+          flops_added: 1e11,
+          loss_total: 1.05,
+          loss_policy: 0.75,
+          loss_value: 0.3,
+          wall_sec: 1.0,
+          ingested_shard_ids: shardIds,
+          rejected_shard_ids: [],
+          actor_model: a2Art,
+          resume_ckpt: r2Art,
+          milestone_ckpt: m2Art,
+        },
+      },
+    });
+    expect(comp2.status).toBe(200);
+
+    // Evaluator claims milestone 2 and completes with sample game
+    const evLease = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: actorKey,
+      body: { node_id: actorNodeId, roles: ["evaluator"], games: ["go9"] },
+    })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
+    expect(evLease.lease.payload.kind).toBe("eval_milestone");
+    expect(evLease.lease.payload.milestone).toBe(2);
+
+    const repArt = await uploadToSignedUrl(ctx.request, evLease.lease.payload.report_upload_url, '{"win_rate":0.75}');
+    const evComp = await ctx.request(`/api/v1/tasks/${evLease.lease.lease_id}/complete`, {
+      key: actorKey,
+      body: {
+        node_id: actorNodeId,
+        report: {
+          kind: "eval_done",
+          milestone: 2,
+          elo_estimate: 190.9,
+          win_rate: 0.75,
+          games_played: 8,
+          wall_sec: 0.5,
+          summary_json: { wins: 6, losses: 2 },
+          sample_games: [{ game_id: "g1", opponent: "base", rule: "tromp_taylor", result: "win", tengen_color: "black", moves: [40, 20, 41], moves_uci: ["E5", "C3", "F5"] }],
+          report: repArt,
+        },
+      },
+    });
+    expect(evComp.status).toBe(200);
+
+    // Dashboard & run detail reflect completed run, metrics, eval, and leaderboard!
+    const detailRes = await ctx.request(`/api/v1/runs/${runId}`);
+    const detail = (await detailRes.json()) as { run: any; metrics: any[]; evals: any[] };
+    expect(detail.run.current_round).toBe(2);
+    expect(detail.run.status).toBe("completed");
+    expect(detail.metrics).toHaveLength(2);
+    expect(detail.evals).toHaveLength(1);
+    expect(detail.evals[0].win_rate).toBeCloseTo(0.75);
+
+    const ovRes = await ctx.request("/api/v1/dashboard/overview");
+    const ov = (await ovRes.json()) as { leaderboard: any[] };
+    const spinEntry = ov.leaderboard.find((u) => u.display_name === "SpinActor");
+    expect(spinEntry.evals_contributed).toBe(640);
+    expect(spinEntry.games_contributed).toBe(12);
+    expect(spinEntry.eval_matches_contributed).toBe(8);
+  });
+});

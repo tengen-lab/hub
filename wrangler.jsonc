@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tengen-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-09",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none"
+  },
+  "vars": {
+    "BETTER_AUTH_URL": "http://127.0.0.1:8787",
+    "ADMIN_EMAIL": "admin@tengen.local",
+    "BOOTSTRAP_FIRST_USER_ADMIN": "true",
+    "REQUIRE_EMAIL_VERIFICATION": "false",
+    "BOARD_URL": "",
+    "DEFAULT_REGISTRATION_MODE": "approval"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tengen-hub",
+      "database_id": "00000000-0000-0000-0000-000000000001"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACT_BUCKET",
+      "bucket_name": "tengen-hub-artifacts"
+    }
+  ]
+}
