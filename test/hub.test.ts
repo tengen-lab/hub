@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTestEnv } from "./helpers";
 import { issueBlobDownloadUrl } from "../src/storage";
 
@@ -338,7 +338,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       { anchor: "base", kind: "internal", our_budget: null, anchor_budget: null, rule: null, games: 8, wins: 6, draws: null, losses: 2, score: 0.75 },
     ]);
     // Rows written before migration 0002 have no matches_json and are normalised on read
-    ctx.sqlite.exec("UPDATE eval_results SET matches_json = NULL");
+    await ctx.env.DB.exec("UPDATE eval_results SET matches_json = NULL");
 
     const ovRes = await ctx.request("/api/v1/dashboard/overview");
     const ov = (await ovRes.json()) as { leaderboard: any[]; runs: any[]; latest_sample: any };
@@ -385,7 +385,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect((await overview()).notices[0]).toMatchObject({ run_title: "N", author_name: "Admin" });
 
     // No price configured -> no invented money
-    ctx.sqlite.exec("UPDATE user_profiles SET gpu_seconds = 7200 WHERE role = 'admin'");
+    await ctx.env.DB.exec("UPDATE user_profiles SET gpu_seconds = 7200 WHERE role = 'admin'");
     expect((await overview()).summary.cost.estimated).toBeNull();
     const price = (b: object, cookie = admin.cookie) =>
       ctx.request("/api/v1/admin/settings", { cookie, method: "PATCH", body: b });
@@ -399,12 +399,122 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect((await overview()).summary.cost.estimated).toBeNull();
   });
 
-  it("refuses every route, including signed blobs, when the signing secret is missing or weak", async () => {
+  it("refuses every API route, including signed blobs, when the signing secret is missing or weak", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const secret of ["", "too-short"]) {
       const ctx = createTestEnv({ BETTER_AUTH_SECRET: secret });
-      for (const path of ["/", "/api/v1/dashboard/overview", "/api/v1/blobs/x?op=get&exp=9999999999&sig=00"]) {
-        await expect(ctx.request(path)).rejects.toThrow("BETTER_AUTH_SECRET");
+      for (const path of ["/api/v1/dashboard/overview", "/api/v1/blobs/x?op=get&exp=9999999999&sig=00"]) {
+        const res = await ctx.request(path);
+        expect(res.status).toBe(500);
+        expect(await res.json()).toEqual({ error: "internal_error" });
       }
+    }
+    log.mockRestore();
+  });
+
+  it("keeps unknown and malformed routes on the same status codes", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local");
+    const status = async (path: string, opts = {}) => (await ctx.request(path, opts)).status;
+    expect(await status("/api/v1/nope")).toBe(401);
+    expect(await status("/api/v1/nope", { cookie: admin.cookie })).toBe(404);
+    expect(await status("/api/v1/admin/nope", { cookie: admin.cookie })).toBe(404);
+    expect(await status("/api/v1/runs/")).toBe(400);
+    expect(await status("/api/v1/runs/a%2Fb")).toBe(400);
+    expect(await status("/api/v1/runs/run_nope")).toBe(404);
+    expect(await status("/api/v1/blobs/a/b.pt", { method: "POST" })).toBe(405);
+    expect(await status("/api/v1/blobs/a/b.pt?op=get&exp=1&sig=00")).toBe(403);
+  });
+
+  it("disables first-user bootstrap when configured and verifies email + password reset via Resend", async () => {
+    const sent: Array<{ to: string[]; from: string; subject: string; text: string }> = [];
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url === "https://api.resend.com/emails") {
+        sent.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(JSON.stringify({ id: `email_${sent.length}` }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return origFetch(input, init);
+    });
+
+    try {
+      const ctx = createTestEnv({
+        ADMIN_EMAIL: "admin@example.com",
+        BOOTSTRAP_FIRST_USER_ADMIN: "false",
+        REQUIRE_EMAIL_VERIFICATION: "true",
+        RESEND_API_KEY: "re_test_key",
+        GITHUB_CLIENT_ID: "gh_id",
+        GITHUB_CLIENT_SECRET: "gh_secret",
+      });
+
+      const metaRes = await ctx.request("/api/v1/auth-meta");
+      expect(metaRes.status).toBe(200);
+      expect(await metaRes.json()).toEqual({
+        registration_mode: "approval",
+        providers: ["github"],
+        bootstrap_pending: false,
+        email_verification_required: true,
+      });
+
+      // Random first user must NOT become admin when BOOTSTRAP_FIRST_USER_ADMIN is false
+      const firstSignup = await ctx.request("/api/auth/sign-up/email", {
+        body: { email: "alice@example.com", password: "password-1234", name: "Alice" },
+      });
+      expect(firstSignup.status).toBe(200);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].from).toBe("Tengen Hub <noreply@notifications.atoma.one>");
+      expect(sent[0].to).toEqual(["alice@example.com"]);
+
+      // Unverified login is rejected before email verification
+      const unverifiedLogin = await ctx.request("/api/auth/sign-in/email", {
+        body: { email: "alice@example.com", password: "password-1234" },
+      });
+      expect(unverifiedLogin.status).toBe(403);
+
+      // Visiting verification URL from Resend payload verifies email
+      const verifyMatch = sent[0].text.match(/https?:\/\/[^\s]+/);
+      expect(verifyMatch).not.toBeNull();
+      const verifyUrl = new URL(verifyMatch![0]);
+      const verifyRes = await ctx.request(verifyUrl.pathname + verifyUrl.search, { method: "GET" });
+      expect([200, 302]).toContain(verifyRes.status);
+
+      const aliceLogin = await ctx.request("/api/auth/sign-in/email", {
+        body: { email: "alice@example.com", password: "password-1234" },
+      });
+      expect(aliceLogin.status).toBe(200);
+      const aliceCookie = aliceLogin.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const aliceMe = (await (await ctx.request("/api/v1/me", { cookie: aliceCookie })).json()) as any;
+      expect(aliceMe.user.role).toBe("contributor");
+      expect(aliceMe.user.approval_status).toBe("pending");
+
+      // Password reset sends a Resend email cleanly
+      const resetReq = await ctx.request("/api/auth/request-password-reset", {
+        body: { email: "alice@example.com", redirectTo: "http://127.0.0.1:8787/connect" },
+      });
+      expect(resetReq.status).toBe(200);
+      expect(sent).toHaveLength(2);
+      expect(sent[1].subject).toContain("重置");
+
+      // Configured ADMIN_EMAIL still auto-promotes to admin
+      await ctx.request("/api/auth/sign-up/email", {
+        body: { email: "admin@example.com", password: "password-1234", name: "Owner" },
+      });
+      const adminVerifyUrl = new URL(sent[2].text.match(/https?:\/\/[^\s]+/)![0]);
+      await ctx.request(adminVerifyUrl.pathname + adminVerifyUrl.search, { method: "GET" });
+      const adminLogin = await ctx.request("/api/auth/sign-in/email", {
+        body: { email: "admin@example.com", password: "password-1234" },
+      });
+      expect(adminLogin.status).toBe(200);
+      const adminCookie = adminLogin.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const adminMe = (await (await ctx.request("/api/v1/me", { cookie: adminCookie })).json()) as any;
+      expect(adminMe.user.role).toBe("admin");
+      expect(adminMe.user.approval_status).toBe("approved");
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

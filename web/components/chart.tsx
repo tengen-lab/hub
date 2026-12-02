@@ -1,0 +1,330 @@
+// 手写 SVG 曲线：细网格、误差棒、十字准线读数、键盘左右移动。
+import { type KeyboardEvent, type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { cnText } from "../format";
+
+export interface ChartPoint {
+  x: number;
+  y: number | null;
+  lo?: number | null;
+  hi?: number | null;
+  /** 空心：读数不可信 */
+  open?: boolean;
+}
+export interface ChartSeries {
+  cls: string;
+  points: ChartPoint[];
+  /** 平滑时垫在下面的原始曲线 */
+  faint?: ChartPoint[];
+  dots?: boolean;
+  bars?: boolean;
+}
+export interface TipRow {
+  cls?: string;
+  value: string;
+  name: string;
+}
+export interface ChartSpec {
+  label: string;
+  empty: string;
+  xFmt(v: number): string;
+  yFmt(v: number): string;
+  /** 横轴是整数（轮次、次数），刻度不取小数 */
+  xInt?: boolean;
+  yLog?: boolean;
+  yMin?: number;
+  yMax?: number;
+  series: ChartSeries[];
+  refLine?: { y: number; text: string };
+  marks?: { x: number; kind: "seal" | "ring" }[];
+  notes?: { x: number; text: string }[];
+  tip(x: number): TipRow[];
+  tipTitle(x: number): string;
+}
+
+const PAD = { l: 54, r: 18, t: 20, b: 30 };
+
+function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
+  const step0 = Math.max((hi - lo || 1) / count, minStep);
+  const mag = 10 ** Math.floor(Math.log10(step0));
+  const step =
+    (minStep ? [1, 2, 5, 10] : [1, 2, 2.5, 5, 10]).map((m) => m * mag).find((s) => s >= step0) ?? 10 * mag;
+  const out: number[] = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-6; v += step)
+    out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+  return out;
+}
+
+function logTicks(lo: number, hi: number) {
+  const all: number[] = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++)
+    for (const m of [1, 2, 5]) all.push(m * 10 ** e);
+  const inside = all.filter((v) => v >= lo * 0.999 && v <= hi * 1.001);
+  if (inside.length >= 2) return inside.length > 6 ? inside.filter((_, i) => i % 2 === 0) : inside;
+  return niceTicks(lo, hi, 4).filter((v) => v > 0);
+}
+
+export function ema(values: number[], alpha: number): (number | null)[] {
+  let s: number | null = null;
+  return values.map((v) => {
+    if (!Number.isFinite(v)) return null;
+    s = s === null ? v : alpha * s + (1 - alpha) * v;
+    return s;
+  });
+}
+
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+function layout(spec: ChartSpec, w: number, h: number) {
+  const drawn = spec.series.flatMap((s) => s.points.filter((p) => finite(p.y)));
+  if (!drawn.length) return null;
+  const xs = [...new Set(drawn.map((p) => p.x))].sort((a, b) => a - b);
+  let x0 = xs[0];
+  let x1 = xs[xs.length - 1];
+  if (x0 === x1) {
+    x0 -= 0.5;
+    x1 += 0.5;
+  }
+  const ys = spec.series
+    .flatMap((s) => [...s.points, ...(s.faint ?? [])].flatMap((p) => [p.y, p.lo, p.hi]))
+    .filter(finite);
+  const log = Boolean(spec.yLog) && Math.min(...ys) > 0;
+  const refs = spec.refLine ? [spec.refLine.y] : [];
+  let y0 = spec.yMin ?? Math.min(...ys, ...refs);
+  let y1 = spec.yMax ?? Math.max(...ys, ...refs);
+  if (log) {
+    y0 = Math.min(...ys) * 0.94;
+    y1 = Math.max(...ys) * 1.06;
+  } else {
+    const pad = (y1 - y0 || Math.abs(y1) || 1) * 0.08;
+    if (spec.yMin === undefined) y0 -= pad;
+    if (spec.yMax === undefined) y1 += pad;
+  }
+  const f = log ? Math.log10 : (v: number) => v;
+  const bottom = h - PAD.b;
+  const X = (v: number) => PAD.l + ((v - x0) / (x1 - x0)) * (w - PAD.l - PAD.r);
+  const Y = (v: number) => {
+    const y = bottom - ((f(v) - f(y0)) / (f(y1) - f(y0))) * (bottom - PAD.t);
+    return Math.max(PAD.t, Math.min(bottom, y));
+  };
+  return {
+    xs,
+    X,
+    Y,
+    bottom,
+    yTicks: log ? logTicks(y0, y1) : niceTicks(y0, y1, 4),
+    xTicks: niceTicks(x0, x1, w < 420 ? 3 : 5, spec.xInt ? 1 : 0),
+    refVisible: spec.refLine !== undefined && spec.refLine.y >= y0 && spec.refLine.y <= y1,
+    notes: (spec.notes ?? []).filter((n) => n.x >= x0 && n.x <= x1),
+  };
+}
+type Layout = NonNullable<ReturnType<typeof layout>>;
+
+function pathOf(points: ChartPoint[], { X, Y }: Layout) {
+  let d = "";
+  let pen = false;
+  for (const p of points) {
+    if (!finite(p.y)) {
+      pen = false;
+      continue;
+    }
+    d += `${pen ? "L" : "M"}${X(p.x).toFixed(1)} ${Y(p.y).toFixed(1)}`;
+    pen = true;
+  }
+  return d;
+}
+
+function Series({ s, g, w }: { s: ChartSeries; g: Layout; w: number }) {
+  const { X, Y, bottom, xs } = g;
+  if (s.bars) {
+    const bw = Math.max(1.5, Math.min(14, ((w - PAD.l - PAD.r) / Math.max(1, xs.length)) * 0.6));
+    return s.points.map((p) =>
+      p.y ? (
+        <rect
+          key={p.x}
+          className={`c-bar ${s.cls}`}
+          x={X(p.x) - bw / 2}
+          width={bw}
+          y={Y(p.y)}
+          height={bottom - Y(p.y)}
+        />
+      ) : null,
+    );
+  }
+  return (
+    <>
+      {s.faint && <path className={`c-faint ${s.cls}`} d={pathOf(s.faint, g)} />}
+      {s.points.map((p) =>
+        finite(p.lo) && finite(p.hi) && p.y !== null ? (
+          <path
+            key={p.x}
+            className={`c-err ${s.cls}`}
+            d={`M${X(p.x)} ${Y(p.lo)}V${Y(p.hi)}M${X(p.x) - 3} ${Y(p.lo)}h6M${X(p.x) - 3} ${Y(p.hi)}h6`}
+          />
+        ) : null,
+      )}
+      <path className={`c-line ${s.cls}`} d={pathOf(s.points, g)} />
+      {(s.dots || s.points.length < 3) &&
+        s.points.map((p) =>
+          finite(p.y) ? (
+            <circle
+              key={p.x}
+              className={`c-dot ${s.cls}${p.open ? " open" : ""}`}
+              cx={X(p.x)}
+              cy={Y(p.y)}
+              r={3.6}
+            />
+          ) : null,
+        )}
+    </>
+  );
+}
+
+export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec; height?: number }) {
+  const host = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  const [w, setW] = useState(0);
+  // 记住读数的横坐标而不是序号：新数据到来时读者看的还是同一个点
+  const [at, setAt] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    const el = host.current!;
+    const measure = () => setW(Math.max(280, Math.round(el.clientWidth)));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const g = useMemo(() => (w ? layout(spec, w, height) : null), [spec, w, height]);
+  const x = g && at !== null && g.xs.includes(at) ? at : null;
+
+  useLayoutEffect(() => {
+    const el = tip.current;
+    if (!el || !g || x === null) return;
+    const px = g.X(x);
+    const tw = el.offsetWidth;
+    el.style.left = `${Math.max(0, Math.min(w - tw, px + 14 + tw > w ? px - tw - 14 : px + 14))}px`;
+  });
+
+  if (!g)
+    return (
+      <div className="chart" id={id} ref={host}>
+        {w > 0 && (
+          <div className="chart-empty" style={{ height }}>
+            <p>{spec.empty}</p>
+          </div>
+        )}
+      </div>
+    );
+
+  const move = (ev: PointerEvent) => {
+    const px = ev.clientX - host.current!.getBoundingClientRect().left;
+    setAt(g.xs.reduce((best, v) => (Math.abs(g.X(v) - px) < Math.abs(g.X(best) - px) ? v : best)));
+  };
+  const key = (ev: KeyboardEvent) => {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    ev.preventDefault();
+    const i = x === null ? g.xs.length : g.xs.indexOf(x);
+    setAt(g.xs[Math.max(0, Math.min(g.xs.length - 1, i + (ev.key === "ArrowLeft" ? -1 : 1)))]);
+  };
+
+  return (
+    <div className="chart" id={id} ref={host} onPointerMove={move} onPointerLeave={() => setAt(null)}>
+      <svg
+        width={w}
+        height={height}
+        viewBox={`0 0 ${w} ${height}`}
+        tabIndex={0}
+        role="img"
+        aria-label={`${spec.label}，左右方向键逐点读数`}
+        onKeyDown={key}
+        onBlur={() => setAt(null)}
+      >
+        {g.yTicks.map((t) => (
+          <g key={t}>
+            <line className="c-grid" x1={PAD.l} x2={w - PAD.r} y1={g.Y(t)} y2={g.Y(t)} />
+            <text className="c-tick" x={PAD.l - 8} y={g.Y(t) + 3.5} textAnchor="end">
+              {spec.yFmt(t)}
+            </text>
+          </g>
+        ))}
+        {g.xTicks.map((t) => (
+          <g key={t}>
+            <path className="c-cross" d={`M${g.X(t)} ${g.bottom - 3}v6M${g.X(t) - 3} ${g.bottom}h6`} />
+            <text className="c-tick" x={g.X(t)} y={g.bottom + 17} textAnchor="middle">
+              {spec.xFmt(t)}
+            </text>
+          </g>
+        ))}
+        <line className="c-axis" x1={PAD.l} x2={w - PAD.r} y1={g.bottom} y2={g.bottom} />
+        {g.refVisible && spec.refLine && (
+          <>
+            <line
+              className="c-ref"
+              x1={PAD.l}
+              x2={w - PAD.r}
+              y1={g.Y(spec.refLine.y)}
+              y2={g.Y(spec.refLine.y)}
+            />
+            <text className="c-reftext" x={PAD.l + 4} y={g.Y(spec.refLine.y) - 5}>
+              {spec.refLine.text}
+            </text>
+          </>
+        )}
+        {g.notes.map((n, i) => (
+          <path
+            key={i}
+            className="c-note"
+            d={`M${g.X(n.x)} ${PAD.t - 8}l4 -6h-8z M${g.X(n.x)} ${PAD.t - 8}V${g.bottom}`}
+          />
+        ))}
+        {spec.series.map((s, i) => (
+          <Series key={i} s={s} g={g} w={w} />
+        ))}
+        {spec.marks?.map((m) => {
+          const p = spec.series[0].points.find((q) => q.x === m.x);
+          if (!p || !finite(p.y)) return null;
+          const [cx, cy] = [g.X(p.x), g.Y(p.y)];
+          return m.kind === "seal" ? (
+            <rect key={m.kind} className="c-seal" x={cx - 5.5} y={cy - 5.5} width={11} height={11} />
+          ) : (
+            <circle key={m.kind} className="c-ring" cx={cx} cy={cy} r={8} />
+          );
+        })}
+        {x !== null && (
+          <g>
+            <line className="c-cursor" x1={g.X(x)} x2={g.X(x)} y1={PAD.t - 6} y2={g.bottom} />
+            {spec.series.map((s, i) => {
+              const p = s.points.find((q) => q.x === x);
+              return p && finite(p.y) && !s.bars ? (
+                <circle key={i} className={`c-dot ${s.cls}`} cx={g.X(x)} cy={g.Y(p.y)} r={4.5} />
+              ) : null;
+            })}
+          </g>
+        )}
+      </svg>
+      {x !== null && (
+        <div className="c-tip" ref={tip} style={{ top: PAD.t }}>
+          <div className="c-tip-x">{spec.tipTitle(x)}</div>
+          {spec.tip(x).map((r, i) => (
+            <div className="c-tip-row" key={i}>
+              <i className={r.cls} />
+              <b className="num">{r.value}</b>
+              <span>{r.name}</span>
+            </div>
+          ))}
+          {g.notes
+            .filter((n) => Math.abs(g.X(n.x) - g.X(x)) < 5)
+            .map((n, i) => (
+              <div className="c-tip-note" key={i}>
+                {n.text}
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 刻度上的中文数量级，去掉多余的 .00 */
+export const tickCn = (v: number) => cnText(v).replace(/\.0+(?= |$)/, "");

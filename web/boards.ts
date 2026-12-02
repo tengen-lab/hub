@@ -1,4 +1,4 @@
-// 棋盘规则复盘与 SVG 绘制。纯函数，不依赖页面状态，可直接在 Node 里测试。
+// 棋盘规则复盘。纯函数，不依赖页面；绘制在 components/board.tsx。
 // 约定与 engine/crates/tengen-games 一致：
 //   围棋 / 五子棋 / 黑白棋：动作 = 行 * 列数 + 列，第 0 行在棋盘上方；停一手 = 格子数。
 //   象棋：动作是“以行棋方为视角”的 2062 个 (起点, 终点) 对，黑方着法需要旋转 180° 才是真实坐标。
@@ -121,7 +121,7 @@ function xiangqiStart(): Cell[] {
   return cells;
 }
 
-const isRed = (pc: Cell) => typeof pc === "string" && pc === pc.toUpperCase();
+export const isRed = (pc: Cell) => typeof pc === "string" && pc === pc.toUpperCase();
 
 function parseUci(text: string): Step | null {
   const m = /^([a-i])(\d)([a-i])(\d)$/.exec(String(text || ""));
@@ -194,7 +194,7 @@ const XQ_NAME: Record<string, string> = {
   c: "炮",
   p: "卒",
 };
-const XQ_FACE: Record<string, string> = {
+export const XQ_FACE: Record<string, string> = {
   K: "帥",
   A: "仕",
   B: "相",
@@ -210,7 +210,7 @@ const XQ_FACE: Record<string, string> = {
   c: "砲",
   p: "卒",
 };
-const CN = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+export const CN = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
 
 /** 中文纵线记谱，如“炮二平五”。 */
 export function xiangqiNotation(cells: Cell[], from: number, to: number) {
@@ -331,8 +331,8 @@ export function othelloStart(rows: number, cols: number) {
 
 // ---------------------------------------------------------------- 坐标
 
-const GO_LETTERS = "ABCDEFGHJKLMNOPQRST"; // 围棋坐标跳过 I
-const LETTERS = "ABCDEFGHIJKLMNOPQRST";
+export const GO_LETTERS = "ABCDEFGHJKLMNOPQRST"; // 围棋坐标跳过 I
+export const LETTERS = "ABCDEFGHIJKLMNOPQRST";
 
 export function coordLabel(spec: GameSpec, sq: number) {
   const r = Math.floor(sq / spec.cols);
@@ -441,221 +441,4 @@ export function buildTimeline(gameId: string, record: MoveRecord): Timeline | nu
   return { spec, frames, labels, broken, total };
 }
 
-// ---------------------------------------------------------------- SVG
-
-const STARS: Record<number, [number, number][]> = {
-  9: [
-    [2, 2],
-    [2, 6],
-    [6, 2],
-    [6, 6],
-  ],
-  13: [
-    [3, 3],
-    [3, 9],
-    [9, 3],
-    [9, 9],
-  ],
-  15: [
-    [3, 3],
-    [3, 11],
-    [11, 3],
-    [11, 11],
-  ],
-  19: [
-    [3, 3],
-    [3, 9],
-    [3, 15],
-    [9, 3],
-    [9, 15],
-    [15, 3],
-    [15, 9],
-    [15, 15],
-  ],
-};
-
-let uid = 0;
-
-function stoneDefs(id: string) {
-  return (
-    `<defs><radialGradient id="${id}b" cx="36%" cy="30%" r="75%"><stop offset="0" stop-color="#5a5752"/><stop offset=".45" stop-color="#24221f"/><stop offset="1" stop-color="#0c0b0a"/></radialGradient>` +
-    `<radialGradient id="${id}w" cx="36%" cy="30%" r="80%"><stop offset="0" stop-color="#fffefa"/><stop offset=".6" stop-color="#f1ede1"/><stop offset="1" stop-color="#cfc8b6"/></radialGradient></defs>`
-  );
-}
-
-function stone(id: string, x: number, y: number, r: number, color: Cell) {
-  return (
-    `<ellipse class="bd-shadow" cx="${x + r * 0.08}" cy="${y + r * 0.14}" rx="${r}" ry="${r}"/>` +
-    `<circle cx="${x}" cy="${y}" r="${r}" fill="url(#${id}${color === BLACK ? "b" : "w"})"/>`
-  );
-}
-
-/**
- * opts.numbers 显示手数；opts.coords 显示坐标；opts.label 无障碍描述。
- */
-export function boardSvg(
-  spec: GameSpec,
-  frame: Frame,
-  opts: { numbers?: boolean; coords?: boolean; label?: string } = {},
-) {
-  const id = `bd${++uid}`;
-  const C = 40;
-  const coords = opts.coords !== false;
-  const pad = coords ? 44 : 30;
-  const out: string[] = [];
-  const onCells = spec.kind === "othello";
-  const w = (onCells ? spec.cols : spec.cols - 1) * C + pad * 2;
-  const h = (onCells ? spec.rows : spec.rows - 1) * C + pad * 2;
-  const X = (c: number) => pad + c * C + (onCells ? C / 2 : 0);
-  const Y = (r: number) => pad + r * C + (onCells ? C / 2 : 0);
-  const line = (x1: number, y1: number, x2: number, y2: number, cls = "bd-line") =>
-    `<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
-  const text = (x: number, y: number, s: string | number, cls: string, size: number) =>
-    `<text class="${cls}" x="${x}" y="${y}" font-size="${size}" text-anchor="middle" dominant-baseline="central">${s}</text>`;
-
-  out.push(stoneDefs(id));
-  out.push(`<rect class="bd-wood" width="${w}" height="${h}"/>`);
-
-  if (spec.kind === "xiangqi") {
-    const R = (rank: number) => Y(9 - rank);
-    out.push(
-      `<rect class="bd-frame" x="${pad - 5}" y="${pad - 5}" width="${w - 2 * pad + 10}" height="${h - 2 * pad + 10}"/>`,
-    );
-    for (let r = 0; r < 10; r++) out.push(line(X(0), Y(r), X(8), Y(r)));
-    for (let c = 0; c < 9; c++) {
-      if (c === 0 || c === 8) out.push(line(X(c), Y(0), X(c), Y(9)));
-      else out.push(line(X(c), Y(0), X(c), Y(4)), line(X(c), Y(5), X(c), Y(9)));
-    }
-    for (const t of [0, 7]) out.push(line(X(3), Y(t), X(5), Y(t + 2)), line(X(5), Y(t), X(3), Y(t + 2)));
-    // 炮位与兵位的角标
-    const marks = [
-      [2, 1],
-      [2, 7],
-      [7, 1],
-      [7, 7],
-      [3, 0],
-      [3, 2],
-      [3, 4],
-      [3, 6],
-      [3, 8],
-      [6, 0],
-      [6, 2],
-      [6, 4],
-      [6, 6],
-      [6, 8],
-    ];
-    for (const [r, c] of marks) {
-      for (const sx of [-1, 1]) {
-        if ((c === 0 && sx < 0) || (c === 8 && sx > 0)) continue;
-        for (const sy of [-1, 1]) {
-          const x = X(c) + sx * 4;
-          const y = Y(r) + sy * 4;
-          out.push(`<path class="bd-line" fill="none" d="M${x + sx * 6} ${y}H${x}V${y + sy * 6}"/>`);
-        }
-      }
-    }
-    out.push(
-      text(X(2), Y(4) + C / 2, "楚　河", "bd-river", 22),
-      text(X(6), Y(4) + C / 2, "漢　界", "bd-river", 22),
-    );
-    if (coords) {
-      for (let c = 0; c < 9; c++) {
-        out.push(text(X(c), 13, String(c + 1), "bd-coord", 12));
-        out.push(text(X(c), h - 13, CN[9 - c], "bd-coord", 12));
-      }
-    }
-    if (frame.from != null) {
-      const x = X(frame.from % 9);
-      const y = R(Math.floor(frame.from / 9));
-      out.push(`<rect class="bd-from" x="${x - 13}" y="${y - 13}" width="26" height="26"/>`);
-    }
-    frame.cells.forEach((pc, sq) => {
-      if (!pc) return;
-      const x = X(sq % 9);
-      const y = R(Math.floor(sq / 9));
-      const red = isRed(pc);
-      out.push(
-        `<g class="bd-piece ${red ? "is-red" : "is-black"}"><circle class="bd-shadow" cx="${x + 1.2}" cy="${y + 2.4}" r="17.6"/>` +
-          `<circle class="bd-disc" cx="${x}" cy="${y}" r="17.4"/><circle class="bd-ring" cx="${x}" cy="${y}" r="14.2"/>${text(
-            x,
-            y + 0.5,
-            XQ_FACE[pc],
-            "bd-glyph",
-            20,
-          )}${sq === frame.last ? `<circle class="bd-last-ring" cx="${x}" cy="${y}" r="18.4"/>` : ""}</g>`,
-      );
-    });
-  } else {
-    if (onCells) {
-      out.push(
-        `<rect class="bd-felt" x="${pad}" y="${pad}" width="${spec.cols * C}" height="${spec.rows * C}"/>`,
-      );
-      for (let i = 0; i <= spec.rows; i++) out.push(line(pad, pad + i * C, w - pad, pad + i * C));
-      for (let i = 0; i <= spec.cols; i++) out.push(line(pad + i * C, pad, pad + i * C, h - pad));
-      if (spec.rows === 8)
-        for (const r of [2, 6])
-          for (const c of [2, 6])
-            out.push(`<circle class="bd-star" cx="${pad + c * C}" cy="${pad + r * C}" r="3"/>`);
-    } else {
-      for (let r = 0; r < spec.rows; r++) out.push(line(X(0), Y(r), X(spec.cols - 1), Y(r)));
-      for (let c = 0; c < spec.cols; c++) out.push(line(X(c), Y(0), X(c), Y(spec.rows - 1)));
-      out.push(
-        `<rect class="bd-frame" x="${X(0)}" y="${Y(0)}" width="${(spec.cols - 1) * C}" height="${(spec.rows - 1) * C}"/>`,
-      );
-      for (const [r, c] of STARS[spec.rows] || [])
-        out.push(`<circle class="bd-star" cx="${X(c)}" cy="${Y(r)}" r="3.4"/>`);
-      const mid = (spec.rows - 1) / 2; // 天元
-      out.push(`<circle class="bd-star" cx="${X(mid)}" cy="${Y(mid)}" r="4.6"/>`);
-    }
-    if (coords) {
-      for (let c = 0; c < spec.cols; c++) {
-        const s = spec.kind === "go" ? GO_LETTERS[c] : onCells ? LETTERS[c].toLowerCase() : LETTERS[c];
-        out.push(text(X(c), onCells ? 24 : 15, s, "bd-coord", 12));
-        if (!onCells) out.push(text(X(c), h - 14, s, "bd-coord", 12));
-      }
-      for (let r = 0; r < spec.rows; r++) {
-        const s = String(onCells ? r + 1 : spec.rows - r);
-        out.push(text(onCells ? 24 : 15, Y(r), s, "bd-coord", 12));
-        if (!onCells) out.push(text(w - 15, Y(r), s, "bd-coord", 12));
-      }
-    }
-    const radius = onCells ? C * 0.42 : C * 0.475;
-    const marks: string[] = []; // 手数和标记画在连五线之上
-    frame.cells.forEach((v, sq) => {
-      if (!v) return;
-      const x = X(sq % spec.cols);
-      const y = Y(Math.floor(sq / spec.cols));
-      out.push(stone(id, x, y, radius, v));
-      const ink = v === BLACK ? "on-black" : "on-white";
-      const num = opts.numbers && frame.order ? frame.order[sq] : 0;
-      if (num)
-        marks.push(
-          text(x, y + 0.5, num, `bd-num ${ink}${sq === frame.last ? " is-last" : ""}`, num > 99 ? 13 : 15),
-        );
-      else if (sq === frame.last) marks.push(`<circle class="bd-last" cx="${x}" cy="${y}" r="5.4"/>`);
-      else if (frame.flipped?.includes(sq)) marks.push(`<circle class="bd-flip" cx="${x}" cy="${y}" r="3"/>`);
-    });
-    if (frame.five) {
-      const a = frame.five[0];
-      const b = frame.five[frame.five.length - 1];
-      out.push(
-        line(
-          X(a % spec.cols),
-          Y(Math.floor(a / spec.cols)),
-          X(b % spec.cols),
-          Y(Math.floor(b / spec.cols)),
-          "bd-five",
-        ),
-      );
-    }
-    out.push(...marks);
-  }
-  return `<svg class="board board-${spec.kind}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${opts.label || `${spec.name}棋盘`}">${out.join(
-    "",
-  )}</svg>`;
-}
-
-/** 给空状态和首页用的空棋盘。 */
-export function emptyFrame(gameId: string): Frame {
-  return buildTimeline(gameId, { moves: [] })!.frames[0];
-}
+export const emptyFrame = (gameId: string): Frame => buildTimeline(gameId, { moves: [] })!.frames[0];

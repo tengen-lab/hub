@@ -57,7 +57,10 @@
 
 ## 工程
 
-- 源码在 `web/`，严格模式 TypeScript，接口类型复用 `src/` 的定义，不用界面框架。
-- esbuild 打成一个 `public/app.js`，由 `wrangler dev` 和 `wrangler deploy` 自动执行，产物不进 git。
-- 图表和棋盘都是手写 SVG，没有运行时依赖。
-- 每 5 秒轮询一次，页面不可见时暂停；内容没变就不重画，所以不会打断填表、选中文字和曲线读数。
+- 技术栈沿用 Cloudflare 官方的 React + Vite 路线：React 19、TanStack Router、TanStack Query、Hono，由 `@cloudflare/vite-plugin` 一起构建。页面是纯 SPA，静态文件由 Cloudflare 直接分发，只有 `/api/*` 进 Worker。
+- 没选 TanStack Start 和 React Router 框架模式：它们的长处是服务端渲染，而本站靠轮询刷新，Rust 客户端又依赖固定的 `/api/v1` 协议，Worker 入口要自己掌握。
+- 没用 Tailwind 和现成组件库：版面是按棋谱书单独设计的，样式集中在 `web/style.css`。图表和棋盘是手写的 SVG 组件，不依赖图表库。
+- 接口类型直接复用 `src/domain.ts`，前后端改字段时类型检查会报错。
+- 服务端数据只放在 TanStack Query 里，`web/store.ts` 只存示例模式、配色这类界面状态。每 5 秒轮询一次，页面不可见时暂停；写操作成功后刷新全部数据。
+- 路由的查询参数一律当字符串。默认的 JSON 解析会把 `12E45678` 这样的授权码变成数字。
+- 表单没有用 React 19 的 `action`：它提交后会清空输入框，登录输错密码就要重填邮箱。

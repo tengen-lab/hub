@@ -225,6 +225,7 @@ export interface AuthMeta {
   registration_mode: RegistrationMode;
   providers: string[];
   bootstrap_pending: boolean;
+  email_verification_required?: boolean;
 }
 
 export interface Invite {
@@ -255,41 +256,10 @@ export interface AdminState {
   nodes: ClusterNode[];
 }
 
-// ---------------------------------------------------------------- 页面
-
 export interface ReplayItem {
   game: string;
   record: SampleGame;
   eyebrow: string;
   title: string;
-}
-
-export interface Ctx {
-  root: HTMLElement;
-  /** 当前页面应展示的总览：示例模式下是示例数据。 */
-  overview: Overview | null;
-  /** 永远是真实服务的总览，接入页和管理页只用它。 */
-  real: Overview | null;
-  /** undefined = 还没查过，null = 未登录。 */
-  me: Me | null | undefined;
-  authMeta: AuthMeta | null;
-  detail: RunDetail | null;
-  detailError: string;
   demo: boolean;
-  isAdmin(): boolean;
-  demoDetail(id: string): RunDetail;
-  replay(item: ReplayItem): void;
-  toast(text: string): void;
-  refresh(): Promise<void>;
-}
-
-export interface View {
-  title: string;
-  mount(root: HTMLElement, ctx: Ctx, params: { id: string }): void;
-  update(root: HTMLElement, ctx: Ctx): void | Promise<void>;
-  unmount?(): void;
-  /** 返回 false 表示不是本页的动作，交给全局处理。 */
-  action?(name: string, el: HTMLElement, ctx: Ctx): boolean | Promise<boolean>;
-  change?(name: string, el: HTMLSelectElement, ctx: Ctx): void;
-  submit?(name: string, form: HTMLFormElement, ctx: Ctx): Promise<void>;
 }

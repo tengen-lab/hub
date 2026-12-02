@@ -1,85 +1,21 @@
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync } from "node:fs";
-import { vi } from "vitest";
+import { applyD1Migrations, type D1Migration, reset } from "cloudflare:test";
+import { env as bindings } from "cloudflare:workers";
+import { afterEach, beforeEach } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/types";
 
 export const ORIGIN = "http://127.0.0.1:8787";
 export const PASSWORD = "tengen-strong-password-123";
 
+const runtime = bindings as unknown as Env & { TEST_MIGRATIONS: D1Migration[] };
+
+beforeEach(() => applyD1Migrations(runtime.DB, runtime.TEST_MIGRATIONS));
+afterEach(() => reset());
+
 export function createTestEnv(overrides: Partial<Env> = {}) {
-  const sqlite = new DatabaseSync(":memory:");
-  for (const file of readdirSync("migrations").sort()) {
-    sqlite.exec(readFileSync(`migrations/${file}`, "utf8"));
-  }
-
-  class Statement {
-    values: (string | number | null)[] = [];
-    constructor(readonly sql: string) {}
-    bind(...values: (string | number | null)[]) {
-      this.values = values;
-      return this;
-    }
-    execute() {
-      const results = sqlite.prepare(this.sql).all(...this.values);
-      const meta = sqlite
-        .prepare("SELECT changes() AS changes, last_insert_rowid() AS last_row_id")
-        .get();
-      return { success: true, results, meta };
-    }
-    async all() {
-      return this.execute();
-    }
-    async first() {
-      return sqlite.prepare(this.sql).get(...this.values) ?? null;
-    }
-    async run() {
-      const result = sqlite.prepare(this.sql).run(...this.values);
-      return {
-        success: true,
-        meta: {
-          changes: Number(result.changes),
-          last_row_id: Number(result.lastInsertRowid),
-        },
-      };
-    }
-  }
-
-  const database = {
-    prepare: (sql: string) => new Statement(sql),
-    exec: async (sql: string) => sqlite.exec(sql),
-    batch: vi.fn(async (statements: Statement[]) => {
-      sqlite.exec("BEGIN");
-      try {
-        const results = statements.map((s) => s.execute());
-        sqlite.exec("COMMIT");
-        return results;
-      } catch (err) {
-        sqlite.exec("ROLLBACK");
-        throw err;
-      }
-    }),
-  };
-
-  const objects = new Map<string, ArrayBuffer>();
-  const bucket = {
-    put: vi.fn(async (key: string, value: ArrayBuffer) => {
-      objects.set(key, value);
-    }),
-    get: vi.fn(async (key: string) =>
-      objects.has(key) ? { body: objects.get(key), size: objects.get(key)!.byteLength } : null,
-    ),
-    head: vi.fn(async (key: string) =>
-      objects.has(key) ? { key, size: objects.get(key)!.byteLength } : null,
-    ),
-    delete: vi.fn(async (keys: string | string[]) => {
-      for (const k of [keys].flat()) objects.delete(k);
-    }),
-  };
-
   const env: Env = {
-    DB: database as unknown as D1Database,
-    ARTIFACT_BUCKET: bucket as unknown as R2Bucket,
+    DB: runtime.DB,
+    ARTIFACT_BUCKET: runtime.ARTIFACT_BUCKET,
     ASSETS: {
       fetch: async () => new Response("<html></html>", { headers: { "content-type": "text/html" } }),
     } as unknown as Fetcher,
@@ -147,5 +83,5 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
     return { cookie, user: me.user };
   };
 
-  return { env, sqlite, objects, request, signupAndLogin };
+  return { env, request, signupAndLogin };
 }

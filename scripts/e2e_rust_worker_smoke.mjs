@@ -125,6 +125,8 @@ async function main() {
       "127.0.0.1",
       "--port",
       String(PORT),
+      "--local-upstream",
+      `127.0.0.1:${PORT}`,
       "--persist-to",
       persistDir,
       "--var",
@@ -148,6 +150,17 @@ async function main() {
   try {
     await waitForServerReady();
     console.log("[e2e] wrangler dev healthy");
+    // OAuth 回调和邮件验证是浏览器导航，必须进 Worker 而不是被静态资源层当成页面返回
+    const callback = await jsonReq("/api/auth/callback/github?error=denied", {
+      headers: { "sec-fetch-mode": "navigate", accept: "text/html" },
+    });
+    assert.ok(
+      !String(callback.data).includes('id="view"') && !String(callback.data).includes('id="root"'),
+      "Navigation to /api/auth/* was served the SPA page",
+    );
+    const page = await jsonReq("/runs/anything", { headers: { "sec-fetch-mode": "navigate" } });
+    assert.equal(page.status, 200);
+    assert.match(String(page.data), /<!doctype html>/i);
     const anonymous = await jsonReq("/api/v1/me");
     assert.equal(anonymous.status, 401, `/api/v1/me after a static first hit: ${JSON.stringify(anonymous.data)}`);
 

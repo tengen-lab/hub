@@ -2,7 +2,5 @@ node_modules/
 .wrangler/
 .dev.vars
 dist/
-public/app.js
-public/app.js.map
 *.log
 .DS_Store

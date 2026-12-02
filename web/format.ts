@@ -1,0 +1,104 @@
+// 纯格式化：数量级、时间、金额和固定标签。
+import type { CostCurrency, NoticeKind, RegistrationMode, WorkerRole } from "./types";
+
+/** 中文数量级：1.84 亿 / 32.8 万 / 9,120。返回 [数字, 单位]。 */
+export function cn(n: number | null | undefined): [string, string] {
+  const v = Number(n || 0);
+  const a = Math.abs(v);
+  const trim = (x: number) => x.toFixed(a && x >= 100 ? 0 : x >= 10 ? 1 : 2);
+  if (a >= 1e12) return [trim(v / 1e12), "万亿"];
+  if (a >= 1e8) return [trim(v / 1e8), "亿"];
+  if (a >= 1e5) return [trim(v / 1e4), "万"];
+  return [Math.round(v).toLocaleString("en-US"), ""];
+}
+export const cnText = (n: number | null | undefined) => cn(n).filter(Boolean).join(" ");
+export const int = (n: number | null | undefined) => Math.round(Number(n || 0)).toLocaleString("en-US");
+export const pct = (p: number, d = 1) => `${(100 * p).toFixed(d)}%`;
+
+export function money(v: number, currency: CostCurrency) {
+  return (
+    (currency === "USD" ? "$" : "¥") +
+    v.toLocaleString("en-US", {
+      minimumFractionDigits: v < 100 ? 2 : 0,
+      maximumFractionDigits: v < 100 ? 2 : 0,
+    })
+  );
+}
+
+export function hours(sec: number | null | undefined) {
+  const h = Number(sec || 0) / 3600;
+  return h >= 100 ? int(h) : h.toFixed(h >= 10 ? 1 : 2);
+}
+
+const two = (n: number) => String(n).padStart(2, "0");
+
+/** 12 天 04:33:12 */
+export function elapsed(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(s / 86400);
+  return `${(d ? `${d} 天 ` : "") + two(Math.floor(s / 3600) % 24)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+
+function shifted(t: string | number, hoursEast: number) {
+  return new Date(new Date(t).getTime() + hoursEast * 3600e3).toISOString();
+}
+export const clock = (t: string | number, east: number) => shifted(t, east).slice(11, 19);
+
+/** 页面上的时间戳统一用北京时间，悬停可见 UTC。 */
+export const stampText = (t: string) => shifted(t, 8).slice(5, 16).replace("T", " ");
+export const utcText = (t: string) => `${new Date(t).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+export const timeOf = (t: string) => shifted(t, 8).slice(11, 16);
+export const dayOf = (t: string) => shifted(t, 8).slice(0, 10);
+
+export function agoText(t: string, now = Date.now()) {
+  const s = Math.max(0, (now - new Date(t).getTime()) / 1000);
+  if (s < 60) return `${Math.floor(s)} 秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+
+export const STATUS: Record<string, [string, string]> = {
+  active: ["训练中", "ok"],
+  online: ["工作中", "ok"],
+  approved: ["已通过", "ok"],
+  completed: ["已完成", "ink"],
+  idle: ["空闲", "ink"],
+  running: ["评测中", "ok"],
+  paused: ["已暂停", "warn"],
+  pending: ["等待中", "warn"],
+  archived: ["已归档", "mute"],
+  offline: ["离线", "mute"],
+  leased: ["进行中", "ok"],
+  consumed: ["已吸收", "ink"],
+  quarantined: ["已隔离", "bad"],
+  rejected: ["已拒绝", "bad"],
+  suspended: ["已停用", "bad"],
+  failed: ["失败", "bad"],
+  expired: ["超时", "warn"],
+  cancelled: ["已取消", "mute"],
+};
+
+export const ROLE: Record<WorkerRole, string> = { learner: "学习", actor: "对弈", evaluator: "评测" };
+export const NOTICE: Record<NoticeKind, string> = {
+  restart: "重启",
+  preemption: "抢占恢复",
+  opening_book: "开局库",
+  hyperparam: "超参",
+  data: "数据",
+  eval: "评测",
+  note: "说明",
+};
+export const REG_MODE: Record<RegistrationMode, [string, string]> = {
+  approval: ["审批制", "注册后由管理员通过"],
+  invite: ["邀请制", "持邀请码注册"],
+  open: ["开放注册", "注册即可参与"],
+};
+
+export const parseJson = <T>(raw: string | null | undefined, fallback: T): T => {
+  try {
+    return (JSON.parse(raw ?? "") as T) ?? fallback;
+  } catch {
+    return fallback;
+  }
+};

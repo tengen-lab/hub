@@ -1,22 +1,17 @@
-# Copy to .dev.vars for local development (never commit .dev.vars)
-BETTER_AUTH_SECRET=local-dev-tengen-hub-secret-change-before-production-32chars
+# Local development variables for `npm run dev` (Wrangler).
+# Copy to `.dev.vars` (gitignored) and fill in test or staging credentials.
+BETTER_AUTH_SECRET=replace-with-at-least-32-chars-local-secret
 BETTER_AUTH_URL=http://127.0.0.1:8787
-ADMIN_EMAIL=admin@tengen.local
+ADMIN_EMAIL=admin@example.com
 BOOTSTRAP_FIRST_USER_ADMIN=true
 REQUIRE_EMAIL_VERIFICATION=false
-
-# Optional: OAuth providers
-# GITHUB_CLIENT_ID=
-# GITHUB_CLIENT_SECRET=
-# GOOGLE_CLIENT_ID=
-# GOOGLE_CLIENT_SECRET=
-
-# Optional: Email verification via Resend
-# RESEND_API_KEY=
-# RESEND_FROM_EMAIL=Tengen Hub <noreply@example.com>
-
-# Optional: Direct Cloudflare R2 S3-compatible presigned URLs (recommended in prod)
-# R2_S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
-# R2_BUCKET_NAME=tengen-hub-artifacts
-# R2_ACCESS_KEY_ID=
-# R2_SECRET_ACCESS_KEY=
+RESEND_API_KEY=
+RESEND_FROM_EMAIL=Tengen Hub <noreply@notifications.atoma.one>
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+R2_S3_ENDPOINT=
+R2_BUCKET_NAME=tengen-hub-artifacts
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=

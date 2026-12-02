@@ -97,6 +97,8 @@ export async function createAuth(env: Env): Promise<Auth> {
     env.REQUIRE_EMAIL_VERIFICATION,
     env.ADMIN_EMAIL,
     env.BOOTSTRAP_FIRST_USER_ADMIN,
+    Boolean(env.RESEND_API_KEY),
+    env.RESEND_FROM_EMAIL,
     env.GOOGLE_CLIENT_ID,
     env.GOOGLE_CLIENT_SECRET,
     env.GITHUB_CLIENT_ID,
@@ -127,13 +129,16 @@ async function sendEmail(env: Env, to: string, subject: string, text: string) {
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      from: env.RESEND_FROM_EMAIL ?? "Tengen Hub <noreply@tengen.local>",
+      from: env.RESEND_FROM_EMAIL || "Tengen Hub <noreply@notifications.atoma.one>",
       to: [to],
       subject,
       text,
     }),
   });
-  if (!resp.ok) throw new Error(`Resend HTTP ${resp.status}`);
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => "");
+    throw new Error(`Resend HTTP ${resp.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+  }
 }
 
 async function tryValidateInvite(
@@ -177,14 +182,30 @@ function buildAuth(env: Env) {
       requireEmailVerification: requireVerify,
       minPasswordLength: 8,
       sendResetPassword: async ({ user, url }) => {
-        await sendEmail(env, user.email, "Tengen Hub Password Reset", `Reset link: ${url}`);
+        await sendEmail(
+          env,
+          user.email,
+          "重置 Tengen Hub 密码 / Tengen Hub Password Reset",
+          `请打开以下链接重设密码（1 小时内有效）：\n${url}\n\nOpen this link to reset your password:\n${url}`,
+        );
       },
     },
     emailVerification: {
       sendOnSignUp: requireVerify,
       autoSignInAfterVerification: true,
       sendVerificationEmail: async ({ user, url }) => {
-        await sendEmail(env, user.email, "Verify your Tengen Hub email", `Verify: ${url}`);
+        await sendEmail(
+          env,
+          user.email,
+          "验证 Tengen Hub 邮箱 / Verify your Tengen Hub email",
+          `请打开以下链接验证邮箱并启用账号：\n${url}\n\nVerify your email address:\n${url}`,
+        );
+      },
+    },
+    account: {
+      accountLinking: {
+        enabled: true,
+        trustedProviders: ["github", "google"],
       },
     },
     socialProviders: {

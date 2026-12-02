@@ -6,7 +6,6 @@ import { DEMO_GAMES } from "./demo-games";
 import { demoData } from "./demo";
 import { caveats, eloText, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
 import type { EvalMatch, Rating } from "./types";
-import { esc } from "./util";
 
 const match = (over: Partial<EvalMatch>): EvalMatch => ({
   anchor: "Rapfi",
@@ -172,8 +171,4 @@ describe("eval report normalisation", () => {
   it("drops the driver's 0.5 placeholder when no games were played", () => {
     expect(normalizeMatches({ win_rate: 0.5, games_played: 0, summary: {} })).toEqual([]);
   });
-});
-
-it("escapes both quote styles", () => {
-  expect(esc(`<a b='"'>&`)).toBe("&lt;a b=&#39;&quot;&#39;&gt;&amp;");
 });
