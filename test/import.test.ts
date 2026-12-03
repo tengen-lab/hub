@@ -219,9 +219,26 @@ it.each(["import first", "join first"])("preserves independent import work on a 
   expect((await complete(ctx, learner, current.lease_id, learnReport(current))).ok).toBe(true);
 });
 
+it.each(["missing", "old"])("saves the next round when the imported checkpoint's metric is %s", async (metric) => {
+  const metrics = metric === "missing"
+    ? [{ ...point(429), created_at: new Date().toISOString() }]
+    : [{ ...point(430), created_at: new Date(Date.now() - 11 * 60_000).toISOString() }];
+  const { ctx, admin, run, actor, learner, claim, finish, patch } = await fixture({ ...totals, metrics });
+  expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+    cookie: admin.cookie, method: "PATCH", body: { status: "paused" },
+  })).ok).toBe(true);
+  const { lease: imp } = await (await claim()).json() as any;
+  await upload(ctx, learner, imp.lease_id, "actor_model", "imported weights");
+  await upload(ctx, learner, imp.lease_id, "resume", "imported resume");
+  expect((await finish(imp.lease_id)).ok).toBe(true);
+  expect((await patch("active")).ok).toBe(true);
+  await playShard(ctx, actor, 16384);
+  expect((await learnRound(ctx, learner)).payload).toMatchObject({ target_round: 431, upload_resume: true, is_milestone: false });
+});
+
 it("publishes both files once, stays paused, and recovers imported totals after the resident session is lost", async () => {
   const { ctx, admin, learner, actor, claim, patch, get, finish, importRun } =
-    await fixture();
+    await fixture({ ...totals, metrics: [{ ...point(430), created_at: new Date().toISOString() }] });
   const { lease: l } = (await (await claim()).json()) as any;
   for (const [key, val] of Object.entries({
     round: 429,
@@ -309,6 +326,7 @@ it("publishes both files once, stays paused, and recovers imported totals after 
   const learn = await take(learner, "learner");
   expect(learn.payload).toMatchObject({
     target_round: 431,
+    upload_resume: false,
     session_id: null,
     resume_download: { sha256: expect.any(String) },
   });

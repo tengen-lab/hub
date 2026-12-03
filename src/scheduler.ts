@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
-import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
+import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, RESUME_INTERVAL_MS, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import { learnerCanPlay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
@@ -543,6 +543,12 @@ export async function leaseNextTask(
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
+          let uploadResume = isMilestone || targetRound === 1 || targetRound % 16 === 0;
+          if (!uploadResume) {
+            const savedAt = await env.DB.prepare("SELECT created_at FROM round_metrics WHERE run_id=? AND round=?")
+              .bind(run.id, run.latest_resume_round).first<string>("created_at");
+            uploadResume = savedAt === null || Date.now() - Date.parse(savedAt) >= RESUME_INTERVAL_MS;
+          }
 
           const shardInputs = selectedShards.map((sh) => ({
             shard_id: sh.id,
@@ -580,7 +586,7 @@ export async function leaseNextTask(
               url: reference(m.object_key),
             })),
             session_id: hasLocal ? run.session_id : null,
-            upload_resume: isMilestone || targetRound === 1 || targetRound % 16 === 0,
+            upload_resume: uploadResume,
             resume_download: !hasLocal && run.latest_resume_key
               ? {
                   url: reference(run.latest_resume_key),

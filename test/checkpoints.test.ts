@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { issueBlobUpload } from "../src/storage";
 import { checkUploads, type LeaseRef, sweepArtifacts } from "../src/uploads";
 import { putBlob, requestUpload, sha256, upload } from "./helpers";
@@ -15,6 +15,52 @@ function learned(l: Lease) {
 }
 
 describe("resident learning and artifact retention", () => {
+  it("requests one resume at ten minutes and retires timed saves by the same rules as milestones", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 4 });
+    await learnRound(ctx, learner);
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now });
+    try {
+      const age = (round: number, ms: number) => ctx.env.DB.prepare(
+        "UPDATE round_metrics SET created_at=? WHERE run_id=? AND round=?",
+      ).bind(new Date(now - ms).toISOString(), run.id, round).run();
+      for (const [round, previous, ageMs, due] of [
+        [2, 1, 599_999, false], [3, 1, 600_000, true], [4, 3, 600_000, true],
+        [5, 4, 600_000, true], [6, 5, 600_000, true],
+      ] as const) {
+        await age(previous, ageMs);
+        await playShard(ctx, actor);
+        const job = await learnRound(ctx, learner);
+        expect(job.payload).toMatchObject({ target_round: round, upload_resume: due, is_milestone: round === 4 });
+      }
+      expect(await remaining(ctx, "resume")).toEqual([1, 3, 4, 5, 6]);
+      const old = (await ctx.env.DB.prepare("SELECT id,retired_at FROM uploads WHERE run_id=? AND kind='resume' AND round=3")
+        .bind(run.id).first<{id:string; retired_at:string}>())!;
+      const cutoff = Date.parse(old.retired_at) + 2 * 3_600_000;
+      await sweepArtifacts(ctx.env, cutoff - 1);
+      expect(await ctx.env.ARTIFACT_BUCKET.head(old.id)).toBeTruthy();
+      await sweepArtifacts(ctx.env, cutoff + 1);
+      expect(await ctx.env.ARTIFACT_BUCKET.head(old.id)).toBeNull();
+      expect(await remaining(ctx, "resume")).toEqual([4, 5, 6]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times a replayed round from the restored checkpoint and resets the interval after saving", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 32 });
+    await learnRound(ctx, learner);
+    await playShard(ctx, actor);
+    expect((await learnRound(ctx, learner)).payload.upload_resume).toBe(false);
+    await ctx.env.DB.prepare("UPDATE round_metrics SET created_at=? WHERE run_id=? AND round=1")
+      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+    learner.sessions = [];
+    const replay = await learnRound(ctx, learner);
+    expect(replay.payload).toMatchObject({ run: { epoch: 1 }, target_round: 2, upload_resume: true, resume_download: { filename: "round_1_resume.pt" } });
+    await playShard(ctx, actor);
+    expect((await learnRound(ctx, learner)).payload).toMatchObject({ target_round: 3, upload_resume: false });
+  });
+
   it("trains 40 rounds locally and prunes the actual R2 objects at each retention boundary", async () => {
     const { ctx, run, node, learner, actor, admin } = await setup({ target_rounds: 40, milestone_interval: 3, max_model_lag_rounds: 2 });
     const evaluator = await node("katago", ["evaluator"], ["katago"]);

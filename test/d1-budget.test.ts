@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import worker from "../src/index";
-import { prepareRound, setup, learnRound, lease, complete, verdict } from "./training";
+import { prepareRound, setup, learnRound, lease, complete, playShard, verdict } from "./training";
 import { ORIGIN, putBlob, requestUpload, upload } from "./helpers";
 
 function meter(db: D1Database) {
@@ -29,6 +29,18 @@ function meter(db: D1Database) {
     return {result,read,written};
   }};
 }
+
+it.each([2, 32])("bounds learning dispatch with a milestone every %i rounds", async milestone => {
+  const {ctx, learner, actor} = await setup({milestone_interval: milestone});
+  const m = meter(ctx.env.DB);
+  ctx.env.DB = m.db;
+  await learnRound(ctx, learner);
+  await playShard(ctx, actor);
+  const job = await m.measure("round 2 dispatch", () => lease(ctx, learner, "learner"));
+  expect(job.result?.payload.upload_resume).toBe(milestone === 2);
+  expect(job.read).toBeLessThanOrEqual(milestone === 2 ? 41 : 42);
+  expect(job.written).toBe(4);
+});
 
 it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggybacked next lease",async(count)=>{
   const {ctx,learner,actor}=await setup({samples_per_round:65536,milestone_interval:1000});
@@ -78,7 +90,7 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   expect.soft(shard.written).toBeLessThanOrEqual(20);
   expect.soft(shard.read).toBeLessThanOrEqual(70);
   expect.soft(trained.written).toBeLessThanOrEqual(30 + 2*(count-2));
-  expect.soft(trained.read).toBeLessThanOrEqual(127 + 23*(count-2));
+  expect.soft(trained.read).toBeLessThanOrEqual(128 + 23*(count-2));
 });
 
 it("bounds cold public, admin and hourly reads against 300,000 historical business rows",async()=>{
