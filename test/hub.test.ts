@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTestEnv } from "./helpers";
+import worker from "../src/index";
 import { issueBlobDownloadUrl } from "../src/storage";
 
 async function uploadToSignedUrl(
@@ -410,6 +411,23 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       }
     }
     log.mockRestore();
+  });
+
+  it("redirects http to https only when the public URL is https", async () => {
+    const prod = createTestEnv({ BETTER_AUTH_URL: "https://tengen.example" });
+    for (const [method, path] of [
+      ["GET", "/connect?code=AB-12"],
+      ["POST", "/api/v1/tasks/lease"],
+    ] as const) {
+      const http = await worker.fetch(new Request(`http://tengen.example${path}`, { method }), prod.env);
+      expect(http.status).toBe(308);
+      expect(http.headers.get("location")).toBe(`https://tengen.example${path}`);
+    }
+    const https = await worker.fetch(new Request("https://tengen.example/connect"), prod.env);
+    expect(https.status).toBe(200);
+
+    const local = createTestEnv();
+    expect((await local.request("/connect")).status).toBe(200);
   });
 
   it("keeps unknown and malformed routes on the same status codes", async () => {

@@ -46,6 +46,16 @@ app.onError((err, c) => {
   return c.json({ error: "internal_error" }, 500);
 });
 
+// 正式网址是 https 时，http 请求一律跳转；本地开发的正式网址是 http，不受影响。308 保留请求方法和正文。
+app.use(async (c, next) => {
+  const url = new URL(c.req.url);
+  if (url.protocol === "http:" && c.env.BETTER_AUTH_URL?.startsWith("https://")) {
+    url.protocol = "https:";
+    return c.redirect(url.href, 308);
+  }
+  await next();
+});
+
 app.use("/api/*", async (c, next) => {
   assertAuthSecret(c.env);
   await next();
@@ -339,7 +349,7 @@ app.post("/api/v1/admin/nodes/:id/quarantine", async (c) => {
 
 app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
 
-// 浏览器导航由 Cloudflare 直接返回 index.html；这里只接住 curl 等没有导航标记的请求。
+// 页面和 /assets/ 以外的静态文件：交给静态文件服务，找不到的路径由它返回 index.html。
 app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 
 export default app;
