@@ -21,7 +21,7 @@ const SMOKE_ARM = "mini";
 
 export async function sweepExpiredLeases(db: D1Database): Promise<void> {
   const nowIso = new Date().toISOString();
-  await db.prepare(`UPDATE task_leases SET status='expired',completed_at=?
+  await db.prepare(`UPDATE task_leases SET status='expired',payload_json='{}',completed_at=?
     WHERE status='leased' AND user_id IN (SELECT user_id FROM user_profiles) AND expires_at<=?`).bind(nowIso,nowIso).run();
 
 }
@@ -280,19 +280,40 @@ export async function leaseNextTask(
   for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
-    const grant = async (payload: Record<string, unknown>, role: WorkerRole, modelRound: number | null,
+    const files = new Set<string>();
+    const download = (key: string) => {
+      files.add(key);
+      return issueBlobDownloadUrl(env, origin, key);
+    };
+    const grant = async (payload: {
+      kind: string;
+      target_evals?: number;
+      shards?: { shard_id: string; node_id: string | null; model_rounds: number[] }[];
+      session_id?: string | null;
+      upload_resume?: boolean;
+      is_milestone?: boolean;
+      report_download?: { sha256: string; size_bytes: number };
+    }, role: WorkerRole, modelRound: number | null,
       milestone: number | null, evalId: number | null = null) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
+      const stored = {
+        kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals,
+        shards: payload.shards?.map(({ shard_id, node_id, model_rounds }) => ({ shard_id, node_id, model_rounds })),
+        session_id: payload.session_id, upload_resume: payload.upload_resume, is_milestone: payload.is_milestone,
+        report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
+      };
       const db = env.DB;
       const stmts = [db.prepare(
         `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
             payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver)
          SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
-         WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.run.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
+         WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
            AND p.verification_reason IS NULL
+           AND NOT EXISTS (SELECT 1 FROM json_each(?5, '$.files') f LEFT JOIN uploads u ON u.id=f.value
+             WHERE u.id IS NULL OR u.status<>'committed' OR u.deleting=1)
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
            AND (?2 <> 'actor' OR (r.current_round = ?3 AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
@@ -306,7 +327,7 @@ export async function leaseNextTask(
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round')))`,
-      ).bind(leaseId, role, modelRound, milestone, JSON.stringify(payload), nowIso, expiresIso, run.id,
+      ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
         node.id, driver, evalState, kind, evalId, supply.limit, run.session_node, run.session_id), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
@@ -363,9 +384,9 @@ export async function leaseNextTask(
       if (!e) continue;
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
-        checkpoint_download: { url: await issueBlobDownloadUrl(env, origin, e.checkpoint_key), sha256: e.checkpoint_sha256,
+        checkpoint_download: { url: await download(e.checkpoint_key), sha256: e.checkpoint_sha256,
           size_bytes: e.checkpoint_size, filename: `model_r${e.milestone}.pt` },
-        ...(verify ? { report_download: { url: await issueBlobDownloadUrl(env, origin, e.report_key),
+        ...(verify ? { report_download: { url: await download(e.report_key),
           size_bytes: e.report_size, sha256: e.report_sha256, filename: "report.json" } }
           : {}),
         config_overrides: overrides,
@@ -415,10 +436,9 @@ export async function leaseNextTask(
         }
 
         const { results: pendingShards } = await env.DB.prepare(
-          `SELECT s.*, json_extract(l.payload_json, '$.target_evals') AS target_evals,
+          `SELECT s.*,
              CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level FROM selfplay_shards s
            LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
-           JOIN task_leases l ON l.id = s.lease_id
            WHERE s.run_id = ? AND s.epoch = ? AND s.status = 'pending'
            ORDER BY s.model_round ASC, s.created_at ASC, s.id`,
         )
@@ -458,7 +478,7 @@ export async function leaseNextTask(
           const shardInputs = await Promise.all(
             selectedShards.map(async (sh) => ({
               shard_id: sh.id,
-              url: await issueBlobDownloadUrl(env, origin, sh.object_key),
+              url: await download(sh.object_key),
               sha256: sh.sha256,
               size_bytes: sh.size_bytes,
               model_round: sh.model_round,
@@ -490,13 +510,13 @@ export async function leaseNextTask(
             shards: shardInputs,
             verify_models: await Promise.all(models.map(async (m) => ({
               round: m.round, sha256: m.sha256, size_bytes: m.size_bytes, filename: `model_r${m.round}.pt`,
-              url: await issueBlobDownloadUrl(env, origin, m.object_key),
+              url: await download(m.object_key),
             }))),
             session_id: hasLocal ? run.session_id : null,
             upload_resume: isMilestone || targetRound === 1 || targetRound % 16 === 0,
             resume_download: !hasLocal && run.latest_resume_key
               ? {
-                  url: await issueBlobDownloadUrl(env, origin, run.latest_resume_key),
+                  url: await download(run.latest_resume_key),
                   sha256: run.latest_resume_sha256,
                   size_bytes: run.latest_resume_size,
                   filename: `round_${run.current_round}_resume.pt`,
@@ -525,7 +545,7 @@ export async function leaseNextTask(
           model_round: run.current_round,
           target_evals: run.evals_per_shard,
           model_download: {
-            url: await issueBlobDownloadUrl(env, origin, run.latest_actor_model_key),
+            url: await download(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
             size_bytes: run.latest_actor_model_size,
             filename: `model_r${run.current_round}.pt`,
@@ -615,7 +635,7 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([
-      db.prepare("UPDATE task_leases SET status = ?, completed_at = ?, error_text = ? WHERE id = ?")
+      db.prepare("UPDATE task_leases SET status = ?, payload_json='{}', completed_at = ?, error_text = ? WHERE id = ?")
         .bind(error === undefined ? "completed" : "failed", now, error ?? null, leaseId),
       ...effects,
     ]);
@@ -687,7 +707,7 @@ export async function completeLease(
     const gamesCount = Math.max(0, Math.floor(Number(rep.games_count ?? 0)));
     const rowsCount = Math.max(0, Math.floor(Number(rep.rows_count ?? 0)));
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
-    const isStale = rep.epoch !== payload.run.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
+    const isStale = rep.epoch !== payload.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = lease.id;
 
 
@@ -696,7 +716,7 @@ export async function completeLease(
     const completion = await finishLease(db, lease.id, nowIso, [
       env.DB.prepare(
         `INSERT INTO selfplay_shards (
-           id, run_id, node_id, user_id, lease_id, model_round, object_key,
+           id, run_id, node_id, user_id, target_evals, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
            status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -705,7 +725,7 @@ export async function completeLease(
         run.id,
         lease.node_id,
         identity.id,
-        lease.id,
+        payload.target_evals,
         modelRound,
         shard.object_key,
         shard.sha256,
@@ -716,7 +736,7 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.run.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
       ),
       up.commit,
       ...timing,

@@ -14,7 +14,7 @@ function learned(l: Lease) {
     evals_added: 60, games_added: 2, rows_added: 30, flops_added: 100 };
 }
 
-describe("local checkpoints and artifact retention", () => {
+describe("resident learning and artifact retention", () => {
   it("trains 40 rounds locally and prunes the actual R2 objects at each retention boundary", async () => {
     const { ctx, run, node, learner, actor, admin } = await setup({ target_rounds: 40, milestone_interval: 3, max_model_lag_rounds: 2 });
     const evaluator = await node("katago", ["evaluator"], ["katago"]);
@@ -97,7 +97,7 @@ describe("local checkpoints and artifact retention", () => {
       await ctx.request(`/api/v1/admin/nodes/${learner.nodeId}/quarantine`, { cookie: admin.cookie, body: { quarantined: true } });
     } else {
       await ctx.request(`/api/v1/tasks/${staleLearn.lease_id}/fail`, { key: learner.key,
-        body: { node_id: learner.nodeId, error: "local checkpoint unreadable" } });
+        body: { node_id: learner.nodeId, error: "learning session interrupted" } });
       learner.sessions = [];
       await lease(ctx, learner, "learner"); // This worker may claim the recovered checkpoint.
     }
@@ -108,7 +108,9 @@ describe("local checkpoints and artifact retention", () => {
       total_rows: durable.total_rows, total_flops: durable.total_flops });
     expect(await ctx.env.DB.prepare("SELECT * FROM eval_results").first()).toEqual(milestone);
     expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM round_metrics").first("n")).toBe(3);
-    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM run_notices WHERE kind='restart'").first("n")).toBe(1);
+    expect(await ctx.env.DB.prepare("SELECT body FROM run_notices WHERE kind='restart'").all()).toMatchObject({
+      results: [{ body: "学习进程中断。训练回退 2 轮，从第 3 轮继续。" }],
+    });
     expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='system.run.rollback'").first("n")).toBe(1);
     expect((await complete(ctx, learner, staleLearn.lease_id, learned(staleLearn))).status).toBe(409);
     const late = await complete(ctx, actor, outstanding.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: [5] });
@@ -197,7 +199,7 @@ describe("local checkpoints and artifact retention", () => {
     const [restart, submitted] = await Promise.all([lease(ctx, replacement, "learner"), complete(ctx, actor, actorJob.lease_id,
       { kind: "self_play_done", epoch: 0, model_rounds: [2] })]);
     expect(submitted.status).toBe(200);
-    expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE lease_id=?").bind(actorJob.lease_id).first())
+    expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE id=?").bind(actorJob.lease_id).first())
       .toEqual({ status: "quarantined", verdict: "rejected" });
     expect(restart!.payload.run.epoch).toBe(1);
     await prepareRound(ctx, replacement, restart!);

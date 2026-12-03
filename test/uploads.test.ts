@@ -43,11 +43,11 @@ describe("open-ended runs", () => {
     const { ctx, run, learner, actor } = await setup();
     await learnRound(ctx, learner);
     const l = await playShard(ctx, actor);
-    const other = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?").bind(l.lease_id).first<{ id: string }>();
+    const other = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE id = ?").bind(l.lease_id).first<{ id: string }>();
     const current = (await lease(ctx, learner, "learner"))!;
     await prepareRound(ctx, learner, current);
     const foreign = await playShard(ctx, actor);
-    const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?")
+    const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE id = ?")
       .bind(foreign.lease_id).first<string>("id");
     for (const bad of [[verdict(foreignId!, { outcome: "rejected", reason_code: "violation" })], [], [verdict(other!.id), verdict(other!.id)]]) {
       const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", session_id: current.sessionId, shard_verdicts: bad });

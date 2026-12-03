@@ -34,6 +34,7 @@ ALTER TABLE training_runs ADD COLUMN absorbed_per_round REAL;
 ALTER TABLE worker_nodes ADD COLUMN dispatch_json TEXT;
 ALTER TABLE worker_nodes ADD COLUMN wait_reason TEXT;
 ALTER TABLE worker_nodes ADD COLUMN current_lease_id TEXT;
+ALTER TABLE worker_nodes ADD COLUMN self_check_failure TEXT;
 ALTER TABLE training_runs ADD COLUMN compared_round INTEGER;
 ALTER TABLE training_runs ADD COLUMN compared_epoch INTEGER;
 ALTER TABLE user_profiles ADD COLUMN upload_bytes INTEGER NOT NULL DEFAULT 0;
@@ -80,7 +81,7 @@ CREATE TABLE selfplay_shards (
   run_id TEXT NOT NULL REFERENCES training_runs (id) ON DELETE CASCADE,
   node_id TEXT REFERENCES worker_nodes (id) ON DELETE SET NULL,
   user_id TEXT NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
-  lease_id TEXT REFERENCES task_leases (id) ON DELETE SET NULL,
+  target_evals INTEGER NOT NULL,
   model_round INTEGER NOT NULL,
   object_key TEXT NOT NULL,
   sha256 TEXT NOT NULL,
@@ -144,7 +145,7 @@ CREATE TABLE eval_results (
 );
 DROP TABLE eval_results_0003;
 
--- 文件、授权和本机存档清单。
+-- 文件和上传授权。
 CREATE TABLE uploads (
   id TEXT PRIMARY KEY,
   lease_id TEXT NOT NULL,
@@ -187,7 +188,7 @@ CREATE TABLE storage_totals (
 ) WITHOUT ROWID;
 CREATE TABLE storage_orphans (
   object_key TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, uploaded_at TEXT NOT NULL,
-  deleting INTEGER NOT NULL DEFAULT 0, cleanup_id TEXT
+  deleting INTEGER NOT NULL DEFAULT 0, cleanup_id TEXT, claimed_at TEXT
 ) WITHOUT ROWID;
 CREATE TABLE storage_inventory (
   id INTEGER PRIMARY KEY CHECK(id=1), checked_at TEXT, scan_started_at TEXT, cursor TEXT, after_key TEXT, orphan_files INTEGER NOT NULL DEFAULT 0, orphan_bytes INTEGER NOT NULL DEFAULT 0
@@ -244,20 +245,19 @@ CREATE INDEX retired_uploads ON uploads(MAX(julianday(retired_at)+2.0/24,COALESC
 CREATE INDEX ranked_weight_keys ON uploads(run_id) WHERE keep_rank=1;
 CREATE INDEX best_milestones ON eval_results(run_id,fixed_score DESC,milestone DESC) WHERE status='completed' AND fixed_score IS NOT NULL;
 CREATE INDEX changed_retention ON training_runs(retention_dirty) WHERE retention_dirty=1;
-CREATE INDEX live_shard_uploads ON uploads(created_at) WHERE status='committed' AND kind='shard';
+CREATE INDEX deleted_uploads ON uploads(last_grant_at) WHERE status='deleted';
 CREATE INDEX pending_deletions ON uploads(deleting) WHERE deleting=1;
 CREATE INDEX actor_versions ON uploads(run_id,round) WHERE status='committed' AND kind='actor_model';
 CREATE INDEX resume_versions ON uploads(run_id,round) WHERE status='committed' AND kind='resume';
 CREATE INDEX user_profiles_leaderboard ON user_profiles(approval_status, evals_contributed DESC, eval_matches_contributed DESC);
 CREATE INDEX verification_stop_time ON verification_stop_events(created_at);
 CREATE INDEX recent_run_shards ON selfplay_shards(run_id, created_at DESC);
-CREATE INDEX recent_device_failure ON task_leases(node_id, completed_at DESC) WHERE status='failed'
-  AND (instr(error_text, 'device_self_check_failed')=1 OR instr(error_text,'verifier_self_test_failed')=1);
+CREATE INDEX finished_leases ON task_leases(completed_at) WHERE status<>'leased';
 
 -- 查询视图。
 CREATE VIEW node_presence AS
 SELECT n.id,n.user_id,n.node_name,n.gpu_name,n.roles_json,n.capabilities_json,n.verification_reason,n.dispatch_json,n.wait_reason,
-       n.verification_review,n.evidence,n.evals_contributed,n.games_contributed,n.current_lease_id,
+       n.self_check_failure,n.verification_review,n.evidence,n.evals_contributed,n.games_contributed,n.current_lease_id,
        MAX(n.last_seen_at,COALESCE(l.heartbeat_at,''),COALESCE(CASE WHEN l.status IN ('completed','failed') THEN l.completed_at END,'')) AS last_seen_at,
        CASE WHEN n.status='quarantined' THEN n.status WHEN l.status='leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'online' ELSE 'idle' END AS status,
        CASE WHEN l.status='leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN l.run_id END AS current_run_id,
@@ -354,7 +354,7 @@ END;
 CREATE TRIGGER rollback_training AFTER UPDATE OF epoch ON training_runs
 WHEN NEW.epoch > OLD.epoch
 BEGIN
-  UPDATE task_leases SET status = 'cancelled', completed_at = NEW.updated_at
+  UPDATE task_leases SET status = 'cancelled', payload_json='{}', completed_at = NEW.updated_at
     WHERE run_id = NEW.id AND status = 'leased' AND json_extract(payload_json, '$.kind') = 'learn_round';
   UPDATE uploads SET invalidated = 1, retired_at = NEW.updated_at
     WHERE run_id = NEW.id AND kind = 'actor_model' AND round > NEW.current_round AND status = 'committed' AND invalidated = 0;
@@ -375,7 +375,7 @@ BEGIN
     ('system.run.rollback', 'training_run', NEW.id, json_object('source','system','from_round',OLD.current_round,
       'to_round',NEW.current_round,'epoch',NEW.epoch), NEW.updated_at);
   INSERT INTO run_notices (run_id, kind, round, body, occurred_at, created_at)
-    VALUES (NEW.id, 'restart', NEW.current_round, printf('学习节点的本地存档不可用。训练回退 %d 轮，从第 %d 轮继续。',
+    VALUES (NEW.id, 'restart', NEW.current_round, printf('学习进程中断。训练回退 %d 轮，从第 %d 轮继续。',
       OLD.current_round - NEW.current_round, NEW.current_round), NEW.updated_at, NEW.updated_at);
 END;
 
@@ -398,7 +398,7 @@ BEGIN
   UPDATE training_runs SET status = 'paused', verification_pause_reason = NEW.reason
     WHERE status IN ('active', 'completed', 'paused') AND id IN (
       SELECT run_id FROM verification_stop_events WHERE created_at > (SELECT since FROM verification_window));
-  UPDATE task_leases SET status = 'cancelled', completed_at = NEW.opened_at
+  UPDATE task_leases SET status = 'cancelled', payload_json='{}', completed_at = NEW.opened_at
     WHERE status = 'leased' AND run_id IN (SELECT id FROM training_runs WHERE verification_pause_reason IS NOT NULL);
   INSERT INTO audit_log (action, target_type, detail_json, created_at)
     VALUES ('system.verification.pause', 'verification_gate', json_object('source','system','reason',NEW.reason), NEW.opened_at);
@@ -426,7 +426,7 @@ BEGIN
     WHERE user_id = NEW.user_id AND role <> 'admin';
   UPDATE selfplay_shards SET status = 'quarantined', quarantine_reason = NEW.verification_reason
     WHERE node_id = NEW.id AND status = 'pending';
-  UPDATE task_leases SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  UPDATE task_leases SET status = 'cancelled', payload_json='{}', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     WHERE (node_id = NEW.id OR (user_id = NEW.user_id AND EXISTS (SELECT 1 FROM user_profiles p WHERE p.user_id = NEW.user_id AND p.role <> 'admin')))
     AND status = 'leased';
   INSERT INTO audit_log (action, target_type, target_id, detail_json, created_at)
@@ -456,6 +456,18 @@ BEGIN
   ON CONFLICT(run_id,role,status) DO UPDATE SET leases=leases+1,seconds=seconds+excluded.seconds;
 END;
 
+CREATE TRIGGER remember_self_check_failure AFTER UPDATE OF status ON task_leases
+WHEN NEW.status='failed' AND (instr(NEW.error_text,'device_self_check_failed')=1 OR instr(NEW.error_text,'verifier_self_test_failed')=1)
+BEGIN
+  UPDATE worker_nodes SET self_check_failure=NEW.error_text WHERE id=NEW.node_id;
+END;
+CREATE TRIGGER unlink_last_lease BEFORE DELETE ON task_leases
+BEGIN
+  UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at=MAX(last_seen_at,OLD.heartbeat_at,
+    CASE WHEN OLD.status IN ('completed','failed') THEN OLD.completed_at ELSE '' END),last_sps=OLD.last_sps
+    WHERE id=OLD.node_id AND current_lease_id=OLD.id;
+END;
+
 CREATE TRIGGER return_evaluation AFTER UPDATE OF status ON task_leases
 WHEN OLD.status='leased' AND NEW.status IN ('expired','failed','cancelled') AND NEW.evaluation_id IS NOT NULL
 BEGIN
@@ -472,6 +484,13 @@ BEGIN
   INSERT INTO storage_totals VALUES(NEW.run_id,NEW.kind,(NEW.stored_bytes IS NOT NULL)-(OLD.stored_bytes IS NOT NULL),
     COALESCE(NEW.stored_bytes,0)-COALESCE(OLD.stored_bytes,0))
     ON CONFLICT(run_id,kind) DO UPDATE SET files=files+excluded.files,bytes=bytes+excluded.bytes;
+END;
+CREATE TRIGGER forget_upload AFTER DELETE ON uploads
+BEGIN
+  UPDATE user_profiles SET upload_bytes=upload_bytes-OLD.size_bytes*json_array_length(OLD.grant_times)
+    WHERE user_id=OLD.user_id AND json_array_length(OLD.grant_times)>0;
+  UPDATE storage_totals SET files=files-1,bytes=bytes-OLD.stored_bytes
+    WHERE run_id=OLD.run_id AND kind=OLD.kind AND OLD.stored_bytes IS NOT NULL;
 END;
 CREATE TRIGGER count_orphan AFTER INSERT ON storage_orphans BEGIN
   UPDATE storage_inventory SET orphan_files=orphan_files+1,orphan_bytes=orphan_bytes+NEW.size_bytes WHERE id=1;
@@ -495,7 +514,7 @@ SELECT u.id,u.run_id,u.kind,u.round,u.created_at,u.status,u.deleting,u.size_byte
       AND r.latest_resume_round=u.round) THEN 'resume_required'
     WHEN u.id IS r.latest_actor_model_key THEN 'current_model'
     WHEN EXISTS (SELECT 1 FROM task_leases l WHERE l.run_id=u.run_id AND l.status='leased'
-      AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND (l.id=u.lease_id OR instr(l.payload_json,'/'||u.id||'?')>0))
+      AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND (l.id=u.lease_id OR u.id IN (SELECT value FROM json_each(l.payload_json,'$.files'))))
       THEN 'active_task'
     WHEN EXISTS (SELECT 1 FROM eval_results e WHERE (e.checkpoint_key=u.id OR e.report_key=u.id)
       AND e.status IN ('pending','running','awaiting_verification','verifying','disputed')) THEN 'pending_evaluation'
@@ -516,7 +535,7 @@ FROM uploads u JOIN training_runs r ON r.id=u.run_id;
 
 CREATE TRIGGER archive_stops_work AFTER UPDATE OF status ON training_runs WHEN NEW.status='archived' AND OLD.status<>'archived'
 BEGIN
-  UPDATE task_leases SET status='cancelled',completed_at=NEW.updated_at WHERE run_id=NEW.id AND status='leased';
+  UPDATE task_leases SET status='cancelled',payload_json='{}',completed_at=NEW.updated_at WHERE run_id=NEW.id AND status='leased';
   UPDATE training_runs SET session_id=NULL,session_node=NULL WHERE id=NEW.id;
 END;
 CREATE TRIGGER claim_artifact_deletion AFTER UPDATE OF deleting ON uploads WHEN OLD.deleting=0 AND NEW.deleting=1

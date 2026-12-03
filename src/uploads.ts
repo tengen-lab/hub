@@ -145,36 +145,11 @@ export function claimUploads(db: D1Database, candidates: string, params: (string
     RETURNING id,object_key,COALESCE(stored_bytes,0) AS bytes`).bind(...params,operation,Number(allowUnrecoverable));
 }
 
-// Unregistered objects may have been replaced since the last inventory.
-export async function inspectOrphans(env: Env, keys: string[], now: number) {
-  const result=new Map<string,{bytes:number;reason:string|null}>();
-  for(let i=0;i<keys.length;i+=16) await Promise.all(keys.slice(i,i+16).map(async(key)=>{
-    const head=await env.ARTIFACT_BUCKET.head(key);
-    result.set(key,{bytes:head?.size??0,reason:!head?"unknown_file":head.uploaded.getTime()>now-ABANDONED_MS?"orphan_too_new":null});
-  }));
-  return result;
-}
-
-export const orphanEligible = `o.deleting=0 AND o.uploaded_at<=? AND NOT EXISTS(
-  SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted')`;
-export function claimOrphans(db: D1Database, observed: {key:string;bytes:number}[], now: number, operation: string) {
-  return db.prepare(`UPDATE storage_orphans AS o SET deleting=1,cleanup_id=?1,
-      size_bytes=(SELECT j.value->>'$.bytes' FROM json_each(?2) j WHERE j.value->>'$.key'=o.object_key)
-    WHERE o.object_key IN (SELECT value->>'$.key' FROM json_each(?2)) AND ${orphanEligible}
-    RETURNING '@orphan/'||object_key AS id,object_key,size_bytes AS bytes`)
-    .bind(operation,JSON.stringify(observed),new Date(now-ABANDONED_MS).toISOString());
-}
-
-export async function deleteMarked(env: Env, files: Deletion[], orphans: Deletion[]) {
-  const objects=[...files,...orphans];
-  if (!objects.length) return;
-  await env.ARTIFACT_BUCKET.delete(objects.map((o)=>o.object_key));
-  await env.DB.batch([
-    env.DB.prepare("UPDATE uploads SET status='deleted',stored_bytes=NULL,deleting=0 WHERE deleting=1 AND id IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(files.map((f)=>f.id))),
-    env.DB.prepare("DELETE FROM storage_orphans WHERE deleting=1 AND object_key IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(orphans.map((o)=>o.object_key))),
-  ]);
+export async function deleteMarkedUploads(env: Env, files: Deletion[]) {
+  if (!files.length) return;
+  await env.ARTIFACT_BUCKET.delete(files.map(f => f.object_key));
+  await env.DB.prepare(`UPDATE uploads SET status='deleted',stored_bytes=NULL,deleting=0
+    WHERE deleting=1 AND id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(files.map(f => f.id))).run();
 }
 
 export async function sweepArtifacts(env: Env, now=Date.now()): Promise<number> {
@@ -195,25 +170,42 @@ export async function sweepArtifacts(env: Env, now=Date.now()): Promise<number> 
       SELECT id FROM uploads INDEXED BY abandoned_uploads WHERE status IN ('issued','superseded') AND last_grant_at<?1
       UNION ALL SELECT id FROM uploads INDEXED BY retired_uploads WHERE status='committed' AND retired_at IS NOT NULL
         AND keep_rank=0 AND keep_eighth=0 AND keep_eval=0 AND MAX(julianday(retired_at)+2.0/24,COALESCE(julianday(milestone_at)+30,0))<julianday(?3)
-      UNION ALL SELECT id FROM uploads INDEXED BY live_shard_uploads WHERE status='committed' AND kind='shard' AND created_at<?2)
+      UNION ALL SELECT s.object_key FROM training_runs r CROSS JOIN selfplay_shards s INDEXED BY recent_run_shards
+        WHERE s.run_id=r.id AND s.created_at<?2 AND s.status<>'pending' AND s.settled_at<?2)
     SELECT u.id FROM due c CROSS JOIN uploads u ON u.id=c.id JOIN training_runs r ON r.id=u.run_id
       JOIN storage_files f ON f.id=u.id LEFT JOIN selfplay_shards s ON s.id=u.lease_id
       WHERE f.protection IS NULL AND NOT f.breaks_resume AND (u.status IN ('issued','superseded') OR
         (u.kind='shard' AND s.status IN ('consumed','quarantined') AND s.settled_at<?2) OR u.kind='resume' OR
         (u.kind='actor_model' AND (u.invalidated OR u.round<=r.current_round-r.max_model_lag_rounds-2) AND (u.milestone_at IS NULL OR r.retention_dirty=0))) LIMIT 500`;
     await claimUploads(db,candidates,[before(ABANDONED_MS),before(SHARD_KEEP_MS),new Date(now).toISOString()],false,"hourly").run();
-    const oldOrphans=await db.prepare(`SELECT o.object_key FROM storage_orphans o WHERE ${orphanEligible} ORDER BY o.uploaded_at LIMIT 500`)
-      .bind(before(ABANDONED_MS)).all<{object_key:string}>();
-    if(oldOrphans.results.length) {
-      const observed=await inspectOrphans(env,oldOrphans.results.map(o=>o.object_key),now);
-      const eligible=[...observed].filter(([,v])=>!v.reason).map(([key,v])=>({key,bytes:v.bytes}));
-      if(eligible.length) await claimOrphans(db,eligible,now,"hourly").run();
-    }
     const files=(await db.prepare("SELECT id,object_key,COALESCE(stored_bytes,0) AS bytes FROM uploads WHERE deleting=1 LIMIT 500").all<Deletion>()).results;
-    const orphans=(await db.prepare("SELECT '@orphan/'||object_key AS id,object_key,size_bytes AS bytes FROM storage_orphans WHERE deleting=1 LIMIT ?")
-      .bind(500-files.length).all<Deletion>()).results;
-    if (!files.length && !orphans.length) return removed;
-    await deleteMarked(env,files,orphans);
-    removed+=files.length+orphans.length;
+    if (!files.length) return removed;
+    await deleteMarkedUploads(env,files);
+    removed+=files.length;
   }
+}
+
+// Keep shard decisions available for replay until an uploaded checkpoint covers their learning round.
+export async function pruneTrainingHistory(db: D1Database, now: number) {
+  const dayAgo = new Date(now - ABANDONED_MS).toISOString();
+  const settledBefore = new Date(now - SHARD_KEEP_MS).toISOString();
+  const statements = [
+    db.prepare(`DELETE FROM task_leases WHERE id IN (SELECT id FROM task_leases
+      WHERE status<>'leased' AND completed_at<=? LIMIT 500)`).bind(dayAgo),
+    db.prepare(`DELETE FROM selfplay_shards WHERE id IN (
+      SELECT s.id FROM training_runs r CROSS JOIN selfplay_shards s INDEXED BY recent_run_shards
+      WHERE s.run_id=r.id AND s.created_at<=?1 AND s.status<>'pending' AND s.settled_at<=?1
+        AND (s.status='quarantined' OR s.consumed_in_round<=r.latest_resume_round OR r.restore_blocked=1)
+        AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id=s.object_key AND u.status<>'deleted')
+        AND NOT EXISTS (SELECT 1 FROM task_leases l, json_each(l.payload_json,'$.shards') j
+          WHERE l.run_id=r.id AND l.role='learner' AND l.status='leased' AND j.value->>'$.shard_id'=s.id)
+      LIMIT 500)`).bind(settledBefore),
+    db.prepare(`DELETE FROM uploads WHERE id IN (SELECT id FROM uploads
+      WHERE status='deleted' AND last_grant_at<=? LIMIT 500)`).bind(dayAgo),
+  ];
+  // Deletion also clears expired upload charges and preserves the last node contact (docs/d1-triggers.md).
+  let batch;
+  do {
+    batch = await db.batch(statements);
+  } while (batch.some(r => r.meta.changes >= 500));
 }

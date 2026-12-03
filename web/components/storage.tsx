@@ -47,6 +47,7 @@ interface Plan {
   bytes: number;
   rejected: { id: string; reason: string }[];
   makes_unrecoverable: boolean;
+  unregistered_files: string[];
   unrecoverable_files: { id: string; run_id: string }[];
 }
 const names: Record<string, string> = {
@@ -68,6 +69,7 @@ const reasons: Record<string, string> = {
   deleting: "正在清理",
   deleted: "已清理",
   confirmation_required: "需要确认无法恢复",
+  unregistered_confirmation_required: "需要确认删除未登记文件",
   unknown_file: "没有这个文件",
   registered: "已登记",
   orphan_too_new: "未满一天",
@@ -94,12 +96,12 @@ export function StoragePanel() {
   const [plan, setPlan] = useState<Plan | null>(null),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
-  async function clean(ids: string[], preview: boolean, allow = false) {
+  async function clean(ids: string[], preview: boolean, allow = false, allowUnregistered = false) {
     setBusy(true);
     setMessage("");
     try {
       const result = await api<Plan>("/api/v1/admin/storage/cleanup", {
-        body: { file_ids: ids, dry_run: preview, allow_unrecoverable: allow },
+        body: { file_ids: ids, dry_run: preview, allow_unrecoverable: allow, allow_unregistered: allowUnregistered },
       });
       if (preview) setPlan(result);
       else {
@@ -251,15 +253,16 @@ export function StoragePanel() {
               ))}
             </details>
           )}
+          {plan.unregistered_files.length > 0 && <p>这些文件没有登记，可能包含训练所需的权重或存档。</p>}
           {plan.makes_unrecoverable && <p>删除后这条线不能再接着训练</p>}
           <button
             disabled={busy || !plan.count}
             className="btn danger"
             onClick={() =>
-              void clean(plan.file_ids, false, plan.makes_unrecoverable)
+              void clean(plan.file_ids, false, plan.makes_unrecoverable, plan.unregistered_files.length > 0)
             }
           >
-            确认删除
+            {plan.unregistered_files.length ? "确认删除未登记文件" : "确认删除"}
           </button>{" "}
           <button disabled={busy} className="btn" onClick={() => setPlan(null)}>
             取消

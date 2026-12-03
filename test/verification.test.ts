@@ -229,6 +229,13 @@ describe("evaluation verification", () => {
     const winner = a ? learner : secondLearner;
     const active = (a ?? b)!;
     expect(active.payload).toMatchObject({ milestone: 1, config_overrides: {}, report_download: { sha256: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+    const receipt = await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?")
+      .bind(active.lease_id).first<string>("payload_json");
+    expect(receipt).not.toMatch(/https?:|sig=|X-Amz-/i);
+    expect(JSON.parse(receipt!)).toMatchObject({ files: expect.arrayContaining([
+      decodeURIComponent(new URL(active.payload.report_download.url).pathname.replace("/api/v1/blobs/", "")),
+      decodeURIComponent(new URL(active.payload.checkpoint_download.url).pathname.replace("/api/v1/blobs/", "")),
+    ]) });
     const u = new URL(active.payload.report_download.url);
     const file = await (await ctx.request(u.pathname + u.search)).arrayBuffer();
     expect(JSON.parse(new TextDecoder().decode(file))).toEqual(report());

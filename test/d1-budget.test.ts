@@ -78,9 +78,9 @@ it("bounds cold public, admin and hourly reads against 300,000 historical busine
         SELECT ?1||i,?2,'bn'||(1+i%50),?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`).bind(prefix,run.id,admin.user.id,now,future),
       db.prepare(seq(5000)+`INSERT INTO uploads(id,lease_id,run_id,user_id,kind,round,sha256,size_bytes,status,created_at,grant_times,last_grant_at)
         SELECT ?2||'/shards/'||?1||i||'/h',?1||i,?2,?3,'shard',1,'h',128,'committed',?4,json_array(?5),?4 FROM q`).bind(prefix,run.id,admin.user.id,now,Date.now()),
-      db.prepare(seq(5000)+`INSERT INTO selfplay_shards(id,run_id,node_id,user_id,lease_id,model_round,object_key,sha256,size_bytes,evals_spent,games_count,
+      db.prepare(seq(5000)+`INSERT INTO selfplay_shards(id,run_id,node_id,user_id,target_evals,model_round,object_key,sha256,size_bytes,evals_spent,games_count,
         rows_count,status,created_at,settled_at,model_rounds,consumed_in_round)
-        SELECT ?1||i,?2,'bn'||(1+i%50),?3,?1||i,1,?1||i,'h',128,64,1,10,'consumed',?4,?4,'[1]',1 FROM q`).bind(prefix,run.id,admin.user.id,now),
+        SELECT ?1||i,?2,'bn'||(1+i%50),?3,64,1,?1||i,'h',128,64,1,10,'consumed',?4,?4,'[1]',1 FROM q`).bind(prefix,run.id,admin.user.id,now),
       db.prepare("UPDATE task_leases SET status='completed',completed_at=? WHERE status='leased' AND run_id=?").bind(now,run.id),
     ]);
   }

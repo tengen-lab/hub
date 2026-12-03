@@ -36,7 +36,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 |---|---|---|
 | 看全部状态 | `GET /api/v1/admin/state` | 返回设置、用户、邀请码、训练线、节点；`comparisons` 为需四倍抽查的节点，`disputes` 列出有争议的两份成绩及其报告 |
 | 看存储 | `GET /api/v1/admin/storage` | 总占用、按线及文件种类的份数与字节数、逐份权重和存档的保护原因、最近核对的未登记对象。费用以当前占用估算，每月前 10 GB 免费，其余每 GB 0.015 美元 |
-| 预览或执行清理 | `POST /api/v1/admin/storage/cleanup` | `file_ids` 为 1 到 500 个明确的文件 id，`dry_run` 必填。返回 `count`、`bytes`、`file_ids`、`rejected`、`makes_unrecoverable` 和 `unrecoverable_files` |
+| 预览或执行清理 | `POST /api/v1/admin/storage/cleanup` | `file_ids` 为 1 到 500 个明确的文件 id，`dry_run` 必填。返回 `count`、`bytes`、`file_ids`、`rejected`、`makes_unrecoverable`、`unrecoverable_files` 和 `unregistered_files` |
 | 看操作记录 | `GET /api/v1/admin/audit` | `limit` 1 到 200，默认 50；翻页用 `before=<上一页最后一条的 id>`。系统停用节点的操作为 `system.node.quarantine`，详情中 `source` 为 `system` |
 | 审批、停用用户 | `POST /api/v1/admin/users/:id/approve` | `approval_status`：`pending`、`approved`、`rejected`、`suspended`；`can_learn`、`can_evaluate` 可选 |
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
@@ -116,3 +116,5 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 先用 `dry_run: true` 看释放量和保留原因。执行时将选定的 id 原样放入 `file_ids` 并设置 `dry_run: false`。Hub 在标记删除时重新核对引用；审批后的每笔清理会记下操作人、文件 id、字节数和不可恢复的文件。
 
 归档线允许清理所有文件。删除最新可恢复的存档或它同轮的对弈权重，必须另传 `allow_unrecoverable: true`。缺少确认时，只跳过这些文件。删除后恢复接口返回 409 `archived_run_unrecoverable`。其他训练线始终保留这两类文件。已公布的战绩和样局随训练线继续显示。
+
+每日盘点只统计未登记文件。删除预览中列于 `unregistered_files` 的文件须另传 `allow_unregistered: true`。仅传 `allow_unrecoverable` 时仍保留。Hub 执行时再次核对文件已上传满一天、尚未登记，并把此次确认记入操作记录。

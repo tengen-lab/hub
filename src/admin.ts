@@ -27,9 +27,7 @@ export async function getAdminState(env: Env) {
         `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
       ).all<TrainingRunRow>(),
       env.DB.prepare(
-        `SELECT n.*, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name,
-           (SELECT l.error_text FROM task_leases l WHERE l.node_id = n.id AND l.status = 'failed'
-             AND (instr(l.error_text, 'device_self_check_failed') = 1 OR instr(l.error_text, 'verifier_self_test_failed') = 1) ORDER BY l.completed_at DESC LIMIT 1) AS self_check_failure
+        `SELECT n.*, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
          FROM node_presence n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,

@@ -1,4 +1,5 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import worker from "../src/index";
 import { reconcileStorage } from "../src/storage-admin";
 import { sweepArtifacts } from "../src/uploads";
 import { setup, learnRound, playShard } from "./training";
@@ -19,11 +20,12 @@ async function fixture() {
     file_ids: string[],
     dry_run: boolean,
     allow_unrecoverable = false,
+    allow_unregistered = false,
   ) =>
     (await (
       await ctx.request("/api/v1/admin/storage/cleanup", {
         cookie: admin.cookie,
-        body: { file_ids, dry_run, allow_unrecoverable },
+        body: { file_ids, dry_run, allow_unrecoverable, allow_unregistered },
       })
     ).json()) as any;
   const patch = (status: string) =>
@@ -61,6 +63,7 @@ it("owns storage totals per kind and requires admin access to preview or delete"
   for (const bad of [
     { file_ids: [], dry_run: true },
     { file_ids: ["x"] },
+    { file_ids: ["x"], dry_run: false, allow_unregistered: "yes" },
     { file_ids: Array(501).fill("x"), dry_run: false },
   ]) {
     expect(
@@ -175,7 +178,18 @@ it("reconciles observed sizes and orphan ages, and clears stale inventory after 
   await reconcileStorage(ctx.env, t + day, true);
   expect((await get()).inventory.orphan_bytes).toBe(7);
   await sweepArtifacts(ctx.env, t + 2 * day);
-  expect(await ctx.env.ARTIFACT_BUCKET.head("extra")).toBeNull();
+  expect(await ctx.env.ARTIFACT_BUCKET.head("extra")).toBeTruthy();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(t + 2 * day);
+  try {
+    const ids = ["@orphan/extra"];
+    expect(await cleanup(ids, true)).toMatchObject({ count: 1, bytes: 7, unregistered_files: ids });
+    expect(await cleanup(ids, false, true)).toMatchObject({ count: 0, rejected: [{ id: ids[0], reason: "unregistered_confirmation_required" }] });
+    expect(await ctx.env.ARTIFACT_BUCKET.head("extra")).toBeTruthy();
+    expect(await cleanup(ids, false, false, true)).toMatchObject({ count: 1, file_ids: ids });
+    expect(await ctx.env.ARTIFACT_BUCKET.head("extra")).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
   expect((await get()).inventory.orphan_files).toBe(0);
   const live = first.runs[0].files.find((f: any) => f.kind === "resume");
   await ctx.env.ARTIFACT_BUCKET.delete(live.id);
@@ -223,6 +237,8 @@ it("lets an admin delete a published historical weight while keeping its rating 
     (f: any) => f.round === 2 && f.kind === "actor_model",
   );
   expect((await cleanup([model.id], false)).count).toBe(1);
+  await worker.scheduled({ scheduledTime: Date.now() + 4 * day } as ScheduledController, ctx.env);
+  expect(await ctx.env.DB.prepare("SELECT id FROM uploads WHERE id=?").bind(model.id).first()).toBeNull();
   const r = (await (await ctx.request(`/api/v1/runs/${run.id}`)).json()) as any;
   expect(r.evals.find((e: any) => e.milestone === 2)).toMatchObject({
     status: "completed",
@@ -230,4 +246,27 @@ it("lets an admin delete a published historical weight while keeping its rating 
     win_rate: 1,
     sample_games_json: JSON.stringify(sample),
   });
+});
+
+it("preserves every R2 object across hourly sweeps and daily inventories after the upload registry is lost", async () => {
+  const { ctx, get } = await fixture();
+  const files = async () => (await ctx.env.ARTIFACT_BUCKET.list()).objects.map(o => [o.key, o.etag, o.size]);
+  const original = await files();
+  expect(original.length).toBeGreaterThan(3);
+  await ctx.env.DB.prepare("DELETE FROM uploads").run();
+  const midnight = new Date();
+  midnight.setUTCHours(0, 0, 0, 0);
+  for (const offset of [2, 2.5, 3, 8, 30]) {
+    const t = midnight.getTime() + offset * day;
+    await worker.scheduled({ scheduledTime: t } as ScheduledController, ctx.env);
+    expect(await files()).toEqual(original);
+    if (offset === 2) {
+      // A lost response to a manual deletion must never turn its mark into an automatic R2 deletion.
+      await ctx.env.DB.prepare("UPDATE storage_orphans SET deleting=1,cleanup_id='interrupted',claimed_at=? WHERE object_key=?")
+        .bind(new Date(t).toISOString(), original[0][0]).run();
+    }
+  }
+  const stats = await get();
+  expect(stats.inventory.orphan_files).toBe(original.length);
+  expect(stats.total_bytes).toBe(original.reduce((n, row) => n + Number(row[2]), 0));
 });

@@ -1,10 +1,8 @@
 import type { Identity } from "./auth";
 import type { Env } from "./types";
 import {
-  claimOrphans,
   claimUploads,
-  deleteMarked,
-  inspectOrphans,
+  deleteMarkedUploads,
   type Deletion,
 } from "./uploads";
 
@@ -67,6 +65,43 @@ export async function getStorage(env: Env) {
   };
 }
 
+// 删除前重新查桶，文件可能在上次盘点后被替换。
+async function inspectOrphans(env: Env, keys: string[], now: number) {
+  const result = new Map<string, { bytes: number; reason: string | null }>();
+  for (let i = 0; i < keys.length; i += 16) {
+    await Promise.all(keys.slice(i, i + 16).map(async key => {
+      const head = await env.ARTIFACT_BUCKET.head(key);
+      const reason = !head ? "unknown_file" : head.uploaded.getTime() > now - DAY ? "orphan_too_new" : null;
+      result.set(key, { bytes: head?.size ?? 0, reason });
+    }));
+  }
+  return result;
+}
+
+function claimOrphans(db: D1Database, observed: {key:string;bytes:number}[], now: number, operation: string) {
+  return db.prepare(`UPDATE storage_orphans AS o SET deleting=1,cleanup_id=?1,claimed_at=?4,
+      size_bytes=(SELECT j.value->>'$.bytes' FROM json_each(?2) j WHERE j.value->>'$.key'=o.object_key)
+    WHERE o.object_key IN (SELECT value->>'$.key' FROM json_each(?2)) AND (o.deleting=0 OR o.claimed_at<=?3)
+      AND o.uploaded_at<=?3 AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted')
+    RETURNING '@orphan/'||object_key AS id,object_key,size_bytes AS bytes`)
+    .bind(operation,JSON.stringify(observed),new Date(now-DAY).toISOString(),new Date(now).toISOString());
+}
+
+async function deleteConfirmedOrphans(env: Env, orphans: Deletion[], operation: string) {
+  if (!orphans.length) return;
+  const keys = orphans.map(o => o.object_key);
+  const selected = JSON.stringify(keys);
+  try {
+    await env.ARTIFACT_BUCKET.delete(keys);
+  } catch (err) {
+    await env.DB.prepare(`UPDATE storage_orphans SET deleting=0,cleanup_id=NULL,claimed_at=NULL
+      WHERE object_key IN (SELECT value FROM json_each(?)) AND cleanup_id=?`).bind(selected, operation).run();
+    throw err;
+  }
+  await env.DB.prepare(`DELETE FROM storage_orphans WHERE object_key IN (SELECT value FROM json_each(?))
+    AND cleanup_id=?`).bind(selected, operation).run();
+}
+
 export async function cleanupStorage(
   env: Env,
   admin: Identity,
@@ -74,6 +109,7 @@ export async function cleanupStorage(
     file_ids?: unknown;
     dry_run?: unknown;
     allow_unrecoverable?: unknown;
+    allow_unregistered?: unknown;
   },
 ) {
   if (
@@ -83,7 +119,8 @@ export async function cleanupStorage(
     !body.file_ids.every((v) => typeof v === "string" && v.length > 0) ||
     typeof body.dry_run !== "boolean" ||
     (body.allow_unrecoverable !== undefined &&
-      typeof body.allow_unrecoverable !== "boolean")
+      typeof body.allow_unrecoverable !== "boolean") ||
+    (body.allow_unregistered !== undefined && typeof body.allow_unregistered !== "boolean")
   ) {
     return Response.json({ error: "invalid_cleanup_request" }, { status: 400 });
   }
@@ -100,8 +137,8 @@ export async function cleanupStorage(
   const plan = env.DB.prepare(
     `WITH wanted AS (SELECT value AS id FROM json_each(?))
     SELECT w.id,f.run_id,COALESCE(f.stored_bytes,o.size_bytes,0) AS bytes,COALESCE(f.breaks_resume,0) AS breaks_resume,
-      CASE WHEN f.id IS NOT NULL THEN f.protection WHEN o.object_key IS NULL THEN 'unknown_file' WHEN o.deleting THEN 'deleting'
-       WHEN o.uploaded_at>? THEN 'orphan_too_new' WHEN EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted') THEN 'registered' END AS protection
+      CASE WHEN f.id IS NOT NULL THEN f.protection WHEN o.object_key IS NULL THEN 'unknown_file' WHEN o.deleting AND o.claimed_at>?2 THEN 'deleting'
+       WHEN o.uploaded_at>?2 THEN 'orphan_too_new' WHEN EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted') THEN 'registered' END AS protection
     FROM wanted w LEFT JOIN storage_files f ON f.id=w.id LEFT JOIN storage_orphans o ON w.id LIKE '@orphan/%' AND o.object_key=substr(w.id,9)`,
   ).bind(selected, new Date(now - DAY).toISOString());
   let rows: FilePlan[];
@@ -117,7 +154,7 @@ export async function cleanupStorage(
         body.allow_unrecoverable === true,
         op,
       ),
-      claimOrphans(env.DB, oldObjects, now, op),
+      claimOrphans(env.DB, body.allow_unregistered === true ? oldObjects : [], now, op),
       env.DB.prepare(
         `WITH claimed(id,bytes,critical) AS (
         SELECT f.id,COALESCE(f.stored_bytes,0),f.breaks_resume FROM uploads u JOIN storage_files f ON u.id=f.id
@@ -125,7 +162,7 @@ export async function cleanupStorage(
         UNION ALL SELECT '@orphan/'||object_key,size_bytes,0 FROM storage_orphans WHERE object_key IN (SELECT value FROM json_each(?3)) AND cleanup_id=?2
       ) INSERT INTO audit_log(actor_user_id,actor_key_id,actor_key_name,action,target_type,target_id,detail_json,created_at)
         SELECT ?4,?5,?6,'admin.storage.cleanup','storage',?2,json_object('requested',json(?1),'file_ids',json_group_array(id),
-          'bytes',COALESCE(SUM(bytes),0),'allow_unrecoverable',json(?7),'unrecoverable_files',json_group_array(id) FILTER(WHERE critical)),?8 FROM claimed`,
+          'bytes',COALESCE(SUM(bytes),0),'allow_unrecoverable',json(?7),'allow_unregistered',json(?9),'unrecoverable_files',json_group_array(id) FILTER(WHERE critical)),?8 FROM claimed`,
       ).bind(
         selected,
         op,
@@ -135,18 +172,19 @@ export async function cleanupStorage(
         admin.keyName ?? null,
         JSON.stringify(body.allow_unrecoverable === true),
         new Date(now).toISOString(),
+        JSON.stringify(body.allow_unregistered === true),
       ),
     ]);
     rows = snapshot.results;
     const accepted = new Set(
       [...files.results, ...orphans.results].map((f) => f.id),
     );
-    for (const row of rows)
-      if (!accepted.has(row.id) && !row.protection)
-        row.protection = row.breaks_resume
-          ? "confirmation_required"
-          : "unavailable";
-    await deleteMarked(env, files.results, orphans.results);
+    for (const row of rows) {
+      if (accepted.has(row.id) || row.protection) continue;
+      if (row.id.startsWith("@orphan/") && !body.allow_unregistered) row.protection = "unregistered_confirmation_required";
+      else row.protection = row.breaks_resume ? "confirmation_required" : "unavailable";
+    }
+    await Promise.all([deleteMarkedUploads(env, files.results), deleteConfirmedOrphans(env, orphans.results, op)]);
   }
   for (const row of rows) {
     const seen = row.id.startsWith("@orphan/")
@@ -171,6 +209,7 @@ export async function cleanupStorage(
         r.breaks_resume &&
         (r.protection === null || r.protection === "confirmation_required"),
     ),
+    unregistered_files: chosen.filter((r) => r.id.startsWith("@orphan/")).map((r) => r.id),
     unrecoverable_files: rows
       .filter((r) => r.breaks_resume)
       .map((r) => ({ id: r.id, run_id: r.run_id })),
@@ -224,14 +263,16 @@ export async function reconcileStorage(
         `INSERT INTO storage_orphans(object_key,size_bytes,uploaded_at)
         SELECT j.value->>'$.key',j.value->>'$.bytes',j.value->>'$.uploaded' FROM json_each(?1) j
         WHERE NOT EXISTS(SELECT 1 FROM uploads u WHERE u.id=j.value->>'$.key' AND u.status<>'deleted')
-        ON CONFLICT(object_key) DO UPDATE SET size_bytes=excluded.size_bytes,uploaded_at=excluded.uploaded_at
-        WHERE storage_orphans.deleting=0 AND (size_bytes<>excluded.size_bytes OR uploaded_at<>excluded.uploaded_at)`,
-      ).bind(json),
+        ON CONFLICT(object_key) DO UPDATE SET size_bytes=excluded.size_bytes,uploaded_at=excluded.uploaded_at,
+          deleting=0,cleanup_id=NULL,claimed_at=NULL
+        WHERE (storage_orphans.deleting=0 AND (size_bytes<>excluded.size_bytes OR uploaded_at<>excluded.uploaded_at))
+          OR (storage_orphans.deleting=1 AND claimed_at<=?2)`,
+      ).bind(json, new Date(now - DAY).toISOString()),
       env.DB.prepare(
-        `DELETE FROM storage_orphans WHERE object_key>?1 AND (?2 IS NULL OR object_key<=?2) AND deleting=0
+        `DELETE FROM storage_orphans WHERE object_key>?1 AND (?2 IS NULL OR object_key<=?2) AND (deleting=0 OR claimed_at<=?4)
         AND (object_key NOT IN (SELECT value->>'$.key' FROM json_each(?3)) OR EXISTS
           (SELECT 1 FROM uploads u WHERE u.id=storage_orphans.object_key AND u.status<>'deleted'))`,
-      ).bind(previous ?? "", high, json),
+      ).bind(previous ?? "", high, json, new Date(now - DAY).toISOString()),
     ]);
     previous = high;
     cursor = page.truncated ? page.cursor : undefined;

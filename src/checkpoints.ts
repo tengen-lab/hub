@@ -4,7 +4,7 @@ import type { TrainingRunRow } from "./types";
 export interface LiveSession { run_id: string; epoch: number; round: number; session_id: string }
 
 export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow, now: string) {
-  // 此写入复核存档持有者并递增 epoch，rollback_training 同步回退关联数据，见 docs/d1-triggers.md。
+  // 此写入复核学习会话持有者并递增 epoch，rollback_training 同步回退关联数据，见 docs/d1-triggers.md。
   const updated = await db.prepare(
     `UPDATE training_runs AS r SET epoch = epoch + 1, current_round = latest_resume_round,
        session_node = NULL, session_id = NULL, learned_at = NULL, updated_at = ?1,

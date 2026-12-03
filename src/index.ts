@@ -36,7 +36,7 @@ import { completeLease, failLease, heartbeatLease, leaseNextTask, registerNode, 
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
-import { requestUpload, sweepArtifacts } from "./uploads";
+import { requestUpload, sweepArtifacts, pruneTrainingHistory } from "./uploads";
 
 type HubEnv = { Bindings: Env; Variables: { auth: Auth; identity: Identity } };
 
@@ -406,7 +406,8 @@ export default {
     const now=_event.scheduledTime || Date.now();
     await reconcileStorage(env,now,new Date(now).getUTCHours()===0);
     await sweepExpiredLeases(env.DB);
-    const [deleted] = await Promise.all([sweepArtifacts(env), compareNodes(env.DB)]);
+    const [deleted] = await Promise.all([sweepArtifacts(env, now), compareNodes(env.DB)]);
+    await pruneTrainingHistory(env.DB, now);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
   },
 } satisfies ExportedHandler<Env>;
