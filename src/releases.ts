@@ -1,0 +1,103 @@
+const latestTtl = "public, max-age=60";
+const versionTtl = "public, max-age=31536000, immutable";
+const maxCacheBytes = 512_000_000;
+const notFound = () => new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+
+async function latestVersion(bucket: R2Bucket, cache: Cache, origin: string) {
+  const key = new URL("/releases/latest", origin).href;
+  const cached = await cache.match(key);
+  if (cached) return cached.text();
+  const pointer = await bucket.get("latest");
+  if (!pointer) return null;
+  if (pointer.size > 1024) {
+    await pointer.body.cancel();
+    return null;
+  }
+  const version = (await pointer.text()).trim();
+  if (!/^[1-9][0-9]*$/.test(version)) return null;
+  await cache.put(key, new Response(version, { headers: { "Cache-Control": latestTtl } }));
+  return version;
+}
+
+function byteRange(header: string, size: number) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match || (!match[1] && !match[2]) || !size) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+  return start <= end ? { offset: start, length: end - start + 1 } : null;
+}
+
+export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: Pick<ExecutionContext, "waitUntil">) {
+  if (request.method !== "HEAD" && request.method !== "GET") {
+    return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  const url = new URL(request.url);
+  const path = url.pathname === "/install.sh" ? "/releases/latest/download/install.sh" : url.pathname;
+  const match = /^\/releases\/(?:download\/v([1-9][0-9]*)|latest\/download)\/([^/]+)$/.exec(path);
+  if (!match) return notFound();
+  const fixedVersion = match[1];
+  let filename: string;
+  try { filename = decodeURIComponent(match[2]); } catch { return notFound(); }
+  if (/[^A-Za-z0-9._+-]/.test(filename) || filename === "." || filename === "..") return notFound();
+  const cache = await caches.open("hub-releases");
+  const version = fixedVersion ?? await latestVersion(bucket, cache, url.origin);
+  if (!version) return notFound();
+
+  const objectKey = `v${version}/${filename}`;
+  if (objectKey.length > 1024) return notFound();
+  const cacheKey = new URL(`/releases/download/${objectKey}`, url.origin).href;
+  const cached = await cache.match(cacheKey);
+  const range = request.method === "GET" && request.headers.get("Range");
+  const condition = request.headers.get("If-None-Match");
+  const needsMetadata = request.method === "HEAD" || range || condition;
+  const full = !cached && !needsMetadata ? await bucket.get(objectKey) : null;
+  const object = !cached && needsMetadata ? await bucket.head(objectKey) : full;
+  if (!cached && !object) return notFound();
+  const size = cached ? Number(cached.headers.get("Content-Length")) : object!.size;
+  const etag = cached ? cached.headers.get("ETag")! : object!.httpEtag;
+  const headers = new Headers({
+    "Cache-Control": fixedVersion ? versionTtl : latestTtl,
+    "Accept-Ranges": "bytes",
+    "Content-Type": filename === "install.sh" ? "text/plain; charset=utf-8" : "application/octet-stream",
+    "ETag": etag,
+  });
+  if (condition?.split(",").some(tag => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag)) {
+    void cached?.body?.cancel();
+    return new Response(null, { status: 304, headers });
+  }
+  if (range && (!request.headers.has("If-Range") || request.headers.get("If-Range") === etag)) {
+    void cached?.body?.cancel();
+    const part = byteRange(range, size);
+    if (!part) {
+      headers.set("Content-Range", `bytes */${size}`);
+      return new Response(null, { status: 416, headers });
+    }
+    const end = part.offset + part.length - 1;
+    headers.set("Content-Range", `bytes ${part.offset}-${end}/${size}`);
+    headers.set("Content-Length", String(part.length));
+    if (cached) {
+      const slice = await cache.match(new Request(cacheKey, { headers: { Range: `bytes=${part.offset}-${end}` } }));
+      if (slice?.status === 206) return new Response(slice.body, { status: 206, headers });
+      void slice?.body?.cancel();
+    }
+    const slice = await bucket.get(objectKey, { range: part });
+    return slice ? new Response(slice.body, { status: 206, headers }) : notFound();
+  }
+  headers.set("Content-Length", String(size));
+  if (request.method === "HEAD") {
+    void cached?.body?.cancel();
+    return new Response(null, { headers });
+  }
+  if (cached) return new Response(cached.body, { headers });
+  const file = full ?? await bucket.get(objectKey);
+  if (!file) return notFound();
+  if (size <= maxCacheBytes) {
+    // Independent streams keep a slow client from buffering a large cache fill in Worker memory.
+    const cacheHeaders = new Headers(headers);
+    cacheHeaders.set("Cache-Control", versionTtl);
+    ctx.waitUntil(bucket.get(objectKey).then(copy => {
+      if (copy) return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
+    }));
+  }
+  return new Response(file.body, { headers });
+}

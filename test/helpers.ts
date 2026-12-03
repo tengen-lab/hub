@@ -1,4 +1,4 @@
-import { applyD1Migrations, type D1Migration, reset } from "cloudflare:test";
+import { applyD1Migrations, createExecutionContext, type D1Migration, reset, waitOnExecutionContext } from "cloudflare:test";
 import { env as bindings } from "cloudflare:workers";
 import { afterEach, beforeEach } from "vitest";
 import worker from "../src/index";
@@ -16,6 +16,7 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
   const env: Env = {
     DB: runtime.DB,
     ARTIFACT_BUCKET: runtime.ARTIFACT_BUCKET,
+    RELEASES: runtime.RELEASES,
     ASSETS: {
       fetch: async () => new Response("<html></html>", { headers: { "content-type": "text/html" } }),
     } as unknown as Fetcher,
@@ -44,7 +45,8 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
     if (finalMethod === "GET" && /^\/api\/v1\/(dashboard\/overview|auth-meta|runs\/|games)/.test(path)) {
       await (await caches.open("hub-public-v3")).delete(new URL(path, ORIGIN).href);
     }
-    return worker.fetch(
+    const execution = createExecutionContext();
+    const response = await worker.fetch(
       new Request(new URL(path, ORIGIN), {
         method: finalMethod,
         headers: {
@@ -57,8 +59,10 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
         },
         body: rawBody !== undefined ? rawBody : body === undefined ? undefined : JSON.stringify(body),
       }),
-      env,
+      env, execution,
     );
+    await waitOnExecutionContext(execution);
+    return response;
   };
 
   const signupAndLogin = async (

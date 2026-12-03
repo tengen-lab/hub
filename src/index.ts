@@ -38,6 +38,7 @@ import { GAME_CATALOG } from "./games";
 import { completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
+import { downloadRelease } from "./releases";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
 import { requestUpload, sweepArtifacts, pruneTrainingHistory } from "./uploads";
 
@@ -104,6 +105,10 @@ app.all("/api/auth/*", async (c) => {
 app.all("/api/v1/blobs/*", (c) => handleBlob(c.env, c.req.raw));
 
 // ---------------------------------------------------------------- 公开只读
+
+for (const path of ["/install.sh", "/releases/*"]) {
+  app.all(path, c => downloadRelease(c.req.raw, c.env.RELEASES, c.executionCtx));
+}
 
 for (const path of ["/api/v1/dashboard/overview", "/api/v1/games", "/api/v1/runs/:id{.*}", "/api/v1/auth-meta"]) {
   app.on("GET", path, async (c, next) => cachedPublic(c.req.raw, async () => { await next(); return c.res; }));

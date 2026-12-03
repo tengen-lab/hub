@@ -3,6 +3,7 @@ export * from "./domain";
 export interface Env {
   DB: D1Database;
   ARTIFACT_BUCKET: R2Bucket;
+  RELEASES: R2Bucket;
   ASSETS: Fetcher;
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;

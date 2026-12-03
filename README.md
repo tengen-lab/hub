@@ -30,6 +30,8 @@ npm run dev
 
 权重和棋谱怎么上传、核对、清理，见 [产物文档](docs/artifacts.md)。租约、校验停用与训练回退涉及的数据库规则，见 [D1 触发器](docs/d1-triggers.md)。
 
+客户端安装包使用独立的 R2 桶 `tengen-releases`，建桶和发布步骤见[客户端发布](docs/releases.md)。
+
 ## 验证
 
 ```bash

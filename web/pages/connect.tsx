@@ -463,14 +463,32 @@ const MyNodes = ({ me }: { me: Me }) => (
 
 // ---------------------------------------------------------------- 上手步骤
 
+export function InstallStep() {
+  const installer = useQuery({
+    queryKey: ["release-installer"],
+    staleTime: 60_000,
+    queryFn: async () => {
+      const response = await fetch("/install.sh", { method: "HEAD" });
+      if (response.status === 404) return false;
+      if (!response.ok) throw new Error("安装包暂时无法访问");
+      return true;
+    },
+  });
+  return (
+    <li>
+      <h3>安装客户端</h3>
+      <p>支持 Linux x86_64 和 NVIDIA 显卡，Windows 请使用 WSL2。无需编译环境或 Python。</p>
+      {installer.data ? <Command text="curl -fsSL https://tengen.atoma.one/install.sh | sh" /> :
+        <p className="quiet">{installer.isError ? "安装包暂时无法访问" : installer.isPending ? "正在检查安装包…" : "安装包准备中"}</p>}
+      {(installer.data || installer.isError) && <a href="https://github.com/tengen-lab/engine/releases/latest">GitHub 备用下载</a>}
+    </li>
+  );
+}
+
 function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
   return (
     <ol className="steps">
-      <li>
-        <h3>安装客户端</h3>
-        <p>需要 Linux x86_64 和 NVIDIA 显卡。Windows 请使用 WSL2。</p>
-        <Command text="curl -fsSL https://github.com/tengen-lab/engine/releases/latest/download/install.sh | sh" />
-      </li>
+      <InstallStep />
       <li>
         <h3>登录这台机器</h3>
         <Command text="tengen login --hub https://tengen.atoma.one" />

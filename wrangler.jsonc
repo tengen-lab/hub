@@ -46,6 +46,10 @@
     {
       "binding": "ARTIFACT_BUCKET",
       "bucket_name": "tengen-hub-artifacts"
+    },
+    {
+      "binding": "RELEASES",
+      "bucket_name": "tengen-releases"
     }
   ]
 }
