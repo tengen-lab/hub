@@ -119,7 +119,9 @@ describe("local checkpoints and artifact retention", () => {
     expect(leases.filter(Boolean)).toHaveLength(1);
     const restart = leases.find((l) => l)!;
     expect(restart.payload).toMatchObject({ run: { epoch: 1 }, target_round: 4, resume_download: { sha256: durable.current_resume_sha256 },
-      verify_models: [{ round: 3 }], shards: [{ model_round: 3 }] });
+      verify_models: [{ round: 3 }], shards: [{ model_round: 3, producer_epoch: 0 }] });
+    expect(await ctx.env.DB.prepare("SELECT epoch, producer_epoch FROM selfplay_shards WHERE id=?")
+      .bind(restart.payload.shards[0].shard_id).first()).toEqual({ epoch: 1, producer_epoch: 0 });
     await prepareRound(ctx, peer, restart);
     expect((await complete(ctx, peer, restart.lease_id, learned(restart))).status).toBe(200);
     expect(await ctx.env.DB.prepare("SELECT evals_contributed FROM worker_nodes WHERE id = ?").bind(actor.nodeId).first("evals_contributed")).toBe(credits);
@@ -129,6 +131,10 @@ describe("local checkpoints and artifact retention", () => {
     const actorLease = (await lease(ctx, actor, "actor"))!;
     expect(actorLease.payload.run.epoch).toBe(1);
     expect(new URL(actorLease.payload.model_download.url).pathname).toContain(active.latest_actor_model_key);
+    await upload(ctx, actor, actorLease.lease_id, "shard", "new branch");
+    expect((await complete(ctx, actor, actorLease.lease_id, { kind: "self_play_done", epoch: 1, model_rounds: [4] })).status).toBe(200);
+    const next = (await lease(ctx, peer, "learner"))!;
+    expect(next.payload.shards).toMatchObject([{ producer_epoch: 1, model_round: 4 }]);
   });
 
   it("reuses digest-specific keys, bills each grant and rejects a fifth distinct version atomically", async () => {
@@ -197,6 +203,23 @@ describe("local checkpoints and artifact retention", () => {
     await prepareRound(ctx, replacement, restart!);
     expect((await complete(ctx, replacement, restart!.lease_id, learned(restart!))).status).toBe(200);
     expect((await state(ctx, run.id)).current_round).toBe(2);
+  });
+
+  it("honors a proven rule violation found while replaying a previously credited shard", async () => {
+    const { ctx, learner, actor, node } = await setup({ milestone_interval: 16 });
+    await learnRound(ctx, learner); await playShard(ctx, actor); await learnRound(ctx, learner);
+    const peer = await node("recovery", ["learner"]);
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
+    const replay = (await lease(ctx, peer, "learner"))!;
+    expect(replay.payload.shards[0].producer_epoch).toBe(0);
+    expect(replay.payload.run.epoch).toBe(1);
+    await prepareRound(ctx, peer, replay);
+    expect((await complete(ctx, peer, replay.lease_id, { ...learned(replay), shard_verdicts: [
+      verdict(replay.payload.shards[0].shard_id, { outcome: "rejected", reason_code: "violation", reason: "终局后仍有着法",
+        evals_verified: 0, games_verified: 0, log_e: 2 }),
+    ] })).status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT status, evidence, evals_contributed FROM worker_nodes WHERE id=?").bind(actor.nodeId).first())
+      .toEqual({ status: "quarantined", evidence: 0, evals_contributed: 60 });
   });
 
   it("binds the base64 checksum in both upload paths and rejects changed or missing relay headers", async () => {

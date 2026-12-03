@@ -403,6 +403,7 @@ export async function leaseNextTask(
             node_id: string | null;
             model_round: number;
             model_rounds: string;
+            producer_epoch: number;
             target_evals: number;
             check_level: string;
             object_key: string;
@@ -437,6 +438,7 @@ export async function leaseNextTask(
               size_bytes: sh.size_bytes,
               model_round: sh.model_round,
               node_id: sh.node_id,
+              producer_epoch: sh.producer_epoch,
               model_rounds: JSON.parse(sh.model_rounds) as number[],
               target_evals: sh.target_evals,
               check_level: sh.check_level,
@@ -688,8 +690,8 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, lease_id, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, settled_at, verdict, reason_code
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -706,7 +708,7 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds), Number(rep.epoch), isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.run.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
       ),
       up.commit,
       ...timing, releasedNode,

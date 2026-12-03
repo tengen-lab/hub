@@ -112,8 +112,10 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
            first_wins = first_wins + excluded.first_wins, draws = draws + excluded.draws, second_wins = second_wins + excluded.second_wins`,
       ).bind(runId, node, JSON.stringify(v.outcomes)));
     }
-    if (!credited.has(v.shard_id) && v.outcome !== "deferred") {
-      evidence.push(...assessEvidence(db, node, runId, `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`, v.reason_code, v.log_e));
+    if (v.outcome !== "deferred") {
+      // Replaying a shard after rollback must not count its statistical evidence twice.
+      const logE = credited.has(v.shard_id) ? null : v.log_e;
+      evidence.push(...assessEvidence(db, node, runId, `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`, v.reason_code, logE));
     }
   }
   // All shards included in this checkpoint are consumed before quarantining the remaining backlog.

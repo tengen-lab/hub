@@ -66,4 +66,3 @@ export async function playShard(ctx: Ctx, n: TestNode) {
   expect((await complete(ctx, n, l.lease_id, { kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: 64 })).status).toBe(200);
   return l;
 }
-
