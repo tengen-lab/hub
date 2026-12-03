@@ -2384,7 +2384,8 @@ input[type="radio"] {
     grid-template-columns: 124px minmax(0, 1fr);
     gap: 14px;
   }
-  .brand small {
+  .brand small,
+  .poll.demo {
     display: none;
   }
   .account {
