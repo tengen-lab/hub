@@ -1,8 +1,8 @@
-// 天梯：一个棋种一张榜，外部引擎各档位和我们的权重排在一起。
+// 天梯：一个棋种一张。左边是登梯图，右边是排名，两边联动。
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useMemo, useState } from "react";
 import { gameSpec } from "../boards";
-import { niceTicks } from "../components/chart";
+import { Climb, type ClimbAxis } from "../components/climb";
 import { int, pct } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, ladderPools, type LadderEntry, type LadderPool } from "../ladder";
@@ -17,70 +17,57 @@ const subOf = (e: LadderEntry) => (e.kind === "anchor" ? budgetText(e.budget) : 
 function Row({
   e,
   rank,
-  at,
-  ticks,
   byId,
+  open,
+  on,
+  onToggle,
+  onFocus,
 }: {
   e: LadderEntry;
   rank: number;
-  ticks: number[];
-  at(elo: number): string;
   byId: Map<string, LadderEntry>;
+  open: boolean;
+  on: boolean;
+  onToggle(): void;
+  onFocus(id: string | null): void;
 }) {
-  const [open, setOpen] = useState(false);
   const net = e.kind === "net" ? e : null;
   const records = e.records
     .flatMap((r) => {
       const o = byId.get(r.opponent);
-      return o ? [{ r, o }] : [];
+      return o ? [{ o, score: net ? r.score : 1 - r.score }] : [];
     })
     .sort((a, b) => b.o.elo - a.o.elo);
-  const cls = `lad ${e.kind}${net?.top ? " best" : ""}${net && !net.confident ? " open" : ""}`;
+  const cls = `lad ${e.kind}${net?.top ? " best" : ""}${net && !net.confident ? " open" : ""}${on ? " on" : ""}`;
   return (
-    <li className={cls}>
-      <button type="button" className="lad-row" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <li className={cls} onPointerEnter={() => onFocus(e.id)} onPointerLeave={() => onFocus(null)}>
+      <button type="button" className="lad-row" aria-expanded={open} onClick={onToggle}>
         <span className="lad-rank num">{rank}</span>
+        <i className="lad-dot" aria-hidden="true" />
         <span className="lad-name">
           <b>{nameOf(e)}</b>
-          <span className="num">{subOf(e)}</span>
-          {net?.top && <span className="tag best">最强</span>}
-          {net?.latest && <span className="tag">最新</span>}
-          {net && !net.confident && (
-            <span className="tag" title="盘数太少或误差太大">
-              暂定
-            </span>
-          )}
-        </span>
-        <span className="lad-track" aria-hidden="true">
-          {ticks.map((t) => (
-            <i key={t} className="lad-tick" style={{ left: at(t) }} />
-          ))}
-          <i className="lad-err" style={{ left: at(e.elo - e.pm), right: `calc(100% - ${at(e.elo + e.pm)})` }} />
-          <i className="lad-dot" style={{ left: at(e.elo) }} />
+          <span className="num">
+            {subOf(e)}
+            {net?.latest && " · 最新"}
+            {net && !net.confident && " · 暂定"}
+          </span>
         </span>
         <span className="lad-elo num">
           <b>{signed(e.elo)}</b>
-          <small title={e.pm > 0 ? "约 95% 的误差范围" : "计分起点"}>{e.pm > 0 ? `± ${Math.round(e.pm)}` : "起点"}</small>
+          <small>{e.pm > 0 ? `± ${Math.round(e.pm)}` : "起点"}</small>
         </span>
       </button>
       {open && (
         <div className="lad-more">
           <ul>
-            {records.map(({ r, o }) => (
+            {records.map(({ o, score }) => (
               <li key={o.id}>
                 <span>
                   {nameOf(o)} <span className="num quiet">{subOf(o)}</span>
                 </span>
+                <b className="num">{pct(score)}</b>
                 <span className="lad-bar" aria-hidden="true">
-                  <i style={{ width: pct(e.kind === "net" ? r.score : 1 - r.score) }} />
-                </span>
-                <b className="num">{pct(e.kind === "net" ? r.score : 1 - r.score)}</b>
-                <span className="num quiet">
-                  {r.wins === null
-                    ? `${int(r.games)} 盘`
-                    : e.kind === "net"
-                      ? `${r.wins} 胜 ${r.draws} 和 ${r.losses} 负`
-                      : `${r.losses} 胜 ${r.draws} 和 ${r.wins} 负`}
+                  <i style={{ width: pct(score) }} />
                 </span>
               </li>
             ))}
@@ -98,34 +85,27 @@ function Row({
 
 function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
   const { entries, unlinked } = useMemo(() => buildLadder(pool), [pool]);
-  const [all, setAll] = useState<"key" | "all">("key");
+  const [axis, setAxis] = useState<ClimbAxis>("evals");
   const [budget, setBudget] = useState<string>();
-  const nets = entries.filter((e) => e.kind === "net");
-  const budgets = [...new Set(nets.map((e) => e.budget ?? 0))].sort((a, b) => a - b);
-  const active = budgets.map(String).includes(budget ?? "") ? Number(budget) : budgets[0];
-  const shown = entries.filter(
-    (e) => e.kind === "anchor" || ((e.budget ?? 0) === active && (all === "all" || e.best || e.latest)),
+  const [focus, setFocus] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const budgets = useMemo(
+    () => [...new Set(entries.flatMap((e) => (e.kind === "net" ? [e.budget ?? 0] : [])))].sort((a, b) => a - b),
+    [entries],
   );
-  const byId = new Map(shown.map((e) => [e.id, e])); // 展开战绩时只列榜上看得到的选手
-  const lo = Math.min(...shown.map((e) => e.elo - e.pm));
-  const hi = Math.max(...shown.map((e) => e.elo + e.pm));
-  const pad = (hi - lo) * 0.04 || 50;
-  const at = (elo: number) => `${((100 * (elo - lo + pad)) / (hi - lo + 2 * pad)).toFixed(2)}%`;
-  const ticks = niceTicks(lo, hi, 5);
+  const active = budgets.map(String).includes(budget ?? "") ? Number(budget) : budgets[0];
+  const onMap = useMemo(
+    () => entries.filter((e) => e.kind === "anchor" || (e.budget ?? 0) === active),
+    [entries, active],
+  );
+  // 排名里每条线只列最强和最新；在图上点了别的轮次，就把它也插进来
+  const listed = onMap.filter((e) => e.kind === "anchor" || e.best || e.latest || e.id === open);
+  const byId = new Map(listed.map((e) => [e.id, e]));
   const base = entries.find((e) => e.kind === "anchor" && e.pm === 0);
   return (
     <>
       <div className="controls games-filter">
         {filters}
-        <Seg<"key" | "all">
-          label="权重"
-          value={all}
-          options={[
-            ["key", "最强和最新"],
-            ["all", `全部 ${nets.filter((e) => (e.budget ?? 0) === active).length} 个`],
-          ]}
-          onChange={setAll}
-        />
         {budgets.length > 1 && (
           <Seg
             label="天元每步"
@@ -134,28 +114,39 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
             onChange={setBudget}
           />
         )}
+        <Seg<ClimbAxis>
+          label="横轴"
+          value={axis}
+          options={[
+            ["evals", "训练量"],
+            ["date", "日期"],
+          ]}
+          onChange={setAxis}
+        />
       </div>
       <div className="ladder">
-        <div className="lad-axis num" aria-hidden="true">
-          <span className="lad-scale">
-            {ticks.map((t) => (
-              <span key={t} style={{ left: at(t) }}>
-                {signed(t)}
-              </span>
+        <Climb entries={onMap} axis={axis} focus={focus ?? open} onFocus={setFocus} onPick={setOpen} />
+        <div>
+          <ol aria-label="排名">
+            {listed.map((e, i) => (
+              <Row
+                key={e.id}
+                e={e}
+                rank={i + 1}
+                byId={byId}
+                open={open === e.id}
+                on={focus === e.id}
+                onToggle={() => setOpen(open === e.id ? null : e.id)}
+                onFocus={setFocus}
+              />
             ))}
-          </span>
-          <span className="lad-elo">Elo</span>
+          </ol>
+          <p className="lad-base">
+            {base && `0 分 = ${nameOf(base)} ${subOf(base)}`}
+            {unlinked > 0 && ` · 另有 ${unlinked} 个权重没有共同对手，未列入`} · <Link to="/guide">怎么算的</Link>
+          </p>
         </div>
-        <ol>
-          {shown.map((e, i) => (
-            <Row key={e.id} e={e} rank={i + 1} at={at} ticks={ticks} byId={byId} />
-          ))}
-        </ol>
       </div>
-      <p className="lad-base">
-        {base && `0 分 = ${nameOf(base)} ${subOf(base)}`}
-        {unlinked > 0 && ` · 另有 ${unlinked} 个权重没有共同对手，未列入`} · <Link to="/guide">分数怎么算的</Link>
-      </p>
     </>
   );
 }
