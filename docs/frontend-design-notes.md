@@ -57,7 +57,7 @@
 
 ## 工程
 
-- 技术栈沿用 Cloudflare 官方的 React + Vite 路线：React 19、TanStack Router、TanStack Query、Hono，由 `@cloudflare/vite-plugin` 一起构建。页面是纯 SPA，静态文件由 Cloudflare 直接分发，只有 `/api/*` 进 Worker。
+- 技术栈沿用 Cloudflare 官方的 React + Vite 路线：React 19、TanStack Router、TanStack Query、Hono，由 `@cloudflare/vite-plugin` 一起构建。页面是纯 SPA，`/assets/` 下的构建产物由 Cloudflare 直接分发，页面和 `/api/*` 先进 Worker（页面要在那里把 http 跳到 https）。
 - 没选 TanStack Start 和 React Router 框架模式：它们的长处是服务端渲染，而本站靠轮询刷新，Rust 客户端又依赖固定的 `/api/v1` 协议，Worker 入口要自己掌握。
 - 没用 Tailwind 和现成组件库：版面是按棋谱书单独设计的，样式集中在 `web/style.css`。图表和棋盘是手写的 SVG 组件，不依赖图表库。
 - 接口类型直接复用 `src/domain.ts`，前后端改字段时类型检查会报错。
