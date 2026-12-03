@@ -105,7 +105,7 @@ export async function registerNode(
         now,
       )
       .run();
-    await writeAudit(env.DB, identity.id, "node.register", "worker_node", nodeId, {
+    await writeAudit(env.DB, identity, "node.register", "worker_node", nodeId, {
       node_name: body.node_name,
       gpu_name: gpuName,
     });

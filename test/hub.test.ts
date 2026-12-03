@@ -400,6 +400,88 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect((await overview()).summary.cost.estimated).toBeNull();
   });
 
+  it("lets admin keys manage but never run tasks or mint keys, and records which key acted", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { registration_mode: "open" } });
+    const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+    const mint = (cookie: string, body: object) => ctx.request("/api/v1/account/keys", { cookie, body });
+
+    // Only an admin may mint one; expiry is mandatory and bounded
+    expect((await mint(bob.cookie, { kind: "admin", name: "x" })).status).toBe(403);
+    expect((await mint(admin.cookie, { kind: "root", name: "x" })).status).toBe(400);
+    for (const days of [0, 366, 1.5, "30"]) {
+      expect((await mint(admin.cookie, { kind: "admin", expires_in_days: days })).status).toBe(400);
+    }
+    const minted = await mint(admin.cookie, { kind: "admin", name: "agent" });
+    expect(minted.status).toBe(201);
+    const { id, key, permissions, expires_at } = (await minted.json()) as any;
+    expect(permissions).toEqual({ admin: ["manage"] });
+    const ttlDays = (new Date(expires_at).getTime() - Date.now()) / 86_400_000;
+    expect(ttlDays).toBeGreaterThan(89);
+    expect(ttlDays).toBeLessThan(91);
+    const workerKey = ((await (await mint(admin.cookie, { name: "gpu" })).json()) as { key: string }).key;
+
+    const node = { node_name: "n", machine_fingerprint: "f", roles: ["actor"], capabilities: {} };
+    const nodeId = ((await (await ctx.request("/api/v1/nodes/register", { key: workerKey, body: node })).json()) as { node_id: string })
+      .node_id;
+
+    // Every admin operation works with the admin key, none with a worker key
+    const run = await ctx.request("/api/v1/admin/runs", { key, body: { title: "A", game: "go9", arm: "mini" } });
+    expect(run.status).toBe(201);
+    const runId = ((await run.json()) as { run: { id: string } }).run.id;
+    const ops: [string, string, object | undefined, number][] = [
+      ["GET", "/api/v1/admin/state", undefined, 200],
+      ["GET", "/api/v1/admin/audit", undefined, 200],
+      ["PATCH", "/api/v1/admin/settings", { registration_mode: "approval" }, 200],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { status: "paused" }, 200],
+      ["POST", `/api/v1/admin/runs/${runId}/notices`, { body: "暂停检查数据。" }, 201],
+      ["POST", "/api/v1/admin/invites", { note: "n" }, 201],
+      ["POST", `/api/v1/admin/users/${bob.user.id}/approve`, { approval_status: "approved" }, 200],
+      ["POST", `/api/v1/admin/nodes/${nodeId}/quarantine`, { quarantined: true }, 200],
+      // No form guards an agent's input, so wrong targets and values must not look like success
+      ["PATCH", "/api/v1/admin/runs/run_nope", { status: "paused" }, 404],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { priority: "high" }, 400],
+      ["POST", "/api/v1/admin/users/nope/approve", {}, 404],
+      ["POST", "/api/v1/admin/nodes/nope/quarantine", {}, 404],
+      ["POST", "/api/v1/admin/runs", { game: "chess", arm: "mini" }, 400],
+      ["POST", "/api/v1/admin/runs", { game: "go9", arm: "mini", target_rounds: "many" }, 400],
+    ];
+    for (const [method, path, body, status] of ops) {
+      expect([path, (await ctx.request(path, { key: workerKey, method, body })).status]).toEqual([path, 403]);
+      expect([path, (await ctx.request(path, { key, method, body })).status]).toEqual([path, status]);
+    }
+
+    // An admin key cannot act as a worker, nor create or revoke keys
+    expect((await ctx.request("/api/v1/nodes/register", { key, body: node })).status).toBe(403);
+    expect((await ctx.request("/api/v1/tasks/lease", { key, body: { node_id: "n", roles: ["actor"], games: [] } })).status).toBe(403);
+    expect((await ctx.request("/api/v1/account/keys", { key, body: { kind: "admin" } })).status).toBe(403);
+    expect((await ctx.request(`/api/v1/account/keys/${id}`, { key, method: "DELETE" })).status).toBe(403);
+
+    // The log tells the agent's key apart from the admin's own browser session
+    const audit = async (q = "") =>
+      ((await (await ctx.request(`/api/v1/admin/audit${q}`, { cookie: admin.cookie })).json()) as any).entries as any[];
+    const entries = await audit();
+    const find = (action: string) => entries.find((e) => e.action === action);
+    expect(find("admin.run.create")).toMatchObject({ actor_name: "Admin", actor_key_id: id, actor_key_name: "agent" });
+    expect(find("account.key.create")).toMatchObject({ actor_name: "Admin", actor_key_id: null });
+    expect(await audit(`?limit=1&before=${entries[0].id}`)).toEqual([entries[1]]);
+    expect((await ctx.request("/api/v1/admin/audit?limit=999", { key })).status).toBe(400);
+
+    // Suspending the owner disables the key at once; the browser session can still undo it
+    const setOwner = (approval_status: string) =>
+      ctx.request(`/api/v1/admin/users/${admin.user.id}/approve`, { cookie: admin.cookie, body: { approval_status } });
+    await setOwner("suspended");
+    expect((await ctx.request("/api/v1/admin/state", { key })).status).toBe(403);
+    expect((await setOwner("approved")).status).toBe(200);
+    expect((await ctx.request("/api/v1/admin/state", { key })).status).toBe(200);
+
+    // Revoked keys stop working immediately
+    await ctx.request(`/api/v1/account/keys/${id}`, { cookie: admin.cookie, method: "DELETE" });
+    expect((await ctx.request("/api/v1/admin/state", { key })).status).toBe(401);
+    expect((await audit())[0]).toMatchObject({ action: "account.key.revoke", target_id: id });
+  });
+
   it("refuses every API route, including signed blobs, when the signing secret is missing or weak", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const secret of ["", "too-short"]) {

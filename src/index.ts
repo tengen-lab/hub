@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import {
   getAdminState,
+  handleAdminAudit,
   handleAdminCreateInvite,
   handleAdminCreateNotice,
   handleAdminCreateRun,
@@ -12,11 +13,12 @@ import {
 } from "./admin";
 import { writeAudit } from "./audit";
 import {
+  ADMIN_KEY_PERMISSIONS,
   assertAuthSecret,
   type Auth,
   authenticate,
   createAuth,
-  createWorkerKey,
+  createKey,
   deviceTokenResponse,
   enabledProviders,
   type Identity,
@@ -217,7 +219,7 @@ app.post("/api/v1/account/redeem-invite", async (c) => {
        WHERE user_id = ?`,
     ).bind(invite.grants_learn, invite.code, nowIso, identity.id),
   ]);
-  await writeAudit(c.env.DB, identity.id, "account.redeem_invite", "invite_code", invite.code);
+  await writeAudit(c.env.DB, identity, "account.redeem_invite", "invite_code", invite.code);
   return c.json({ ok: true, approval_status: "approved" });
 });
 
@@ -227,28 +229,43 @@ app.post("/api/v1/account/keys", async (c) => {
   if (identity.profile.approval_status !== "approved") {
     return c.json({ error: "Account not yet approved" }, 403);
   }
-  const body = await readJson<{ name?: string; expires_in_days?: number | null }>(c.req.raw);
-  const name = String(body?.name ?? "Tengen Worker Key").trim() || "Tengen Worker Key";
-  const key = await createWorkerKey(
-    c.get("auth"),
-    identity.id,
-    identity.profile,
-    name,
-    body?.expires_in_days ?? 365,
-  );
-  return c.json({ ...key, permissions: profilePermissions(identity.profile) }, 201);
+  const body = await readJson<{ kind?: string; name?: string; expires_in_days?: number | null }>(c.req.raw);
+  const kind = body?.kind ?? "worker";
+  if (kind !== "worker" && kind !== "admin") return c.json({ error: "kind must be worker or admin" }, 400);
+  if (kind === "admin" && !identity.canManage) return c.json({ error: "admin_required" }, 403);
+  const days = body?.expires_in_days ?? (kind === "admin" ? 90 : 365);
+  if (kind === "admin" && (!Number.isInteger(days) || days < 1 || days > 365)) {
+    return c.json({ error: "expires_in_days must be an integer in 1..365" }, 400);
+  }
+  const fallbackName = kind === "admin" ? "Tengen Admin Key" : "Tengen Worker Key";
+  const name = String(body?.name ?? "").trim() || fallbackName;
+  const permissions = kind === "admin" ? ADMIN_KEY_PERMISSIONS : profilePermissions(identity.profile);
+  const key = await createKey(c.get("auth"), identity.id, permissions, name, days);
+  await writeAudit(c.env.DB, identity, "account.key.create", "apikey", key.id, { kind, name });
+  return c.json(key, 201);
 });
 
 app.delete("/api/v1/account/keys/:id", async (c) => {
   const identity = c.get("identity");
   if (identity.keyId) return c.json({ error: "Browser session required" }, 403);
-  await c.env.DB.prepare('DELETE FROM apikey WHERE id = ? AND "referenceId" = ?')
-    .bind(c.req.param("id"), identity.id)
+  const id = c.req.param("id");
+  const { meta } = await c.env.DB.prepare('DELETE FROM apikey WHERE id = ? AND "referenceId" = ?')
+    .bind(id, identity.id)
     .run();
+  if (meta.changes) await writeAudit(c.env.DB, identity, "account.key.revoke", "apikey", id);
   return c.json({ ok: true });
 });
 
 // ---------------------------------------------------------------- tengen 客户端协议（与 engine/crates/tengen-protocol 对应）
+
+const workerOnly = createMiddleware<HubEnv>(async (c, next) => {
+  const { keyId, canManage } = c.get("identity");
+  if (keyId && canManage) return c.json({ error: "Admin keys cannot run worker tasks" }, 403);
+  await next();
+});
+
+app.use("/api/v1/nodes/*", workerOnly);
+app.use("/api/v1/tasks/*", workerOnly);
 
 app.post("/api/v1/nodes/register", async (c) => {
   const body = await readJson<{
@@ -300,17 +317,18 @@ app.post("/api/v1/tasks/:id/fail", async (c) => {
   return Response.json(res.body, { status: res.status });
 });
 
-// ---------------------------------------------------------------- 管理：只接受管理员的浏览器会话，不接受 API Key
+// ---------------------------------------------------------------- 管理：管理员的网页登录或管理密钥；领任务的密钥不行。用法见 docs/admin-api.md
 
 const adminOnly = createMiddleware<HubEnv>(async (c, next) => {
-  const identity = c.get("identity");
-  if (identity.keyId || identity.profile.role !== "admin") return c.json({ error: "admin_required" }, 403);
+  if (!c.get("identity").canManage) return c.json({ error: "admin_required" }, 403);
   await next();
 });
 
 app.use("/api/v1/admin/*", adminOnly);
 
 app.get("/api/v1/admin/state", async (c) => c.json(await getAdminState(c.env)));
+
+app.get("/api/v1/admin/audit", async (c) => handleAdminAudit(c.env, c.req.query()));
 
 app.patch("/api/v1/admin/settings", async (c) =>
   handleAdminSettingsPatch(c.env, c.get("identity"), (await readJson(c.req.raw)) ?? {}),

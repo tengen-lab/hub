@@ -1,18 +1,25 @@
+/** 传 Identity 时会连同所用的密钥一起记录；没有密钥表示本人在网页上操作。 */
+export type AuditActor = string | null | { id: string; keyId?: string; keyName?: string };
+
 export async function writeAudit(
   db: D1Database,
-  actorUserId: string | null,
+  actor: AuditActor,
   action: string,
   targetType: string | null = null,
   targetId: string | null = null,
   detail: Record<string, unknown> | null = null,
 ): Promise<void> {
+  const who = typeof actor === "string" ? { id: actor } : actor;
   await db
     .prepare(
-      `INSERT INTO audit_log (actor_user_id, action, target_type, target_id, detail_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO audit_log (
+         actor_user_id, actor_key_id, actor_key_name, action, target_type, target_id, detail_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
-      actorUserId,
+      who?.id ?? null,
+      who?.keyId ?? null,
+      who?.keyName ?? null,
       action,
       targetType,
       targetId,

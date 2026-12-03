@@ -1,5 +1,6 @@
 import { writeAudit } from "./audit";
 import type { Identity } from "./auth";
+import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
 import { NOTICE_KINDS } from "./types";
 import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } from "./types";
@@ -39,6 +40,27 @@ export async function getAdminState(env: Env) {
   };
 }
 
+/** 最近的操作记录，新的在前；翻页时把上一页最后一条的 id 传给 before。 */
+export async function handleAdminAudit(env: Env, query: { limit?: string; before?: string }) {
+  const limit = Number(query.limit ?? 50);
+  const before = query.before === undefined ? null : Number(query.before);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200 || (before !== null && !Number.isInteger(before))) {
+    return Response.json({ error: "limit must be 1..200 and before must be an entry id" }, { status: 400 });
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT a.id, a.actor_user_id, p.display_name AS actor_name, a.actor_key_id, a.actor_key_name,
+            a.action, a.target_type, a.target_id, a.detail_json, a.created_at
+     FROM audit_log a
+     LEFT JOIN user_profiles p ON p.user_id = a.actor_user_id
+     WHERE ?1 IS NULL OR a.id < ?1
+     ORDER BY a.id DESC
+     LIMIT ?2`,
+  )
+    .bind(before, limit)
+    .all();
+  return Response.json({ entries: results });
+}
+
 export async function handleAdminSettingsPatch(
   env: Env,
   admin: Identity,
@@ -75,7 +97,7 @@ export async function handleAdminSettingsPatch(
     cost_basis:
       body.cost_basis !== undefined ? String(body.cost_basis).trim().slice(0, 200) : undefined,
   });
-  await writeAudit(env.DB, admin.id, "admin.settings.update", "service_settings", "1", body);
+  await writeAudit(env.DB, admin, "admin.settings.update", "service_settings", "1", body);
   return Response.json(await getServiceSettings(env.DB));
 }
 
@@ -90,7 +112,7 @@ export async function handleAdminUserApprove(
     return Response.json({ error: "Invalid approval_status" }, { status: 400 });
   }
   const canLearn = body.can_learn === undefined ? null : body.can_learn ? 1 : 0;
-  await env.DB.prepare(
+  const { meta } = await env.DB.prepare(
     `UPDATE user_profiles
      SET approval_status = ?,
          can_learn = COALESCE(?, can_learn),
@@ -99,7 +121,8 @@ export async function handleAdminUserApprove(
   )
     .bind(status, canLearn, new Date().toISOString(), userId)
     .run();
-  await writeAudit(env.DB, admin.id, "admin.user.update", "user", userId, {
+  if (!meta.changes) return Response.json({ error: "User not found" }, { status: 404 });
+  await writeAudit(env.DB, admin, "admin.user.update", "user", userId, {
     approval_status: status,
     can_learn: canLearn,
   });
@@ -123,7 +146,7 @@ export async function handleAdminCreateInvite(
   )
     .bind(rawCode, admin.id, String(body.note ?? ""), grantsLearn, maxUses, nowIso)
     .run();
-  await writeAudit(env.DB, admin.id, "admin.invite.create", "invite_code", rawCode, {
+  await writeAudit(env.DB, admin, "admin.invite.create", "invite_code", rawCode, {
     max_uses: maxUses,
     grants_learn: grantsLearn,
   });
@@ -132,6 +155,18 @@ export async function handleAdminCreateInvite(
     { status: 201 },
   );
 }
+
+const RUN_NUMBER_FIELDS = [
+  "seed",
+  "priority",
+  "target_rounds",
+  "evals_per_round",
+  "evals_per_shard",
+  "shards_per_round",
+  "milestone_interval",
+  "max_model_lag_rounds",
+  "max_pending_shards",
+];
 
 export async function handleAdminCreateRun(
   env: Env,
@@ -143,6 +178,17 @@ export async function handleAdminCreateRun(
   const title = String(body.title ?? `${game} ${arm}`).trim();
   if (!game || !arm) {
     return Response.json({ error: "game and arm are required" }, { status: 400 });
+  }
+  if (!GAME_CATALOG.some((g) => g.game_id === game)) {
+    return Response.json(
+      { error: `Unknown game; expected one of ${GAME_CATALOG.map((g) => g.game_id).join(", ")}` },
+      { status: 400 },
+    );
+  }
+  for (const k of RUN_NUMBER_FIELDS) {
+    if (body[k] !== undefined && !Number.isFinite(Number(body[k]))) {
+      return Response.json({ error: `${k} must be a number` }, { status: 400 });
+    }
   }
   const runId = `run_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
   const nowIso = new Date().toISOString();
@@ -189,7 +235,7 @@ export async function handleAdminCreateRun(
     )
     .run();
 
-  await writeAudit(env.DB, admin.id, "admin.run.create", "training_run", runId, {
+  await writeAudit(env.DB, admin, "admin.run.create", "training_run", runId, {
     game,
     arm,
     target_rounds: targetRounds,
@@ -218,7 +264,10 @@ export async function handleAdminPatchRun(
   }
   const priority =
     body.priority === undefined ? null : Math.floor(Number(body.priority));
-  await env.DB.prepare(
+  if (priority !== null && !Number.isFinite(priority)) {
+    return Response.json({ error: "priority must be a number" }, { status: 400 });
+  }
+  const { meta } = await env.DB.prepare(
     `UPDATE training_runs
      SET status = COALESCE(?, status),
          priority = COALESCE(?, priority),
@@ -227,7 +276,8 @@ export async function handleAdminPatchRun(
   )
     .bind(status, priority, new Date().toISOString(), runId)
     .run();
-  await writeAudit(env.DB, admin.id, "admin.run.patch", "training_run", runId, body);
+  if (!meta.changes) return Response.json({ error: "Run not found" }, { status: 404 });
+  await writeAudit(env.DB, admin, "admin.run.patch", "training_run", runId, body);
   return Response.json({ ok: true });
 }
 
@@ -237,12 +287,13 @@ export async function handleAdminNodeQuarantine(
   nodeId: string,
   quarantine: boolean,
 ) {
-  await env.DB.prepare(
+  const { meta } = await env.DB.prepare(
     `UPDATE worker_nodes SET status = ?, current_run_id = NULL, current_role = NULL WHERE id = ?`,
   )
     .bind(quarantine ? "quarantined" : "idle", nodeId)
     .run();
-  await writeAudit(env.DB, admin.id, "admin.node.quarantine", "worker_node", nodeId, {
+  if (!meta.changes) return Response.json({ error: "Node not found" }, { status: 404 });
+  await writeAudit(env.DB, admin, "admin.node.quarantine", "worker_node", nodeId, {
     quarantined: quarantine,
   });
   return Response.json({ ok: true });
@@ -286,6 +337,6 @@ export async function handleAdminCreateNotice(
   )
     .bind(runId, kind, round, text, admin.id, occurredAt, nowIso)
     .first();
-  await writeAudit(env.DB, admin.id, "admin.notice.create", "training_run", runId, { kind, round });
+  await writeAudit(env.DB, admin, "admin.notice.create", "training_run", runId, { kind, round });
   return Response.json({ notice }, { status: 201 });
 }

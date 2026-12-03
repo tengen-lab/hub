@@ -19,6 +19,9 @@ export interface Identity {
   profile: UserProfile;
   allowedRoles: WorkerRole[];
   keyId?: string;
+  keyName?: string;
+  /** 管理员的网页登录，或管理员生成的管理密钥。 */
+  canManage: boolean;
 }
 
 export interface Throttled {
@@ -63,6 +66,22 @@ export function profilePermissions(profile: Pick<UserProfile, "role" | "can_lear
     roles.push("learner");
   }
   return { worker: roles };
+}
+
+/** 管理密钥只能管理，不带任何 worker 角色；领任务的密钥也永远不带这一项。 */
+export const ADMIN_KEY_PERMISSIONS: Record<string, string[]> = { admin: ["manage"] };
+
+export function isAdminKey(permissionsRaw: unknown): boolean {
+  let parsed = permissionsRaw;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return false;
+    }
+  }
+  const admin = (parsed as Record<string, unknown> | null | undefined)?.admin;
+  return Array.isArray(admin) && admin.includes("manage");
 }
 
 export async function getUserProfile(
@@ -349,10 +368,10 @@ function buildAuth(env: Env) {
   });
 }
 
-export async function createWorkerKey(
+export async function createKey(
   auth: Auth,
   userId: string,
-  profile: Pick<UserProfile, "role" | "can_learn">,
+  permissions: Record<string, string[]>,
   name: string,
   expiresInDays: number | null = 365,
 ) {
@@ -360,7 +379,7 @@ export async function createWorkerKey(
     body: {
       userId,
       name,
-      permissions: profilePermissions(profile),
+      permissions,
       expiresIn: expiresInDays ? expiresInDays * 24 * 60 * 60 : null,
     },
   });
@@ -368,7 +387,7 @@ export async function createWorkerKey(
     id: created.id,
     key: created.key,
     expires_at: created.expiresAt ?? null,
-    permissions: profilePermissions(profile),
+    permissions,
   };
 }
 
@@ -397,7 +416,7 @@ export async function deviceTokenResponse(
         { status: 403 },
       );
     }
-    const key = await createWorkerKey(auth, session.user.id, profile, "Tengen Worker CLI");
+    const key = await createKey(auth, session.user.id, profilePermissions(profile), "Tengen Worker CLI");
     await writeAudit(env.DB, session.user.id, "device.authorize", "apikey", key.id, {
       ip: request.headers.get("cf-connecting-ip"),
     });
@@ -449,6 +468,10 @@ export async function authenticate(
       profile,
       allowedRoles: rolesForProfile(profile, verified.key.permissions),
       keyId: verified.key.id,
+      keyName: verified.key.name ?? undefined,
+      // 每次都看账号当前状态：降权或停用后，已发出的管理密钥立刻失效
+      canManage:
+        isAdminKey(verified.key.permissions) && profile.role === "admin" && profile.approval_status === "approved",
     };
   }
 
@@ -471,5 +494,6 @@ export async function authenticate(
     name: profile.display_name || session.user.name,
     profile,
     allowedRoles: rolesForProfile(profile),
+    canManage: profile.role === "admin",
   };
 }

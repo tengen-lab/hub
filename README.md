@@ -24,6 +24,10 @@ npm run dev
 
 查看本机网页：`http://127.0.0.1:8787`。首个用 `ADMIN_EMAIL` 或本地 `BOOTSTRAP_FIRST_USER_ADMIN=true` 注册的账号自动成为管理员。
 
+## 管理线上站点
+
+日常管理（建训练线、发公告、审批、邀请码、单价）走接口，用管理密钥认证，见 [docs/admin-api.md](docs/admin-api.md)。管理密钥在网页的管理页生成和撤销。
+
 ## 验证
 
 ```bash
