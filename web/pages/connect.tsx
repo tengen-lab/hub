@@ -305,7 +305,12 @@ function AccountPanel({ me }: { me: Me }) {
           <ActionButton run={() => api("/api/auth/sign-out", { body: {} })}>退出登录</ActionButton>
         </div>
       </div>
-      {u.approval_status !== "approved" && (
+      {(u.approval_status === "suspended" || u.approval_status === "rejected") && (
+        <div className="note">
+          <p>账号{u.approval_status === "suspended" ? "已停用" : "未通过审批"}，不能授权机器或创建 API Key。如有疑问请联系管理员。</p>
+        </div>
+      )}
+      {u.approval_status === "pending" && (
         <div className="note">
           <p>账号尚未启用，暂时不能授权机器或创建 API Key。可以等待管理员审批，也可以输入邀请码立即启用。</p>
           <Form

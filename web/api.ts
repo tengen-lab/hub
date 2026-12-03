@@ -21,6 +21,7 @@ const ERRORS: Record<string, string> = {
   EMAIL_NOT_VERIFIED: "邮箱尚未验证，请先打开验证邮件中的链接",
   INVITE_REQUIRED: "当前需要有效邀请码才能注册，请检查邀请码",
   "Invalid or exhausted invite code": "邀请码无效、过期或已用完",
+  "Only accounts awaiting approval can redeem an invite": "只有等待审批的账号可以使用邀请码",
   "Account not yet approved": "账号尚未通过审批",
   invalid_request: "授权码不存在，请回终端核对",
   expired_token: "授权码已过期，请在终端重新执行 tengen login",

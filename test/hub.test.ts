@@ -482,6 +482,32 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect((await audit())[0]).toMatchObject({ action: "account.key.revoke", target_id: id });
   });
 
+  it("lets only pending accounts redeem an invite, so suspended ones cannot reinstate themselves", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+    const invite = ((await (
+      await ctx.request("/api/v1/admin/invites", { cookie: admin.cookie, body: { max_uses: 5, grants_learn: true } })
+    ).json()) as { code: string }).code;
+    const redeem = () => ctx.request("/api/v1/account/redeem-invite", { cookie: bob.cookie, body: { code: invite } });
+    const setBob = (approval_status: string) =>
+      ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, { cookie: admin.cookie, body: { approval_status } });
+    const state = async () => {
+      const s = (await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json()) as any;
+      const u = s.users.find((x: any) => x.id === bob.user.id);
+      return [u.approval_status, u.can_learn, s.invites[0].used_count];
+    };
+
+    for (const status of ["suspended", "rejected", "approved"]) {
+      await setBob(status);
+      expect((await redeem()).status).toBe(403);
+      expect(await state()).toEqual([status, 0, 0]);
+    }
+    await setBob("pending");
+    expect((await redeem()).status).toBe(200);
+    expect(await state()).toEqual(["approved", 1, 1]);
+  });
+
   it("refuses every API route, including signed blobs, when the signing secret is missing or weak", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const secret of ["", "too-short"]) {

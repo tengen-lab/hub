@@ -184,6 +184,10 @@ app.get("/api/v1/me", async (c) => {
 
 app.post("/api/v1/account/redeem-invite", async (c) => {
   const identity = c.get("identity");
+  // 停用和拒绝是管理员的决定，不能靠邀请码自己恢复
+  if (identity.profile.approval_status !== "pending") {
+    return c.json({ error: "Only accounts awaiting approval can redeem an invite" }, 403);
+  }
   const body = await readJson<{ code?: string }>(c.req.raw);
   const code = body?.code?.trim();
   if (!code) return c.json({ error: "Invite code required" }, 400);
@@ -216,7 +220,7 @@ app.post("/api/v1/account/redeem-invite", async (c) => {
            can_learn = MAX(can_learn, ?),
            invite_code_used = ?,
            updated_at = ?
-       WHERE user_id = ?`,
+       WHERE user_id = ? AND approval_status = 'pending'`,
     ).bind(invite.grants_learn, invite.code, nowIso, identity.id),
   ]);
   await writeAudit(c.env.DB, identity, "account.redeem_invite", "invite_code", invite.code);
