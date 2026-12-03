@@ -73,6 +73,7 @@ export function assessEvidence(db: D1Database, node: string, run: string, source
        AND role <> 'admin' AND verification_reason IS NULL`,
     ).bind(logE, node));
   }
+  // 写入事件会触发总闸判断、暂停或停用级联，见 docs/d1-triggers.md。
   steps.push(db.prepare(
     `INSERT INTO verification_stop_events (run_id, node_id, unit, reason, created_at)
      SELECT ?1, n.id, u.unit, CASE WHEN ?2 THEN ?3 ELSE printf('%s。节点累积证据 %.9g，账号 %.9g', ?3, n.evidence, p.evidence) END,
@@ -91,6 +92,7 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
     const node = offered[i].node_id;
     const ingested = v.outcome === "ingested";
     const status = ingested ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined";
+    // 分片触发器复核吸收资格并同步清理计时，见 docs/d1-triggers.md。
     stmts.push(db.prepare(
       `UPDATE selfplay_shards SET status = ?, consumed_in_round = ?, quarantine_reason = ?,
          credited = MAX(credited, ?), verdict = ?, verdict_reason = ?, reason_code = ?, games_skipped = ?, log_e = ?, evals_verified = ?, games_verified = ?

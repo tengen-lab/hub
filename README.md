@@ -28,7 +28,7 @@ npm run dev
 
 日常管理（建训练线、发公告、审批、邀请码、单价）走接口，用管理密钥认证，见 [docs/admin-api.md](docs/admin-api.md)。管理密钥在网页的管理页生成和撤销。
 
-权重和棋谱怎么上传、核对、清理，见 [docs/artifacts.md](docs/artifacts.md)。
+权重和棋谱怎么上传、核对、清理，见 [产物文档](docs/artifacts.md)。租约、校验停用与训练回退涉及的数据库规则，见 [D1 触发器](docs/d1-triggers.md)。
 
 ## 验证
 

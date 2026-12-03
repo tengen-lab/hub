@@ -3,7 +3,7 @@ import type { TrainingRunRow } from "./types";
 export interface LocalResume { run_id: string; sha256: string }
 
 export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow, now: string) {
-  // Recheck the epoch, checkpoint and all known holders in the same write as the rollback.
+  // 此写入复核存档持有者并递增 epoch，rollback_training 同步回退关联数据，见 docs/d1-triggers.md。
   const updated = await db.prepare(
     `UPDATE training_runs AS r SET epoch = epoch + 1, current_round = latest_resume_round,
        current_resume_sha256 = latest_resume_sha256, updated_at = ?1,

@@ -380,6 +380,7 @@ export async function leaseNextTask(
       if ((activeLearn?.cnt ?? 0) === 0) {
         const minModelRound = Math.max(0, run.current_round - run.max_model_lag_rounds);
         if (run.current_round > 0) {
+          // 隔离时间由 shard_settled 写入，供清理任务使用，见 docs/d1-triggers.md。
           await env.DB.prepare(
             `UPDATE selfplay_shards
              SET status = 'quarantined', verdict = 'rejected', reason_code = 'stale', quarantine_reason = 'stale_model_lag'
@@ -604,6 +605,7 @@ async function unavailableArtifact(db: D1Database, leaseId: string, error: Recor
 async function finishLease(db: D1Database, leaseId: string, now: string, effects: D1PreparedStatement[],
   response: Record<string, unknown>, error?: string) {
   try {
+    // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([
       db.prepare("UPDATE task_leases SET status = ?, completed_at = ?, error_text = ? WHERE id = ?")
         .bind(error === undefined ? "completed" : "failed", now, error ?? null, leaseId),
@@ -685,6 +687,7 @@ export async function completeLease(
 
 
     const sps = wallSec > 0 ? evalsSpent / wallSec : 0;
+    // old_epoch_shard 在分片入库时再核对批次，覆盖与回退并发的交单，见 docs/d1-triggers.md。
     const completion = await finishLease(db, lease.id, nowIso, [
       env.DB.prepare(
         `INSERT INTO selfplay_shards (
@@ -748,6 +751,7 @@ export async function completeLease(
       "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
     ).bind(rep.wall_sec, nowIso, identity.id)];
     if (!verify) {
+      // 评测报告也受 commit_current_upload 的版本检查保护，见 docs/d1-triggers.md。
       stmts.push(db.prepare("UPDATE uploads SET status = 'committed' WHERE id = ?").bind(submission.id),
         db.prepare("UPDATE eval_results SET report_key = ?, wall_sec = ? WHERE id = ?")
           .bind(submission.object_key, rep.wall_sec, evalId));

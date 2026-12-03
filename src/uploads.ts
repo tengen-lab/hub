@@ -13,7 +13,7 @@ const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: str
   // 单次 PUT 的上限是 5 GiB
   resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.zst" },
 };
-/** 每个账号 24 小时内最多能领多少上传额度。学习节点每轮要传完整存档，给得多。 */
+/** 按每次签发链接的声明大小计入账号过去 24 小时的额度。 */
 const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 100 * 1024 * MB };
 export const MAX_ACTIVE_LEASES_PER_USER = 1024;
 
@@ -76,6 +76,7 @@ export async function requestUpload(
   const key = `runs/${lease.run_id}/${dir}/r${round}_${lease.id}_${sha256.slice(0, 16)}_${uploadId}.${ext}`;
   let objectKey: string;
   try {
+    // 登记文件和额度时，数据库同时检查租约、版本与配额，见 docs/d1-triggers.md。
     const [, registered] = await db.batch<{ object_key: string }>([
       db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status = 'issued'")
         .bind(lease.id, kind, sha256),
@@ -129,6 +130,7 @@ export async function checkUploads(
   }
   return {
     files,
+    // commit_current_upload 会拒绝核对后被替换或进入清理的记录，见 docs/d1-triggers.md。
     commit: env.DB.prepare("UPDATE uploads SET status = 'committed' WHERE id IN (SELECT value FROM json_each(?))")
       .bind(JSON.stringify(results.map((r) => r.id))),
   };

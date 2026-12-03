@@ -317,6 +317,7 @@ export async function handleAdminNodeQuarantine(
 ) {
   const db = env.DB;
   const stmts: D1PreparedStatement[] = [];
+  // 解除账号限制与确认节点停用会分别触发名下节点恢复或隔离级联，见 docs/d1-triggers.md。
   if (!quarantine) stmts.push(db.prepare(
     `UPDATE user_profiles SET verification_reason=NULL, verification_review=NULL, verification_node=NULL, evidence=0
      WHERE role <> 'admin' AND (verification_reason IS NOT NULL OR verification_review IS NOT NULL)
@@ -399,6 +400,7 @@ export async function retryEvaluation(env: Env, admin: Identity, id: number) {
 
 export async function releaseVerifiedAccount(env: Env, admin: Identity, id: string) {
   const db = env.DB;
+  // release_account_verification 同步清零名下所有节点的证据，见 docs/d1-triggers.md。
   const [edit] = await db.batch([
     db.prepare(`UPDATE user_profiles SET verification_reason=NULL, verification_review=NULL, verification_node=NULL, evidence=0
       WHERE user_id=? AND role <> 'admin' AND (verification_reason IS NOT NULL OR verification_review IS NOT NULL)`).bind(id),
