@@ -464,33 +464,25 @@ const MyNodes = ({ me }: { me: Me }) => (
 // ---------------------------------------------------------------- 上手步骤
 
 function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
-  const roles = me?.user.allowed_roles ?? [];
-  const canJoin = roles.length > 0;
   return (
-    <>
-      <ol className="steps">
-        <li>
-          <h3>编译客户端</h3>
-          <p>在 engine 仓库里执行，需要 Rust。</p>
-          <Command text="cargo build --release -p tengen-worker" />
-        </li>
-        <li>
-          <h3>登录这台机器</h3>
-          <Command text={`./target/release/tengen login --hub ${location.origin}${roles.length ? ` --roles ${roles.join(",")}` : ""}`} />
-          <p>终端会显示授权码，打开它给的网址，或填在这里：</p>
-          <DeviceForm me={me} onDone={onDone} />
-        </li>
-        {canJoin && <li>
-          <h3>开始领任务</h3>
-          <Command text={`./target/release/tengen join --driver pytorch --device cuda:0`} />
-          <p>按 Ctrl-C 随时停止，没做完的任务会自动派给别人。</p>
-        </li>}
-      </ol>
-      {canJoin && <details className="twin">
-        <summary>没有显卡，先试连通</summary>
-        <Command text="./target/release/tengen join --driver rust-rollout --once" />
-      </details>}
-    </>
+    <ol className="steps">
+      <li>
+        <h3>安装客户端</h3>
+        <p>需要 Linux x86_64 和 NVIDIA 显卡。Windows 请使用 WSL2。</p>
+        <Command text="curl -fsSL https://github.com/tengenlab/engine/releases/latest/download/install.sh | sh" />
+      </li>
+      <li>
+        <h3>登录这台机器</h3>
+        <Command text="tengen login --hub https://tengen.atoma.one" />
+        <p>打开终端显示的网址，或在这里填写授权码。</p>
+        <DeviceForm me={me} onDone={onDone} />
+      </li>
+      <li>
+        <h3>开始领任务</h3>
+        <Command text="tengen join" />
+        <p>按 Ctrl-C 随时停止，没做完的任务会自动派给别人。</p>
+      </li>
+    </ol>
   );
 }
 
