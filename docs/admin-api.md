@@ -93,7 +93,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
 | `config_overrides` | `{}` | 原样传给 engine 的配置覆盖 |
 
-新训练线建好就是 `active`，有节点在线会立刻开始派任务。
+常规训练线建好就是 `active`，有节点在线会立刻开始派任务。
 
 评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。同一条线使用同一种驱动。
 
@@ -128,3 +128,14 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 - 按轮的 `phases.wait` 从上轮发布算到本轮学习领单，含等棋谱和停机时间。比如 wait 为 10 秒，学习任务 total 为 50 秒，其中校验 5 秒、训练 35 秒、压缩传输 8 秒、其余 2 秒，则该轮校验占 5 ÷ 60 = 8.3%，训练占 35 ÷ 60 = 58.3%。下棋节点彼此并行，下棋用时不能叠加进这 60 秒。
 
 Worker 每次请求记录一条结构化摘要，成功心跳和空闲领单按 10% 抽样，错误全量记录。只记匹配到的路由、状态、耗时、节点和租约编号及 D1 读写行数。关闭重复的自动调用日志。Cloudflare 按摄入的未压缩字节和保留量计费，付费套餐的共享额度为每账期 50 GB 摄入和 10 GB-month 存储，超出部分分别为每 GB 0.25 美元和每 GB-month 0.10 美元。[Cloudflare Observability 定价](https://developers.cloudflare.com/observability/pricing/)
+
+## 导入已有训练
+
+在 `POST /api/v1/admin/runs` 的普通建线参数中加入 `import`。必填的 `round` 是已完成轮次（正整数）。`total_evals`、`total_games`、`total_rows`、`samples_trained` 是非负整数，`total_flops` 是非负数。训练线以 `paused` 建立，立即显示导入的轮次和累计量。历史数据不记给任何账号。
+
+`import.metrics` 可省略，最多 2,000 个点。每点含 `round`、`loss_total`、`loss_policy`、`loss_value`、`total_evals`、ISO 格式的 `created_at`，另可传秒数 `wall_sec`。轮次须递增且不超过导入轮次，累计评估须单调不减且不超过导入总量。局面平均学习遍数从导入后的下一轮起算。
+
+1. 创建者在存档所在机器登录有学习权限的工作密钥，执行 `tengen import --run <id> --resume <resume.pt>`。客户端向 `POST /api/v1/tasks/import` 交 `node_id` 和 `run_id`。只允许创建者领取，每条线同时只有一份有效导入租约。失败或到期后可重领。
+2. 返回的普通租约包含 `payload.kind="import"`、`run`、`config_overrides` 和 `round`。客户端核对规格、种子、轮次、每轮步数乘以实际每步条数，以及训练配置。通过后按学习节点的发布方式生成并上传 `actor_model` 和 `resume`。
+3. 交单走 `POST /api/v1/tasks/:id/complete`。传 `next: null`，`report` 含 `kind:"import_done"`、`round`、`arm`、`seed`、`samples_per_round` 和 `config_overrides`。不符时返回 400 `import_mismatch`，`field` 指出要核对的项目。文件齐备后一次发布两份文件，学习余额为零，训练线仍为暂停。
+4. 管理员确认后把训练线改为 `active`。首个学习任务从上传的存档恢复；后续轮次按原规则进入里程碑评测。文件尚未发布时，恢复会返回 409 `import_pending`。每条线只可导入一次。中断上传的暂存文件按普通未交成文件的保留期清理。

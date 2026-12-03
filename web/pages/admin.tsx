@@ -107,8 +107,9 @@ const Runs = ({ list }: { list: AdminState["runs"] }) =>
             {r.status === "active" && (
               <ActionButton run={() => setRunStatus(r.id, "paused")}>暂停</ActionButton>
             )}
+            {r.import_pending===1 && <span>等待导入文件</span>}
             {r.restore_blocked===1 && <span>文件已清理，无法恢复</span>}
-            {(r.status === "paused" || (r.status==="archived" && !r.restore_blocked)) && (
+            {!r.import_pending && (r.status === "paused" || (r.status==="archived" && !r.restore_blocked)) && (
               <ActionButton run={() => setRunStatus(r.id, "active")}>恢复</ActionButton>
             )}
             {r.status !== "archived" && (

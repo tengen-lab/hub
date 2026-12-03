@@ -189,6 +189,12 @@ CREATE TABLE uploads (
   keep_eval INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
+CREATE TABLE run_imports (
+  run_id TEXT PRIMARY KEY REFERENCES training_runs(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL, total_evals INTEGER NOT NULL, total_games INTEGER NOT NULL,
+  total_rows INTEGER NOT NULL, total_flops REAL NOT NULL, samples_trained INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE node_run_speeds (
   run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
   node_id TEXT NOT NULL,
@@ -311,6 +317,17 @@ WHEN NEW.status IN ('completed', 'failed') AND
      (OLD.status <> 'leased' OR OLD.expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 BEGIN
   SELECT RAISE(ABORT, 'lease_not_active');
+END;
+
+CREATE TRIGGER finish_import_lease BEFORE UPDATE OF status ON task_leases
+WHEN OLD.task_kind='import' AND NEW.status='completed' AND NOT EXISTS (
+  SELECT 1 FROM training_runs r JOIN run_imports i ON i.run_id=r.id JOIN user_profiles p ON p.user_id=r.created_by
+  JOIN worker_nodes n ON n.id=OLD.node_id WHERE r.id=OLD.run_id AND r.status='paused' AND r.created_by=OLD.user_id
+    AND r.current_round=i.round AND r.latest_resume_round=0 AND r.latest_actor_model_key IS NULL
+    AND p.approval_status='approved' AND (p.role='admin' OR p.can_learn) AND p.verification_reason IS NULL
+    AND n.status<>'quarantined')
+BEGIN
+  SELECT RAISE(ABORT,'import_not_available');
 END;
 
 CREATE TRIGGER grant_active_upload BEFORE INSERT ON uploads

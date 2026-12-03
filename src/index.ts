@@ -35,7 +35,7 @@ import {
 } from "./auth";
 import { getDashboardOverview, getRunDetail } from "./dashboard";
 import { GAME_CATALOG } from "./games";
-import { completeLease, failLease, heartbeatLease, leaseNextTask, registerNode, sweepExpiredLeases } from "./scheduler";
+import { completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
@@ -285,6 +285,14 @@ app.post("/api/v1/nodes/register", async (c) => {
   return "error" in registered ? c.json(registered, 426) : c.json(registered);
 });
 
+app.post("/api/v1/tasks/import",async c=>{
+  const body=await readJson(c.req.raw);
+  if(typeof body?.node_id!=="string"||typeof body.run_id!=="string")return c.json({error:"node_id and run_id required"},400);
+  const result=await leaseImport(c.env,c.get("identity"),body.node_id,body.run_id);
+  identify(body.node_id,(result.body.lease as {lease_id?:string}|undefined)?.lease_id);
+  return Response.json(result.body,{status:result.status});
+});
+
 app.post("/api/v1/tasks/lease", async (c) => {
   const body = await readJson<{
     node_id: string;
@@ -325,6 +333,7 @@ app.post("/api/v1/tasks/:id/uploads", async (c) =>
 app.post("/api/v1/tasks/:id/complete", async (c) => {
   const body = await readJson<{ node_id: string; report: Record<string, unknown>; next?: Parameters<typeof leaseNextTask>[3] | null }>(c.req.raw);
   if (!body?.node_id || !body?.report) return c.json({ error: "node_id and report required" }, 400);
+  if(body.report.kind==="import_done" && body.next!=null)return c.json({error:"import_next_must_be_null"},400);
   if (body.next && (body.next.node_id !== body.node_id || !Array.isArray(body.next.roles) || !Array.isArray(body.next.games))) {
     return c.json({ error: "invalid_next_request" }, 400);
   }

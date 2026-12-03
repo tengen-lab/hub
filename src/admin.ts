@@ -1,3 +1,4 @@
+import { importHistory } from "./import-history";
 import { onlineSince } from "./timing";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
@@ -24,7 +25,7 @@ export async function getAdminState(env: Env) {
         `SELECT * FROM invite_codes ORDER BY created_at DESC LIMIT 50`,
       ).all(),
       env.DB.prepare(
-        `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
+        `SELECT r.*,(r.latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports i WHERE i.run_id=r.id)) AS import_pending FROM training_runs r ORDER BY priority DESC, created_at DESC`,
       ).all<TrainingRunRow>(),
       env.DB.prepare(
         `SELECT n.*, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
@@ -196,7 +197,7 @@ export async function handleAdminCreateRun(
   admin: Identity,
   body: Record<string, unknown>,
 ) {
-  const fields = ["game","arm","title","config_overrides","samples_per_round","reuse",...RUN_NUMBER_FIELDS];
+  const fields = ["game","arm","title","config_overrides","samples_per_round","reuse","import",...RUN_NUMBER_FIELDS];
   const unknown = Object.keys(body).find(k => !fields.includes(k));
   if (unknown) return Response.json({error: `Unknown run parameter: ${unknown}`}, {status:400});
   const game = String(body.game ?? "").trim();
@@ -234,41 +235,30 @@ export async function handleAdminCreateRun(
       ? JSON.stringify(body.config_overrides)
       : "{}";
 
-  await env.DB.prepare(
-    `INSERT INTO training_runs (
-       id, title, game, arm, seed, status, priority,
-       current_round, target_rounds, samples_per_round, reuse, milestone_interval, max_model_lag_rounds,
-       config_overrides_json, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      runId,
-      title,
-      game,
-      arm,
-      seed,
-      priority,
-      targetRounds,
-      samples,
-      reuse,
-      milestoneInterval,
-      maxLag,
-      overrides,
-      admin.id,
-      nowIso,
-      nowIso,
-    )
-    .run();
-
-  await writeAudit(env.DB, admin, "admin.run.create", "training_run", runId, {
-    game,
-    arm,
-    target_rounds: targetRounds,
-  });
-
-  const created = await env.DB.prepare(`SELECT * FROM training_runs WHERE id = ?`)
-    .bind(runId)
-    .first();
+  const history = body.import === undefined ? null : importHistory(body.import);
+  if (typeof history === "string") return Response.json({error:"invalid_import",field:history},{status:400});
+  if (history && body.config_overrides !== undefined && (!body.config_overrides || typeof body.config_overrides!=="object" || Array.isArray(body.config_overrides))) {
+    return Response.json({error:"invalid_import",field:"config_overrides"},{status:400});
+  }
+  const db=env.DB;
+  const create = db.prepare(`INSERT INTO training_runs (
+     id,title,game,arm,seed,status,priority,current_round,target_rounds,samples_per_round,reuse,milestone_interval,max_model_lag_rounds,
+     config_overrides_json,created_by,created_at,updated_at,total_evals,total_games,total_rows,total_flops,total_samples_trained)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(runId,title,game,arm,seed,history?"paused":"active",priority,
+       history?.round??0,targetRounds,samples,reuse,milestoneInterval,maxLag,overrides,admin.id,nowIso,nowIso,
+       history?.total_evals??0,history?.total_games??0,history?.total_rows??0,history?.total_flops??0,history?.samples_trained??0);
+  const stmts=[create];
+  if(history) {
+    stmts.push(db.prepare("INSERT INTO run_imports(run_id,round,total_evals,total_games,total_rows,total_flops,samples_trained) VALUES(?,?,?,?,?,?,?)")
+      .bind(runId,history.round,history.total_evals,history.total_games,history.total_rows,history.total_flops,history.samples_trained));
+    if(history.metrics.length) stmts.push(db.prepare(`INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,
+      flops_added,total_flops,loss_total,loss_policy,loss_value,wall_sec,created_at)
+      SELECT ?1,value->>'$.round',0,value->>'$.total_evals',0,0,0,0,value->>'$.loss_total',value->>'$.loss_policy',value->>'$.loss_value',
+        COALESCE(value->>'$.wall_sec',0),value->>'$.created_at' FROM json_each(?2)`).bind(runId,JSON.stringify(history.metrics)));
+  }
+  stmts.push(auditStatement(db,admin,"admin.run.create","training_run",runId,{game,arm,target_rounds:targetRounds,...(history?{import_round:history.round}:{})}));
+  await db.batch(stmts);
+  const created = await db.prepare("SELECT * FROM training_runs WHERE id=?").bind(runId).first();
   return Response.json({ run: created }, { status: 201 });
 }
 
@@ -297,14 +287,16 @@ export async function handleAdminPatchRun(
         AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
        priority = COALESCE(?2, priority), updated_at = ?3
-     WHERE id = ?4 AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
+     WHERE id = ?4 AND (?1 IS NULL OR ?1 IN ('paused','archived') OR latest_resume_round>0 OR
+       NOT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?4)) AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
        (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
        (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
   ).bind(status, priority, new Date().toISOString(), runId),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
-    const exists = await env.DB.prepare("SELECT id, status, restore_blocked FROM training_runs WHERE id=?").bind(runId)
-      .first<{id:string;status:string;restore_blocked:number}>();
+    const exists = await env.DB.prepare("SELECT id,status,restore_blocked,(latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id=training_runs.id)) AS import_pending FROM training_runs WHERE id=?").bind(runId)
+      .first<{id:string;status:string;restore_blocked:number;import_pending:number}>();
+    if (exists?.import_pending && (status==="active"||status==="completed")) return Response.json({error:"import_pending"},{status:409});
     if (exists?.status === "archived" && status && status !== "archived") {
       return Response.json({ error: exists.restore_blocked ? "archived_run_unrecoverable" : "storage_cleanup_in_progress" }, {status:409});
     }

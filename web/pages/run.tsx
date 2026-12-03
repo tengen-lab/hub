@@ -615,6 +615,7 @@ function RoundTiming({metrics}:{metrics:RoundMetric[]}) {
 
 function Usage({ d }: { d: RunDetail }) {
   const { run: r, usage: u } = d;
+  const newRows=r.total_rows-(r.import_rows??0), newSamples=r.total_samples_trained-(r.import_samples??0);
   const wasted = u.breakdown.filter((b) => b.status === "failed" || b.status === "expired");
   return (
     <>
@@ -638,7 +639,8 @@ function Usage({ d }: { d: RunDetail }) {
           ["累计计算量", `${fmtP(r.total_flops / 1e15)} PFLOPs`],
           ["每轮学习条数", int(r.samples_per_round)],
           ["每个新局面的学习额度", `${r.reuse} 条`],
-          ["每个新局面平均学了几遍", r.total_rows ? `${(r.total_samples_trained / r.total_rows).toFixed(2)} 遍` : "—"],
+          ["每个新局面平均学了几遍", (newRows ? `${(newSamples/newRows).toFixed(2)} 遍` : "—")+
+            (r.import_round ? `（从第 ${r.import_round+1} 轮起）` : "")],
           ["允许权重落后", `${r.max_model_lag_rounds} 轮`],
           ["当前权重校验", (r.latest_actor_model_sha256 || "—").slice(0, 12)],
           ["档案编号", r.id],
@@ -790,7 +792,7 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
             <span>
               始于 <Stamp t={r.created_at} />
             </span>
-            {isAdmin && !demo && (r.status === "active" || r.status === "paused") && (
+            {isAdmin && !demo && !(r.import_round && !r.latest_actor_model_sha256) && (r.status === "active" || r.status === "paused") && (
               <ActionButton run={() => setRunStatus(r.id, r.status === "active" ? "paused" : "active")}>
                 {r.status === "active" ? "暂停训练" : "恢复训练"}
               </ActionButton>

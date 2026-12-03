@@ -157,12 +157,14 @@ export async function getDashboardOverview(env: Env) {
 }
 
 export async function getRunDetail(env: Env, runId: string) {
-  const run = await env.DB.prepare(`SELECT * FROM training_runs WHERE id = ?`).bind(runId).first<TrainingRunRow>();
+  const run = await env.DB.prepare(`SELECT r.*,i.round AS import_round,i.total_rows AS import_rows,i.samples_trained AS import_samples
+    FROM training_runs r LEFT JOIN run_imports i ON i.run_id=r.id WHERE r.id=?`).bind(runId)
+    .first<TrainingRunRow & {import_round:number|null;import_rows:number|null;import_samples:number|null}>();
   if (!run) return null;
 
   const [settings, metricsRes, evalsRes, shardsRes, leasesRes, noticesRes, usageRes] = await Promise.all([
     getServiceSettings(env.DB),
-    sampledMetrics(env.DB, runId),
+    sampledMetrics(env.DB, runId,run.import_round!==null),
     env.DB.prepare(
       `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner
        FROM eval_results e

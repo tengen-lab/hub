@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
@@ -5,7 +6,7 @@ import { learnerCanPlay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
-import { writeAudit } from "./audit";
+import { auditStatement, writeAudit } from "./audit";
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type OfferedShard } from "./verification";
@@ -146,6 +147,53 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
+type NodeRow={id:string;status:string;capabilities_json:string;minimum:number};
+async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:WorkerRole[]):Promise<
+  {denied:{status:number;body:Record<string,unknown>}} | {node:NodeRow;capabilities:Record<string,unknown>}> {
+  const deny=(status:number,error:string,detail:Record<string,unknown>={})=>({denied:{status,body:{error,...detail}}});
+  if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
+  const node=await env.DB.prepare(`SELECT id,status,capabilities_json,(SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
+    FROM worker_nodes WHERE id=? AND user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
+  if(!node)return deny(404,"unknown_node",{message:"Worker node not found for this account."});
+  const capabilities=safeJsonParse(node.capabilities_json);
+  if((Number.isSafeInteger(capabilities.client_version)?Number(capabilities.client_version):0)<node.minimum)
+    return deny(426,"client_outdated",{min_client_version:node.minimum});
+  if(node.status==="quarantined") return deny(403,"node_quarantined",{message:"This node is currently quarantined."});
+  if(identity.profile.verification_reason) return deny(403,"account_nodes_quarantined",{reason:identity.profile.verification_reason});
+  for(const role of roles) if(!identity.allowedRoles.includes(role)) return deny(403,"forbidden_role",{
+    message:`Role '${role}' is not allowed for this account/token (allowed: ${identity.allowedRoles.join(", ")})`});
+  return {node,capabilities};
+}
+
+export async function leaseImport(env:Env, identity:Identity, nodeId:string, runId:string) {
+  if(!identity.keyId) return {status:403,body:{error:"worker_key_required"}};
+  const access=await eligibleNode(env,identity,nodeId,["learner"]);
+  if("denied" in access)return access.denied;
+  const db=env.DB;
+  const run=await db.prepare("SELECT * FROM training_runs WHERE id=?").bind(runId).first<TrainingRunRow>();
+  if(!run)return {status:404,body:{error:"run_not_found"}};
+  if(run.created_by!==identity.id)return {status:403,body:{error:"import_owner_required"}};
+  await sweepExpiredLeases(db);
+  const id=`lease_${crypto.randomUUID().replaceAll("-","").slice(0,14)}`;
+  const now=new Date(),at=now.toISOString(),end=new Date(now.getTime()+CONTACT_TTL_SEC*1000).toISOString();
+  const [inserted]=await db.batch([
+    db.prepare(`INSERT INTO task_leases(id,run_id,node_id,user_id,role,status,model_round,payload_json,leased_at,heartbeat_at,expires_at,
+        driver,task_kind,wait_reason,versions_json)
+      SELECT ?1,r.id,n.id,p.user_id,'learner','leased',i.round,'{"kind":"import","upload_resume":true}',?5,?5,?6,'pytorch','import',n.wait_reason,?7
+      FROM training_runs r JOIN run_imports i ON i.run_id=r.id JOIN user_profiles p ON p.user_id=r.created_by
+        JOIN worker_nodes n ON n.user_id=p.user_id WHERE r.id=?2 AND n.id=?3 AND p.user_id=?4 AND r.status='paused'
+        AND r.latest_resume_round=0 AND r.latest_actor_model_key IS NULL AND r.current_round=i.round
+        AND p.approval_status='approved' AND (p.role='admin' OR p.can_learn) AND n.status<>'quarantined' AND p.verification_reason IS NULL
+        AND NOT EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id=r.id AND l.role='learner' AND l.status='leased')
+        AND (SELECT COUNT(*) FROM task_leases l WHERE l.user_id=p.user_id AND l.status='leased')<${MAX_ACTIVE_LEASES_PER_USER}`)
+      .bind(id,runId,nodeId,identity.id,at,end,JSON.stringify(versions(access.capabilities))),
+    db.prepare(`UPDATE worker_nodes SET current_lease_id=?,last_seen_at=?,wait_reason=NULL WHERE id=? AND changes()>0`).bind(id,at,nodeId),
+  ]);
+  if(!inserted.meta.changes)return {status:409,body:{error:"import_not_available"}};
+  return {status:200,body:{lease:{lease_id:id,run_id:run.id,expires_at:end,heartbeat_interval_sec:HEARTBEAT_INTERVAL_SEC,
+    payload:{kind:"import",run:toRunSummary(run),round:run.current_round,config_overrides:safeJsonParse(run.config_overrides_json)}},retry_after_sec:0,reason:null}};
+}
+
 export async function leaseNextTask(
   env: Env,
   origin: string,
@@ -159,56 +207,9 @@ export async function leaseNextTask(
     live_sessions?: LiveSession[];
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  if (identity.profile.approval_status !== "approved") {
-    return {
-      status: 403,
-      body: {
-        error: "account_not_approved",
-        message: "Account has not been approved by an administrator yet.",
-      },
-    };
-  }
-
-  const node = await env.DB.prepare(
-    `SELECT id, status, capabilities_json, (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum FROM worker_nodes WHERE id = ? AND user_id = ?`,
-  )
-    .bind(body.node_id, identity.id)
-    .first<{ id: string; status: string; capabilities_json: string; minimum: number }>();
-  if (!node) {
-    return {
-      status: 404,
-      body: { error: "unknown_node", message: "Worker node not found for this account." },
-    };
-  }
-  const capabilities = safeJsonParse(node.capabilities_json);
-  const version = capabilities.client_version;
-  if ((Number.isSafeInteger(version) ? Number(version) : 0) < node.minimum) {
-    return { status: 426, body: { error: "client_outdated", min_client_version: node.minimum } };
-  }
-  if (node.status === "quarantined") {
-    return {
-      status: 403,
-      body: { error: "node_quarantined", message: "This node is currently quarantined." },
-    };
-  }
-
-  if (identity.profile.verification_reason) {
-    return { status: 403, body: { error: "account_nodes_quarantined", reason: identity.profile.verification_reason } };
-  }
-
-  const allowedSet = new Set(identity.allowedRoles);
-  for (const r of body.roles) {
-    if (!allowedSet.has(r)) {
-      return {
-        status: 403,
-        body: {
-          error: "forbidden_role",
-          message: `Role '${r}' is not allowed for this account/token (allowed: ${identity.allowedRoles.join(", ")})`,
-        },
-      };
-    }
-  }
-
+  const access=await eligibleNode(env,identity,body.node_id,body.roles);
+  if("denied" in access)return access.denied;
+  const {node,capabilities}=access;
   await sweepExpiredLeases(env.DB);
   const now = new Date();
   const nowIso = now.toISOString();
@@ -598,7 +599,7 @@ export async function heartbeatLease(
     .bind(lease.run_id)
     .first<{ status: string }>();
   const runStillAllows =
-    run && (run.status === "active" || (run.status === "completed" && (lease.role === "evaluator" || lease.kind === "verify_eval")));
+    run && ((run.status==="paused" && lease.kind==="import") || run.status === "active" || (run.status === "completed" && (lease.role === "evaluator" || lease.kind === "verify_eval")));
   if (!runStillAllows) {
     return { status: 200, body: { ok: true, cancel: true, expires_at: null } };
   }
@@ -642,7 +643,7 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
       const state = await db.prepare("SELECT status FROM task_leases WHERE id = ?").bind(leaseId).first<string>("status");
       return { status: 409, body: { error: state === "leased" ? "lease_not_active" : `lease_not_active_${state}` } };
     }
-    for (const conflict of ["shard_no_longer_pending", "artifact_registration_changed"]) {
+    for (const conflict of ["shard_no_longer_pending", "artifact_registration_changed","import_not_available"]) {
       if (message.includes(conflict)) return { status: 409, body: { error: conflict } };
     }
     throw err;
@@ -692,6 +693,24 @@ export async function completeLease(
   const taskJson=JSON.stringify(telemetry);
   const selfCheck=typeof selfCheckSec==="number"?selfCheckSec:null;
   if (lease.expires_at <= nowIso) return { status: 409, body: { error: "lease_not_active" } };
+
+  if(kind==="import_done" && payload.kind==="import") {
+    if(!identity.keyId || identity.id!==run.created_by || !identity.allowedRoles.includes("learner")) return {status:403,body:{error:"import_owner_required"}};
+    const expected={round:lease.model_round,arm:run.arm,seed:run.seed,samples_per_round:run.samples_per_round,
+      config_overrides:safeJsonParse(run.config_overrides_json)};
+    for(const [field,value] of Object.entries(expected)) if(!isDeepStrictEqual(rep[field],value)) {
+      return {status:400,body:{error:"import_mismatch",field}};
+    }
+    const up=await checkUploads(env,lease,["actor_model","resume"]);
+    if("error" in up)return unavailableArtifact(db,lease.id,up.error);
+    const actor=up.files.get("actor_model")!,resume=up.files.get("resume")!;
+    // finish_import_lease checks ownership and the paused destination in the publication transaction (docs/d1-triggers.md).
+    return finishLease(db,lease.id,nowIso,[up.commit,db.prepare(`UPDATE training_runs SET latest_actor_model_key=?,latest_actor_model_sha256=?,
+      latest_actor_model_size=?,latest_resume_key=?,latest_resume_sha256=?,latest_resume_size=?,latest_resume_round=?,
+      session_id=NULL,session_node=NULL,sample_credit=0,worker_driver='pytorch',updated_at=? WHERE id=?`).bind(
+        actor.object_key,actor.sha256,actor.size_bytes,resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,nowIso,run.id),
+      auditStatement(db,identity,"run.import.complete","training_run",run.id,{round:lease.model_round})],{ok:true},timingsJson,selfCheck);
+  }
 
   if (kind === "self_play_done" && lease.role === "actor") {
     if (!Number.isSafeInteger(rep.epoch) || Number(rep.epoch) < 0) return { status: 400, body: { error: "invalid_shard_epoch" } };

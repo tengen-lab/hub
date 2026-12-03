@@ -189,7 +189,7 @@ export interface LeaseRow {
 
 export interface RunDetail {
   supply?: import("../src/dispatch").Supply;
-  run: Run;
+  run: Run & {import_round?:number|null; import_rows?:number|null; import_samples?:number|null};
   metrics: RoundMetric[];
   evals: EvalRow[];
   recent_shards: ShardRow[];
@@ -269,7 +269,7 @@ export interface AdminState {
   invites: Invite[];
   gate: { opened_at: string | null; reason: string | null };
   blocked_evaluations: { id: number; title: string; milestone: number; rejection_reason: string }[];
-  runs: (Run & { verification_pause_reason: string | null; restore_blocked: number })[];
+  runs: (Run & { verification_pause_reason: string | null; restore_blocked: number; import_pending:number })[];
   nodes: (ClusterNode & { verification_reason: string | null; verification_review: string | null; self_check_failure: string | null })[];
   comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
   disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
