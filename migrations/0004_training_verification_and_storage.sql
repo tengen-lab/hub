@@ -44,6 +44,8 @@ ALTER TABLE training_runs DROP COLUMN latest_meta_key;
 ALTER TABLE training_runs DROP COLUMN latest_meta_sha256;
 ALTER TABLE training_runs DROP COLUMN latest_meta_size;
 ALTER TABLE training_runs ADD COLUMN verification_pause_reason TEXT;
+ALTER TABLE training_runs ADD COLUMN retention_dirty INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE training_runs ADD COLUMN restore_blocked INTEGER NOT NULL DEFAULT 0;
 
 
 
@@ -67,11 +69,11 @@ CREATE TABLE task_leases (
   heartbeat_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   completed_at TEXT,
-  error_text TEXT
-,
+  error_text TEXT,
   driver TEXT,
   evaluation_id INTEGER,
-  self_check_sec REAL) WITHOUT ROWID;
+  self_check_sec REAL
+) WITHOUT ROWID;
 
 CREATE TABLE selfplay_shards (
   id TEXT PRIMARY KEY,
@@ -90,8 +92,7 @@ CREATE TABLE selfplay_shards (
   status TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'quarantined')),
   quarantine_reason TEXT,
   consumed_in_round INTEGER,
-  created_at TEXT NOT NULL
-,
+  created_at TEXT NOT NULL,
   model_rounds TEXT,
   verdict TEXT,
   verdict_reason TEXT,
@@ -103,9 +104,11 @@ CREATE TABLE selfplay_shards (
   settled_at TEXT,
   reason_code TEXT,
   games_skipped INTEGER NOT NULL DEFAULT 0,
-  producer_epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+  producer_epoch INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 DROP TABLE shards_0003;
 DROP TABLE leases_0003;
+CREATE INDEX consumed_shards ON selfplay_shards(run_id,consumed_in_round) WHERE status='consumed';
 CREATE INDEX pending_shards ON selfplay_shards(run_id,model_round,created_at) WHERE status='pending';
 
 -- 0003 的评测表按里程碑唯一。新版按里程碑和评测次数唯一，并允许清理权重后保留战绩。
@@ -131,6 +134,8 @@ CREATE TABLE eval_results (
   created_at TEXT NOT NULL,
   matches_json TEXT,
   attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt IN (1, 2)),
+  fixed_score REAL,
+  milestone_ordinal INTEGER,
   repeat_p REAL,
   rejections INTEGER NOT NULL DEFAULT 0,
   last_rejected_node TEXT,
@@ -156,16 +161,38 @@ CREATE TABLE uploads (
   last_grant_at TEXT NOT NULL,
   retired_at TEXT,
   invalidated INTEGER NOT NULL DEFAULT 0,
-  deleting INTEGER NOT NULL DEFAULT 0
+  deleting INTEGER NOT NULL DEFAULT 0,
+  cleanup_id TEXT,
+  stored_bytes INTEGER,
+  observed_at TEXT,
+  milestone_at TEXT,
+  keep_rank INTEGER NOT NULL DEFAULT 0,
+  keep_eighth INTEGER NOT NULL DEFAULT 0,
+  keep_eval INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE node_run_speeds (
   run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
-  node_id TEXT NOT NULL REFERENCES worker_nodes(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL,
   actor_seconds REAL,
   learner_seconds REAL,
+  unit TEXT,
+  last_data_at TEXT,
   PRIMARY KEY(run_id, node_id)
 ) WITHOUT ROWID;
+
+CREATE TABLE storage_totals (
+  run_id TEXT NOT NULL, kind TEXT NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL,
+  PRIMARY KEY(run_id,kind)
+) WITHOUT ROWID;
+CREATE TABLE storage_orphans (
+  object_key TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, uploaded_at TEXT NOT NULL,
+  deleting INTEGER NOT NULL DEFAULT 0, cleanup_id TEXT
+) WITHOUT ROWID;
+CREATE TABLE storage_inventory (
+  id INTEGER PRIMARY KEY CHECK(id=1), checked_at TEXT, scan_started_at TEXT, cursor TEXT, after_key TEXT, orphan_files INTEGER NOT NULL DEFAULT 0, orphan_bytes INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO storage_inventory(id) VALUES(1);
 
 -- 分层比较、提交单位与自动停用总闸。
 CREATE TABLE node_outcomes (
@@ -201,7 +228,7 @@ CREATE TABLE verification_stop_events (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE verification_submitters (unit TEXT PRIMARY KEY, last_data_at TEXT NOT NULL) WITHOUT ROWID;
+
 
 -- 调度、回收和管理查询的索引。
 CREATE INDEX eval_results_run_status_idx ON eval_results (run_id, status, milestone ASC);
@@ -212,7 +239,11 @@ CREATE INDEX task_leases_user_active ON task_leases(user_id,expires_at) WHERE st
 CREATE UNIQUE INDEX uploads_current ON uploads(lease_id, kind) WHERE status IN ('issued', 'committed');
 CREATE INDEX expired_quota ON uploads(user_id, json_extract(grant_times,'$[0]')) WHERE json_array_length(grant_times)>0;
 CREATE INDEX abandoned_uploads ON uploads(last_grant_at) WHERE status IN ('issued','superseded');
-CREATE INDEX retired_uploads ON uploads(retired_at) WHERE status='committed' AND retired_at IS NOT NULL;
+CREATE INDEX retired_uploads ON uploads(MAX(julianday(retired_at)+2.0/24,COALESCE(julianday(milestone_at)+30,0)))
+  WHERE status='committed' AND retired_at IS NOT NULL AND keep_rank=0 AND keep_eighth=0 AND keep_eval=0;
+CREATE INDEX ranked_weight_keys ON uploads(run_id) WHERE keep_rank=1;
+CREATE INDEX best_milestones ON eval_results(run_id,fixed_score DESC,milestone DESC) WHERE status='completed' AND fixed_score IS NOT NULL;
+CREATE INDEX changed_retention ON training_runs(retention_dirty) WHERE retention_dirty=1;
 CREATE INDEX live_shard_uploads ON uploads(created_at) WHERE status='committed' AND kind='shard';
 CREATE INDEX pending_deletions ON uploads(deleting) WHERE deleting=1;
 CREATE INDEX actor_versions ON uploads(run_id,round) WHERE status='committed' AND kind='actor_model';
@@ -249,7 +280,7 @@ SELECT MAX(observed_since, strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')) AS sin
 
 CREATE VIEW verification_counts AS
 WITH active AS (
-  SELECT unit FROM verification_submitters WHERE last_data_at > (SELECT since FROM verification_window)
+  SELECT DISTINCT unit FROM node_run_speeds WHERE last_data_at > (SELECT since FROM verification_window)
 ), flagged AS (
   SELECT DISTINCT unit FROM verification_stop_events WHERE created_at > (SELECT since FROM verification_window)
 )
@@ -265,6 +296,8 @@ END;
 
 CREATE TRIGGER grant_active_upload BEFORE INSERT ON uploads
 BEGIN
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM storage_orphans WHERE object_key=NEW.id AND deleting=1)
+    THEN RAISE(ABORT, 'artifact_deleting') END;
   SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_leases l WHERE l.id = NEW.lease_id AND l.status = 'leased'
       AND l.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     THEN RAISE(ABORT, 'lease_not_active') END;
@@ -350,9 +383,13 @@ END;
 CREATE TRIGGER note_data_submitter AFTER UPDATE OF status ON task_leases
 WHEN NEW.status = 'completed' AND NEW.role IN ('actor','evaluator')
 BEGIN
-  INSERT INTO verification_submitters (unit, last_data_at)
-    SELECT unit, NEW.completed_at FROM verification_units WHERE node_id = NEW.node_id
-    ON CONFLICT (unit) DO UPDATE SET last_data_at = excluded.last_data_at;
+  INSERT INTO node_run_speeds(run_id,node_id,unit,last_data_at,actor_seconds)
+    SELECT NEW.run_id,NEW.node_id,unit,NEW.completed_at,CASE WHEN NEW.role='actor' THEN
+      MAX(0.001,(julianday(NEW.completed_at)-julianday(NEW.leased_at))*86400) END
+    FROM verification_units WHERE node_id=NEW.node_id
+    ON CONFLICT(run_id,node_id) DO UPDATE SET last_data_at=excluded.last_data_at,unit=excluded.unit,
+      actor_seconds=CASE WHEN excluded.actor_seconds IS NULL THEN actor_seconds
+        ELSE COALESCE(actor_seconds*0.75+excluded.actor_seconds*0.25,excluded.actor_seconds) END;
 END;
 
 CREATE TRIGGER open_verification_gate AFTER UPDATE OF opened_at ON verification_gate
@@ -425,4 +462,83 @@ BEGIN
   UPDATE eval_results SET status=CASE status WHEN 'running' THEN 'pending' ELSE 'awaiting_verification' END,
     node_id=CASE WHEN status='running' THEN NULL ELSE node_id END, user_id=CASE WHEN status='running' THEN NULL ELSE user_id END
     WHERE id=NEW.evaluation_id AND status IN ('running','verifying');
+END;
+
+CREATE INDEX evaluation_checkpoint ON eval_results(checkpoint_key) WHERE checkpoint_key IS NOT NULL;
+CREATE INDEX evaluation_report ON eval_results(report_key) WHERE report_key IS NOT NULL;
+CREATE TRIGGER count_stored_bytes AFTER UPDATE OF stored_bytes ON uploads
+WHEN OLD.stored_bytes IS NOT NEW.stored_bytes
+BEGIN
+  INSERT INTO storage_totals VALUES(NEW.run_id,NEW.kind,(NEW.stored_bytes IS NOT NULL)-(OLD.stored_bytes IS NOT NULL),
+    COALESCE(NEW.stored_bytes,0)-COALESCE(OLD.stored_bytes,0))
+    ON CONFLICT(run_id,kind) DO UPDATE SET files=files+excluded.files,bytes=bytes+excluded.bytes;
+END;
+CREATE TRIGGER count_orphan AFTER INSERT ON storage_orphans BEGIN
+  UPDATE storage_inventory SET orphan_files=orphan_files+1,orphan_bytes=orphan_bytes+NEW.size_bytes WHERE id=1;
+END;
+CREATE TRIGGER resize_orphan AFTER UPDATE OF size_bytes ON storage_orphans WHEN NEW.size_bytes<>OLD.size_bytes BEGIN
+  UPDATE storage_inventory SET orphan_bytes=orphan_bytes+NEW.size_bytes-OLD.size_bytes WHERE id=1;
+END;
+CREATE TRIGGER remove_orphan AFTER DELETE ON storage_orphans BEGIN
+  UPDATE storage_inventory SET orphan_files=orphan_files-1,orphan_bytes=orphan_bytes-OLD.size_bytes WHERE id=1;
+END;
+
+CREATE VIEW storage_files AS
+SELECT u.id,u.run_id,u.kind,u.round,u.created_at,u.status,u.deleting,u.size_bytes,u.stored_bytes,
+  (r.status='archived' AND (u.id IS r.latest_resume_key OR
+    (u.kind='actor_model' AND u.status='committed' AND u.invalidated=0 AND u.round=r.latest_resume_round))) AS breaks_resume,
+  CASE
+    WHEN u.status='deleted' THEN 'deleted'
+    WHEN u.deleting THEN 'deleting'
+    WHEN r.status='archived' THEN NULL
+    WHEN u.id IS r.latest_resume_key OR (u.kind='actor_model' AND u.status='committed' AND u.invalidated=0
+      AND r.latest_resume_round=u.round) THEN 'resume_required'
+    WHEN u.id IS r.latest_actor_model_key THEN 'current_model'
+    WHEN EXISTS (SELECT 1 FROM task_leases l WHERE l.run_id=u.run_id AND l.status='leased'
+      AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND (l.id=u.lease_id OR instr(l.payload_json,'/'||u.id||'?')>0))
+      THEN 'active_task'
+    WHEN EXISTS (SELECT 1 FROM eval_results e WHERE (e.checkpoint_key=u.id OR e.report_key=u.id)
+      AND e.status IN ('pending','running','awaiting_verification','verifying','disputed')) THEN 'pending_evaluation'
+    WHEN u.kind='shard' AND EXISTS (SELECT 1 FROM selfplay_shards s WHERE s.id=u.lease_id AND s.object_key=u.id AND s.status='pending') THEN 'pending_shard'
+    WHEN u.kind='shard' AND EXISTS (SELECT 1 FROM selfplay_shards s WHERE s.id=u.lease_id AND s.object_key=u.id
+      AND s.status='consumed' AND s.consumed_in_round>r.latest_resume_round) THEN 'rollback_shard'
+    WHEN u.kind='actor_model' AND u.invalidated=0 AND u.status='committed' AND EXISTS (
+      SELECT 1 FROM selfplay_shards s,json_each(s.model_rounds) m WHERE s.run_id=u.run_id AND s.status='pending' AND m.value=u.round)
+      THEN 'shard_verification'
+    WHEN u.kind='actor_model' AND u.invalidated=0 AND u.status='committed' AND EXISTS (
+      SELECT 1 FROM selfplay_shards s,json_each(s.model_rounds) m WHERE s.run_id=u.run_id AND s.status='consumed'
+        AND s.consumed_in_round>r.latest_resume_round AND m.value=u.round) THEN 'rollback_shard'
+    WHEN u.kind='actor_model' AND u.status='committed' AND u.invalidated=0 AND u.round BETWEEN r.current_round-r.max_model_lag_rounds AND r.current_round
+      THEN 'model_lag'
+    WHEN u.kind='report' AND u.status='committed' THEN 'report_history'
+  END AS protection
+FROM uploads u JOIN training_runs r ON r.id=u.run_id;
+
+CREATE TRIGGER archive_stops_work AFTER UPDATE OF status ON training_runs WHEN NEW.status='archived' AND OLD.status<>'archived'
+BEGIN
+  UPDATE task_leases SET status='cancelled',completed_at=NEW.updated_at WHERE run_id=NEW.id AND status='leased';
+  UPDATE training_runs SET session_id=NULL,session_node=NULL WHERE id=NEW.id;
+END;
+CREATE TRIGGER claim_artifact_deletion AFTER UPDATE OF deleting ON uploads WHEN OLD.deleting=0 AND NEW.deleting=1
+BEGIN
+  UPDATE training_runs SET restore_blocked=1 WHERE id=NEW.run_id AND status='archived' AND
+    (NEW.id IS latest_resume_key OR (NEW.kind='actor_model' AND NEW.status='committed' AND NEW.invalidated=0 AND NEW.round=latest_resume_round));
+  UPDATE eval_results SET checkpoint_key=NULL,
+    status=CASE WHEN status IN ('pending','running','awaiting_verification','verifying') THEN 'retired' ELSE status END
+    WHERE checkpoint_key=NEW.id;
+  UPDATE eval_results SET status='pending',report_key=NULL,node_id=NULL,user_id=NULL WHERE report_key=NEW.id AND status IN ('awaiting_verification','verifying');
+END;
+
+
+CREATE TRIGGER retain_new_evaluation AFTER INSERT ON eval_results
+BEGIN
+  UPDATE uploads SET milestone_at=COALESCE(milestone_at,NEW.created_at),keep_eval=1,
+    keep_eighth=MAX(keep_eighth,COALESCE(NEW.milestone_ordinal%8=0,0)) WHERE id=NEW.checkpoint_key;
+  UPDATE training_runs SET retention_dirty=1 WHERE id=NEW.run_id AND retention_dirty=0;
+END;
+CREATE TRIGGER refresh_evaluation_retention AFTER UPDATE OF status ON eval_results WHEN NEW.status<>OLD.status
+BEGIN
+  UPDATE uploads SET keep_eval=EXISTS(SELECT 1 FROM eval_results e WHERE e.checkpoint_key=uploads.id AND
+    e.status IN ('pending','running','awaiting_verification','verifying','disputed')) WHERE id=NEW.checkpoint_key;
+  UPDATE training_runs SET retention_dirty=1 WHERE id=NEW.run_id AND retention_dirty=0;
 END;

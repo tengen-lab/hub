@@ -298,12 +298,17 @@ export async function handleAdminPatchRun(
         AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
        priority = COALESCE(?2, priority), updated_at = ?3
-     WHERE id = ?4 AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
+     WHERE id = ?4 AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
+       (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
        (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
   ).bind(status, priority, new Date().toISOString(), runId),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
-    const exists = await env.DB.prepare("SELECT id FROM training_runs WHERE id=?").bind(runId).first();
+    const exists = await env.DB.prepare("SELECT id, status, restore_blocked FROM training_runs WHERE id=?").bind(runId)
+      .first<{id:string;status:string;restore_blocked:number}>();
+    if (exists?.status === "archived" && status && status !== "archived") {
+      return Response.json({ error: exists.restore_blocked ? "archived_run_unrecoverable" : "storage_cleanup_in_progress" }, {status:409});
+    }
     return exists ? Response.json({ error: "verification_gate_open" }, { status: 409 }) : Response.json({ error: "Run not found" }, { status: 404 });
   }
   return Response.json({ ok: true });

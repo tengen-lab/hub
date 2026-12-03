@@ -1,3 +1,4 @@
+import { cleanupStorage, getStorage, reconcileStorage } from "./storage-admin";
 import { cachedPublic, invalidateRatings } from "./public-cache";
 import { onlineSince } from "./timing";
 import { resolveEvaluation } from "./eval-comparisons";
@@ -337,6 +338,9 @@ const adminOnly = createMiddleware<HubEnv>(async (c, next) => {
 
 app.use("/api/v1/admin/*", adminOnly);
 
+app.get("/api/v1/admin/storage", async (c) => c.json(await getStorage(c.env)));
+app.post("/api/v1/admin/storage/cleanup", async (c) => cleanupStorage(c.env,c.get("identity"),(await readJson(c.req.raw))??{}));
+
 app.get("/api/v1/admin/state", async (c) => c.json(await getAdminState(c.env)));
 
 app.get("/api/v1/admin/audit", async (c) => handleAdminAudit(c.env, c.req.query()));
@@ -399,6 +403,8 @@ app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 export default {
   fetch: app.fetch,
   async scheduled(_event, env) {
+    const now=_event.scheduledTime || Date.now();
+    await reconcileStorage(env,now,new Date(now).getUTCHours()===0);
     await sweepExpiredLeases(env.DB);
     const [deleted] = await Promise.all([sweepArtifacts(env), compareNodes(env.DB)]);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);

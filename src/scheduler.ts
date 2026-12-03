@@ -126,9 +126,14 @@ function toRunSummary(run: TrainingRunRow) {
   };
 }
 
-function recordSpeed(db: D1Database, run: string, node: string, field: "actor_seconds" | "learner_seconds", seconds: number) {
-  return db.prepare(`INSERT INTO node_run_speeds (run_id,node_id,${field}) VALUES (?1,?2,?3)
-    ON CONFLICT(run_id,node_id) DO UPDATE SET ${field}=COALESCE(${field}*0.75 + ?3*0.25, ?3)`).bind(run,node,seconds);
+function recordLearnerSpeed(db: D1Database, run: string, node: string, seconds: number) {
+  return db.prepare(`INSERT INTO node_run_speeds (run_id,node_id,learner_seconds) VALUES (?1,?2,?3)
+    ON CONFLICT(run_id,node_id) DO UPDATE SET learner_seconds=COALESCE(learner_seconds*0.75 + ?3*0.25, ?3)`).bind(run,node,seconds);
+}
+
+function fixedScore(matches: {kind:string;score:number}[]) {
+  const external=matches.filter((m)=>m.kind==="external");
+  return external.length ? external.reduce((s,m)=>s+m.score,0)/external.length : null;
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {
@@ -288,7 +293,7 @@ export async function leaseNextTask(
            AND p.verification_reason IS NULL
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
-           AND (?2 <> 'actor' OR (r.current_round = ?3 AND
+           AND (?2 <> 'actor' OR (r.current_round = ?3 AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
              (SELECT COUNT(*) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') +
              (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
@@ -322,7 +327,7 @@ export async function leaseNextTask(
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
-         WHERE e.run_id = ?1 AND e.status = ?2 AND e.rejections < 3 AND
+         WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.rejections < 3 AND
            (?3 OR (NOT ?8 AND e.last_rejected_node IS NOT ?4) OR NOT EXISTS (
               SELECT 1 FROM eligible_evaluators other JOIN worker_nodes peer ON peer.id=other.id
               WHERE other.id <> ?4 AND other.last_seen_at >= ?5
@@ -702,7 +707,7 @@ export async function completeLease(
         isStale ? "stale_on_arrival" : null,
         nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.run.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
       ),
-      up.commit, recordSpeed(db, run.id, lease.node_id, "actor_seconds", elapsed),
+      up.commit,
       ...timing,
 
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?")
@@ -739,15 +744,15 @@ export async function completeLease(
     const stmts = [...timing, db.prepare(
       "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
     ).bind(rep.wall_sec, nowIso, identity.id)];
+    const reportHead = !verify ? await env.ARTIFACT_BUCKET.head(submission.object_key) : null;
     if (!verify) {
       // 评测报告也受 commit_current_upload 的版本检查保护，见 docs/d1-triggers.md。
-      stmts.push(db.prepare("UPDATE uploads SET status = 'committed' WHERE id = ?").bind(submission.id),
+      stmts.push(db.prepare("UPDATE uploads SET status='committed', stored_bytes=?, observed_at=? WHERE id=?").bind(reportHead?.size??null,nowIso,submission.id),
         db.prepare("UPDATE eval_results SET report_key = ?, wall_sec = ? WHERE id = ?")
           .bind(submission.object_key, rep.wall_sec, evalId));
     }
     if (external && !verify) {
-      const head = await env.ARTIFACT_BUCKET.head(submission.object_key);
-      if (!head || head.size !== submission.size_bytes) invalid = "评测报告缺失或大小不符";
+      if (!reportHead || reportHead.size !== submission.size_bytes) invalid = "评测报告缺失或大小不符";
       else stmts.push(db.prepare("UPDATE eval_results SET status = 'awaiting_verification' WHERE id = ?")
         .bind(evalId));
     } else if (verify && (payload.report_download.sha256 !== submission.sha256 || payload.report_download.size_bytes !== submission.size_bytes)) {
@@ -762,10 +767,10 @@ export async function completeLease(
       else {
         if (verify) stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));
         stmts.push(db.prepare(
-          `UPDATE eval_results SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL, status = ?, elo_estimate = ?, win_rate = ?, games_played = ?,
+          `UPDATE eval_results SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL, status = ?, fixed_score=?, elo_estimate = ?, win_rate = ?, games_played = ?,
              summary_json = ?, sample_games_json = ?, matches_json = ?, completed_at = ?
            WHERE id = ?`,
-        ).bind(submission.attempt === 1 ? "completed" : "reviewed", result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
+        ).bind(submission.attempt === 1 ? "completed" : "reviewed", fixedScore(result.matches), result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
           JSON.stringify(result.matches), nowIso, evalId), db.prepare(
           "UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed + ? WHERE user_id = ?",
         ).bind(result.played, submission.user_id));
@@ -833,7 +838,7 @@ export async function completeLease(
     const credited = await db.prepare("SELECT id FROM selfplay_shards WHERE credited = 1 AND id IN (SELECT value FROM json_each(?))")
       .bind(JSON.stringify(offered.map((s) => s.shard_id))).all<{ id: string }>();
     const stmts = [up.commit, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(credited.results.map((r) => r.id))),
-      recordSpeed(db, run.id, lease.node_id, "learner_seconds", elapsed),
+      recordLearnerSpeed(db, run.id, lease.node_id, elapsed),
     ];
     stmts.push(
       env.DB.prepare(
@@ -894,16 +899,15 @@ export async function completeLease(
 
     if (payload.is_milestone) {
       stmts.push(db.prepare(
-        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, created_at,milestone_ordinal)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6,1+COALESCE((SELECT milestone_ordinal FROM eval_results WHERE run_id=?1
+           AND attempt=1 ORDER BY milestone DESC LIMIT 1),0))`,
       ).bind(run.id, newRound, actorArt.object_key, actorArt.sha256, actorArt.size_bytes, nowIso));
     }
-    stmts.push(db.prepare(
-      `UPDATE uploads SET retired_at = ?1 WHERE run_id = ?2 AND status = 'committed' AND retired_at IS NULL AND
-       ((kind = 'actor_model' AND round <= ?3) OR (kind = 'resume' AND round < (
-         SELECT MIN(round) FROM (SELECT round FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed'
-                                 ORDER BY round DESC LIMIT 3))))`,
-    ).bind(nowIso, run.id, newRound - run.max_model_lag_rounds - 2));
+    stmts.push(db.prepare(`UPDATE uploads SET retired_at=? WHERE run_id=? AND status='committed' AND kind='actor_model'
+      AND round=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
+    if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
+      AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) });
   }
 

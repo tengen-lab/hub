@@ -26,6 +26,8 @@ const ERRORS: Record<string, string> = {
   invalid_request: "授权码不存在，请回终端核对",
   expired_token: "授权码已过期，请在终端重新执行 tengen login",
   access_denied: "没有权限授权这台机器",
+  archived_run_unrecoverable: "恢复所需文件已删除，这条线不能再接着训练",
+  storage_cleanup_in_progress: "文件正在清理",
   unauthorized: "请先登录",
   admin_required: "需要管理员权限",
 };

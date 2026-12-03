@@ -1,3 +1,4 @@
+import { StoragePanel } from "../components/storage";
 // 管理：只放应急操作（审批、暂停、隔离、管理密钥）。建训练线、发公告、准入、邀请码和单价走接口，见 docs/admin-api.md。始终连接真实服务。
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
@@ -8,7 +9,7 @@ import { FreshKey, KeyTable } from "../components/keys";
 import { cnText, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import type { AdminState, AdminUser, Me } from "../types";
-import { ActionButton, Ago, Field, Form, Section, Stamp, Status, Table } from "../ui";
+import { ActionButton, Ago, Field, Form, Section, Seg, Stamp, Status, Table } from "../ui";
 import { setRunStatus } from "./run";
 
 const ORDER = { pending: 0, approved: 1, suspended: 2, rejected: 3 };
@@ -106,7 +107,8 @@ const Runs = ({ list }: { list: AdminState["runs"] }) =>
             {r.status === "active" && (
               <ActionButton run={() => setRunStatus(r.id, "paused")}>暂停</ActionButton>
             )}
-            {r.status === "paused" && (
+            {r.restore_blocked===1 && <span>文件已清理，无法恢复</span>}
+            {(r.status === "paused" || (r.status==="archived" && !r.restore_blocked)) && (
               <ActionButton run={() => setRunStatus(r.id, "active")}>恢复</ActionButton>
             )}
             {r.status !== "archived" && (
@@ -215,7 +217,8 @@ const Nodes = ({ list, comparisons }: { list: AdminState["nodes"]; comparisons: 
 export function Admin() {
   useTitle("管理");
   const { me, isAdmin } = useMe();
-  const q = useQuery({ ...adminQuery, enabled: isAdmin, refetchInterval: usePoll() });
+  const [tab,setTab]=useState<"admin"|"storage">("admin");
+  const q = useQuery({ ...adminQuery, enabled: isAdmin && tab==="admin", refetchInterval: usePoll() });
   const d = isAdmin ? q.data : undefined;
   const waiting = d?.users.filter((u) => u.approval_status === "pending").length;
   return (
@@ -231,7 +234,7 @@ export function Admin() {
             </>
           ) : !isAdmin ? (
             "当前账号没有管理员权限。"
-          ) : !d ? (
+          ) : tab==="storage" ? null : !d ? (
             (q.error?.message ?? "正在加载…")
           ) : waiting ? (
             `有 ${waiting} 个账号等待审批。`
@@ -240,7 +243,9 @@ export function Admin() {
           )}
         </p>
       </div>
-      {d && me && (
+      {isAdmin && <Seg<"admin"|"storage"> label="管理" value={tab} onChange={setTab} options={[["admin","站点"],["storage","存储"]]} />}
+      {isAdmin && tab==="storage" && <StoragePanel/>}
+      {tab==="admin" && d && me && (
         <>
           {d.gate.opened_at && <Section title="自动停用已暂停" id="a-gate">
             <p>{d.gate.reason}</p>
