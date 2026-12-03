@@ -35,7 +35,8 @@ export interface ChartSpec {
   yMax?: number;
   series: ChartSeries[];
   refLine?: { y: number; text: string };
-  marks?: { x: number; kind: "seal" | "ring" }[];
+  /** 直接写在图上的标注 */
+  marks?: { x: number; kind: "seal" | "ring"; text: string }[];
   notes?: { x: number; text: string }[];
   tip(x: number): TipRow[];
   tipTitle(x: number): string;
@@ -43,7 +44,7 @@ export interface ChartSpec {
 
 const PAD = { l: 54, r: 18, t: 20, b: 30 };
 
-function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
+export function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
   const step0 = Math.max((hi - lo || 1) / count, minStep);
   const mag = 10 ** Math.floor(Math.log10(step0));
   const step =
@@ -179,7 +180,46 @@ function Series({ s, g, w }: { s: ChartSeries; g: Layout; w: number }) {
   );
 }
 
-export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec; height?: number }) {
+/** 最强写在误差棒上方，最新写在下方；靠近左右边缘时向内对齐。 */
+function Mark({ m, g, w, spec }: { m: NonNullable<ChartSpec["marks"]>[number]; g: Layout; w: number; spec: ChartSpec }) {
+  const p = spec.series[0].points.find((q) => q.x === m.x);
+  if (!p || !finite(p.y)) return null;
+  const [cx, cy] = [g.X(p.x), g.Y(p.y)];
+  const seal = m.kind === "seal";
+  const below = g.Y(finite(p.lo) ? p.lo : p.y) + 19;
+  const up = seal || below > g.bottom - 4;
+  return (
+    <g className={`c-mark ${m.kind}`}>
+      {seal ? (
+        <rect className="c-seal" x={cx - 6} y={cy - 6} width={12} height={12} />
+      ) : (
+        <circle className="c-ring" cx={cx} cy={cy} r={8} />
+      )}
+      <text
+        x={cx}
+        y={up ? Math.max(13, g.Y(finite(p.hi) ? p.hi : p.y) - 9) : below}
+        textAnchor={cx > w - 70 ? "end" : cx < PAD.l + 40 ? "start" : "middle"}
+      >
+        {m.text}
+      </text>
+    </g>
+  );
+}
+
+export function Chart({
+  id,
+  spec,
+  height = 210,
+  selected,
+  onSelect,
+}: {
+  id: string;
+  spec: ChartSpec;
+  height?: number;
+  /** 当前选中的横坐标；传了 onSelect 时点图可以选点 */
+  selected?: number;
+  onSelect?(x: number): void;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
@@ -217,11 +257,12 @@ export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec;
       </div>
     );
 
-  const move = (ev: PointerEvent) => {
-    const px = ev.clientX - host.current!.getBoundingClientRect().left;
-    setAt(g.xs.reduce((best, v) => (Math.abs(g.X(v) - px) < Math.abs(g.X(best) - px) ? v : best)));
+  const nearest = (clientX: number) => {
+    const px = clientX - host.current!.getBoundingClientRect().left;
+    return g.xs.reduce((best, v) => (Math.abs(g.X(v) - px) < Math.abs(g.X(best) - px) ? v : best));
   };
   const key = (ev: KeyboardEvent) => {
+    if (ev.key === "Enter" && x !== null) return onSelect?.(x);
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
     ev.preventDefault();
     const i = x === null ? g.xs.length : g.xs.indexOf(x);
@@ -229,14 +270,16 @@ export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec;
   };
 
   return (
-    <div className="chart" id={id} ref={host} onPointerMove={move} onPointerLeave={() => setAt(null)}>
+    <div className="chart" id={id} ref={host} onPointerMove={(ev: PointerEvent) => setAt(nearest(ev.clientX))} onPointerLeave={() => setAt(null)}>
       <svg
         width={w}
         height={height}
         viewBox={`0 0 ${w} ${height}`}
+        className={onSelect && "pick"}
         tabIndex={0}
         role="img"
-        aria-label={`${spec.label}，按左右方向键逐点查看`}
+        aria-label={`${spec.label}，按左右方向键逐点查看${onSelect ? "，回车选中" : ""}`}
+        onClick={onSelect && ((ev) => onSelect(nearest(ev.clientX)))}
         onKeyDown={key}
         onBlur={() => setAt(null)}
       >
@@ -271,6 +314,9 @@ export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec;
             </text>
           </>
         )}
+        {selected !== undefined && g.xs.includes(selected) && (
+          <rect className="c-select" x={g.X(selected) - 11} y={PAD.t - 6} width={22} height={g.bottom - PAD.t + 6} />
+        )}
         {g.notes.map((n, i) => (
           <path
             key={i}
@@ -281,16 +327,9 @@ export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec;
         {spec.series.map((s, i) => (
           <Series key={i} s={s} g={g} w={w} />
         ))}
-        {spec.marks?.map((m) => {
-          const p = spec.series[0].points.find((q) => q.x === m.x);
-          if (!p || !finite(p.y)) return null;
-          const [cx, cy] = [g.X(p.x), g.Y(p.y)];
-          return m.kind === "seal" ? (
-            <rect key={m.kind} className="c-seal" x={cx - 5.5} y={cy - 5.5} width={11} height={11} />
-          ) : (
-            <circle key={m.kind} className="c-ring" cx={cx} cy={cy} r={8} />
-          );
-        })}
+        {spec.marks?.map((m) => (
+          <Mark key={m.kind} m={m} g={g} w={w} spec={spec} />
+        ))}
         {x !== null && (
           <g>
             <line className="c-cursor" x1={g.X(x)} x2={g.X(x)} y1={PAD.t - 6} y2={g.bottom} />

@@ -5,7 +5,7 @@ import { useState } from "react";
 import { isAdminKey } from "../../src/domain";
 import { adminQuery, api } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
-import { cnText } from "../format";
+import { cnText, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import type { AdminUser, ClusterNode, Me, Run } from "../types";
 import { ActionButton, Ago, Field, Form, Section, Stamp, Status, Table } from "../ui";
@@ -89,7 +89,7 @@ const Runs = ({ list }: { list: Run[] }) =>
             {r.game} · {r.arm}
           </td>
           <td className="num">
-            {r.current_round} / {r.target_rounds}
+            {roundText(r)}
           </td>
           <td>
             <Status s={r.status} />

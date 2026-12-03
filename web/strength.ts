@@ -39,7 +39,7 @@ export interface StrengthSummary {
 
 const Z = 2;
 export const MIN_GAMES = 30;
-const MAX_TWO_SIGMA = 200;
+export const MAX_TWO_SIGMA = 200;
 
 export const eloOf = (p: number) => (p <= 0 ? -Infinity : p >= 1 ? Infinity : 400 * Math.log10(p / (1 - p)));
 
@@ -73,13 +73,13 @@ const ANCHOR_NAMES: Record<string, string> = {
   unknown: "未注明的对手",
 };
 const anchorName = (m: EvalMatch) => ANCHOR_NAMES[m.anchor] || m.anchor;
+export const budgetText = (b: number | null) => (b ? `每步 ${b.toLocaleString("en-US")} 节点` : "");
 const RULE_SHORT: Record<string, string> = { freestyle: "自由规则", standard: "标准规则", renju: "连珠禁手" };
-const ruleShort = (r: string | null) => (r ? RULE_SHORT[r] || r : "");
+export const ruleShort = (r: string | null) => (r ? RULE_SHORT[r] || r : "");
 
 /** “Rapfi · 每步 1,024 节点 · 连珠禁手” */
 export function anchorText(m: EvalMatch) {
-  const b = m.anchor_budget ? `每步 ${m.anchor_budget.toLocaleString("en-US")} 节点` : "";
-  return [anchorName(m), b, ruleShort(m.rule)].filter(Boolean).join(" · ");
+  return [anchorName(m), budgetText(m.anchor_budget), ruleShort(m.rule)].filter(Boolean).join(" · ");
 }
 
 const KIND_ORDER = { external: 0, internal: 1, unknown: 2, smoke: 3 };
@@ -132,31 +132,6 @@ export function eloText(r: Rate) {
   return r.score >= 1 ? `≥ ${signedInt(r.eloLo)}` : `≤ ${signedInt(r.eloHi)}`;
 }
 const signedInt = (v: number) => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(0);
-
-/** 写在数字旁边的限定语：这个数字不能说明什么。 */
-export function caveats(point: RatedPoint | null): string[] {
-  if (!point) return ["还没有完成的评测；训练损失下降不等于棋力变强。"];
-  const m = point.match;
-  const out: string[] = [];
-  if (m.kind === "smoke") {
-    return ["这组评测双方都随机落子，只用来验证任务流程能走通，不反映任何网络的强弱。"];
-  }
-  if (m.our_budget && m.anchor_budget) {
-    out.push(
-      `对局限制的是每步计算量，而非思考时间：我方每步 ${m.our_budget.toLocaleString("en-US")} 次网络评估，对方每步 ${m.anchor_budget.toLocaleString(
-        "en-US",
-      )} 个节点。换成等时间对局，结果可能不同。`,
-    );
-  } else {
-    out.push("评测报告未注明双方每步的计算量，也不是等时间对局，无法直接换算为实战棋力。");
-  }
-  if (m.kind === "internal") out.push("对手是自家网络，胜率高只说明相对该版本有进步，不代表外部实战水平。");
-  if (m.kind === "unknown") out.push("评测报告未注明对手，该胜率缺少参照。");
-  out.push(`共 ${m.games.toLocaleString("en-US")} 盘，± 是约 95% 的误差范围（两倍标准差），按每盘独立估算。`);
-  if (!point.confident) out.push("对局太少或误差过大，暂不纳入最强可信评定。");
-  out.push("这里的 Elo 是相对该对手的分差，不能与 KataGo 官网等其他网站的 Elo 直接比较。");
-  return out;
-}
 
 /** 有的驱动没有分别测量策略和价值损失，只把总损失按 7:3 拆开上报。识别出来并说明。 */
 export function splitLossIsSynthetic(metrics: RoundMetric[]) {

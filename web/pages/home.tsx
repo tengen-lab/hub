@@ -1,17 +1,17 @@
-// 首页：透明度总览、训练线、公告、读数说明。
+// 首页：总览、训练线、公告。
 import { Link } from "@tanstack/react-router";
 import { buildTimeline, gameSpec, sideName, type Timeline } from "../boards";
 import { Board } from "../components/board";
 import { NoticeList } from "../components/notices";
-import { DualStatus, Spine, SpineLegend } from "../components/rating";
+import { Spark } from "../components/rating";
 import { opponentName, resultText } from "../components/theater";
-import { cn, cnText, hours, int, money, pct, REG_MODE, ROLE } from "../format";
-import { useMe, useOverview, useTitle } from "../hooks";
+import { cn, cnText, hours, int, money, pct, ROLE, roundText } from "../format";
+import { useOverview, useTitle } from "../hooks";
 import { replay } from "../store";
-import { anchorText, caveats, eloText, MIN_GAMES, type StrengthSummary, summarize } from "../strength";
+import { anchorText, eloText, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
 import { DemoToggle } from "../shell";
-import { DemoChip, Section, Since, Status } from "../ui";
+import { DemoChip, Section, Status } from "../ui";
 
 // ---------------------------------------------------------------- 首屏
 
@@ -60,7 +60,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
   const [evals, unit] = cn(s.total_evals);
   const { estimated, gpu_hour_rate: rate, currency, basis } = s.cost;
   return (
-    <div className={tl ? "hero" : "hero solo"}>
+    <div className={tl ? "hero" : s.total_runs ? "hero solo" : "hero start"}>
       <div className="hero-text">
         <h1>
           {l1}
@@ -68,7 +68,15 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
           {l2}
         </h1>
         <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
-        <dl className="figs">
+        {!s.total_runs && (
+          <p className="btn-row">
+            <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
+            <Link className="btn" to="/connect">
+              接入机器
+            </Link>
+          </p>
+        )}
+        <dl className="figs" hidden={!s.total_runs}>
           <div className="fig-main">
             <dt>累计神经网络评估</dt>
             <dd className="num">
@@ -102,6 +110,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
         </dl>
       </div>
       {sample && tl && <LatestGame s={sample} tl={tl} demo={demo} />}
+      {!s.total_runs && <i className="stone" aria-hidden="true" />}
     </div>
   );
 }
@@ -113,7 +122,6 @@ function Ticker({ ov }: { ov: Overview }) {
     (r) => [r, ROLE[r], live.filter((n) => n.status === "online" && n.current_role === r).length] as const,
   );
   const idle = live.filter((n) => !n.current_role || n.status === "idle").length;
-  const [mode, desc] = REG_MODE[s.registration_mode];
   return (
     <dl className="ticker">
       <div className="tk">
@@ -131,23 +139,10 @@ function Ticker({ ov }: { ov: Overview }) {
         </dt>
         <dd>
           {[...roles, ["idle", "空闲", idle] as const].map(([r, name, n]) => (
-            <span key={r} className={`role role-${r}${n ? "" : " zero"}`}>
-              <i />
+            <span key={r} className={n ? "role" : "role zero"}>
               {name} <b className="num">{n}</b>
             </span>
           ))}
-        </dd>
-      </div>
-      <div className="tk">
-        <dt>连续记录</dt>
-        <dd>{s.streaming_since ? <Since t={s.streaming_since} /> : <span className="num">—</span>}</dd>
-      </div>
-      <div className="tk tk-reg">
-        <dt>加入方式</dt>
-        <dd>
-          <Link to="/connect">
-            <b>{mode}</b> {desc}
-          </Link>
         </dd>
       </div>
     </dl>
@@ -161,8 +156,7 @@ function Headline({ summary }: { summary: StrengthSummary }) {
   if (!p)
     return (
       <div className="run-strength">
-        <p className="run-nostrength">还没有评测结果</p>
-        <p className="run-vs">第一个里程碑评测完成后，这里会显示评测胜率。</p>
+        <p className="run-vs">还没有评测结果</p>
       </div>
     );
   return (
@@ -180,38 +174,26 @@ function Headline({ summary }: { summary: StrengthSummary }) {
   );
 }
 
-function RunEntry({ run, demo }: { run: RatedRun; demo: boolean }) {
+function RunEntry({ run }: { run: RatedRun }) {
   const s = summarize(run.ratings);
   return (
     <article className="run">
       <div className="run-id">
         <p className="run-game">
           {gameSpec(run.game)?.name ?? run.game}
-          {demo && <DemoChip />}
         </p>
         <h3>
           <Link to="/runs/$id" params={{ id: run.id }}>
             {run.title}
           </Link>
         </h3>
-        <p className="run-arm num">
-          {run.arm} · 种子 {run.seed}
-        </p>
-        <p>
+        <p className="run-state">
           <Status s={run.status} />
+          <span className="num">{roundText(run)}</span>
         </p>
       </div>
       <Headline summary={s} />
-      <DualStatus run={run} summary={s} />
-      <div className="run-foot">
-        <Spine run={run} summary={s} />
-        <p className="caveat">
-          {caveats(s.strongest || s.latest)[0]}{" "}
-          <Link to="/runs/$id" params={{ id: run.id }}>
-            完整档案与曲线
-          </Link>
-        </p>
-      </div>
+      <Spark summary={s} />
     </article>
   );
 }
@@ -221,51 +203,28 @@ const onlySmoke = (run: RatedRun) => {
   return ms.length > 0 && ms.every((m) => m.kind === "smoke");
 };
 
-function Runs({ ov, demo }: { ov: Overview; demo: boolean }) {
-  const { isAdmin } = useMe();
+function Runs({ ov }: { ov: Overview }) {
   const shown = ov.runs.filter((r) => r.status !== "archived");
   const main = shown.filter((r) => !onlySmoke(r));
   const smoke = shown.filter(onlySmoke);
-  if (!shown.length)
-    return (
-      <div className="empty">
-        <h3>还没有训练线</h3>
-        <p>
-          管理员发布第一条训练线后，这里会显示它的棋力、进度和公告。如果想先体验页面效果，可以打开示例实况预览（里面全是编造的演示数据）。
-        </p>
-        <p className="btn-row">
-          <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
-          {isAdmin ? (
-            <Link className="btn" to="/admin">
-              发布训练线
-            </Link>
-          ) : (
-            <Link className="btn" to="/connect">
-              登录或注册
-            </Link>
-          )}
-        </p>
-      </div>
-    );
+  if (!shown.length) return <p className="quiet">训练线都已归档。</p>;
   return (
     <>
-      {main.length > 0 && <SpineLegend />}
       {main.map((r) => (
-        <RunEntry key={r.id} run={r} demo={demo} />
+        <RunEntry key={r.id} run={r} />
       ))}
       {smoke.length > 0 && (
         <div className="smoke">
           <h3>流程验证线</h3>
-          <p className="sec-note">评测时双方随机落子，只用来确认新棋种和新节点能跑通，不代表棋力。</p>
+          <p className="sec-note">双方随机落子，只确认流程能跑通。</p>
           <ul className="plain-list">
             {smoke.map((r) => (
               <li key={r.id}>
                 <Link to="/runs/$id" params={{ id: r.id }}>
                   {r.title}
                 </Link>
-                {demo && <DemoChip />}
                 <span className="num">
-                  {r.arm} · {r.current_round}/{r.target_rounds} 轮
+                  {r.arm} · {roundText(r)}
                 </span>
                 <Status s={r.status} />
               </li>
@@ -277,26 +236,6 @@ function Runs({ ov, demo }: { ov: Overview; demo: boolean }) {
   );
 }
 
-// ---------------------------------------------------------------- 读数说明
-
-const GUIDE = [
-  ["胜率", "对固定对手的得分率，和棋算半盘。对手是谁、每步算多少，都标在旁边。"],
-  [
-    "Elo ± 误差",
-    "把胜率换算成分差，+100 约等于 64% 胜率。± 表示约 95% 的误差范围，两个区间重叠时，无法判断谁更强。",
-  ],
-  ["每步节点数", "每走一步棋之前，引擎向前推算的局面数。算得越多越强，看对手强弱时要结合这个数字。"],
-  ["最新权重", "刚训练出来的权重，可能还没评测，也可能比上一版弱。"],
-  [
-    "最强可信权重",
-    `先剔除对局少于 ${MIN_GAMES} 盘或误差过大的评测，再按误差下限取最高的一个。刚上传、碰巧赢几盘的不会被算作最强。`,
-  ],
-  [
-    "训练损失",
-    "模型在训练数据上的误差。它下降只说明训练在正常进行，不代表棋力变强，详情见训练线档案页。",
-  ],
-];
-
 export function Home() {
   useTitle("实况");
   const { overview: ov, demo, error } = useOverview();
@@ -304,30 +243,19 @@ export function Home() {
   return (
     <>
       <Hero ov={ov} demo={demo} />
-      <Ticker ov={ov} />
-      <Section id="runs" title="训练线">
-        <Runs ov={ov} demo={demo} />
-      </Section>
-      <Section id="notices" title="公告">
-        {ov.notices.length ? (
-          <>
-            <p className="sec-note">时间为北京时间。</p>
-            <NoticeList notices={ov.notices.slice(0, 8)} />
-          </>
-        ) : (
-          <p className="quiet">暂无公告。训练中断、参数调整或数据异常时，管理员会在这里说明。</p>
-        )}
-      </Section>
-      <Section id="guide" title="指标说明">
-        <dl className="guide">
-          {GUIDE.map(([k, v]) => (
-            <div key={k}>
-              <dt>{k}</dt>
-              <dd>{v}</dd>
-            </div>
-          ))}
-        </dl>
-      </Section>
+      {ov.summary.total_runs > 0 && (
+        <>
+          <Ticker ov={ov} />
+          <Section id="runs" title="训练线">
+            <Runs ov={ov} />
+          </Section>
+        </>
+      )}
+      {ov.notices.length > 0 && (
+        <Section id="notices" title="公告">
+          <NoticeList notices={ov.notices} first={3} />
+        </Section>
+      )}
     </>
   );
 }

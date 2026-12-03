@@ -29,11 +29,25 @@ const routeTree = root.addChildren([
     getParentRoute: () => root,
     path: "/runs/$id",
     component: lazyRouteComponent(() => import("./pages/run"), "RunPage"),
+    validateSearch: (s: Record<string, unknown>): { tab?: "train" | "games" | "usage" } =>
+      s.tab === "train" || s.tab === "games" || s.tab === "usage" ? { tab: s.tab } : {},
+  }),
+  createRoute({
+    getParentRoute: () => root,
+    path: "/ladder",
+    component: lazyRouteComponent(() => import("./pages/ladder"), "LadderPage"),
+    validateSearch: (s: Record<string, unknown>): { pool?: string } =>
+      typeof s.pool === "string" ? { pool: s.pool } : {},
   }),
   createRoute({
     getParentRoute: () => root,
     path: "/games",
     component: lazyRouteComponent(() => import("./pages/games"), "Games"),
+  }),
+  createRoute({
+    getParentRoute: () => root,
+    path: "/guide",
+    component: lazyRouteComponent(() => import("./pages/guide"), "Guide"),
   }),
   createRoute({
     getParentRoute: () => root,

@@ -1,29 +1,27 @@
-// 训练线档案：棋力、曲线工作台、公告、里程碑与棋谱、用量。
+// 训练线档案，分四个标签：棋力、训练、棋谱、资源。
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { api, ApiError, runQuery } from "../api";
 import { gameSpec } from "../boards";
 import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, ema, tickCn } from "../components/chart";
+import { collectKifu, KifuCard } from "../components/kifu";
 import { NoticeList } from "../components/notices";
-import { DualStatus, Spine, SpineLegend } from "../components/rating";
 import { resultText } from "../components/theater";
 import { demoData, isDemoId } from "../demo";
-import { cnText, hours, int, money, parseJson, pct, ROLE } from "../format";
+import { cnText, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
-  caveats,
   eloText,
-  rate,
   type RatedPoint,
   splitLossIsSynthetic,
   type StrengthSummary,
   summarize,
 } from "../strength";
-import type { RatedRun, RoundMetric, RunDetail, SampleGame } from "../types";
-import { ActionButton, Ago, DemoChip, Facts, Section, Seg, Stamp, Status, Table } from "../ui";
+import type { RoundMetric, RunDetail, SampleGame } from "../types";
+import { ActionButton, Ago, DemoChip, Facts, Seg, Stamp, Status, Table } from "../ui";
 
 // ---------------------------------------------------------------- 曲线设置
 
@@ -86,17 +84,13 @@ function Panel({
   title,
   now,
   legend,
-  height,
   spec,
-  children,
 }: {
   id: string;
   title: string;
   now?: string;
   legend?: ReactNode;
-  height?: number;
   spec: ChartSpec;
-  children: ReactNode;
 }) {
   return (
     <figure className="panel">
@@ -104,9 +98,8 @@ function Panel({
         <h4>{title}</h4>
         <span className="panel-now num">{now}</span>
       </figcaption>
-      <div className="panel-legend">{legend}</div>
-      <Chart id={id} spec={spec} height={height} />
-      <p className="explain">{children}</p>
+      {legend && <div className="panel-legend">{legend}</div>}
+      <Chart id={id} spec={spec} />
     </figure>
   );
 }
@@ -132,159 +125,258 @@ const DataTable = ({ head, rows }: { head: string[]; rows: (string | number)[][]
 const wdl = (m: RatedPoint["match"], sep = " / ") =>
   m.wins === null ? "—" : [m.wins, m.draws, m.losses].join(sep);
 
-// ---------------------------------------------------------------- 棋力曲线
+// ---------------------------------------------------------------- 棋力
 
-function strengthSpecs(d: RunDetail, summary: StrengthSummary, prefs: Prefs): [ChartSpec, ChartSpec] {
-  const ax: Axis = AXES[prefs.x];
-  const byRound = new Map(d.metrics.map((m) => [m.round, m]));
-  const pts = (missingFlops(d, prefs) ? [] : (summary.group?.points ?? [])).flatMap((p) => {
-    const m = byRound.get(p.milestone);
-    return m ? [{ p, x: ax.value(m) }] : [];
-  });
-  const mark = (pt: RatedPoint | null, kind: "ring" | "seal") => {
-    const q = pt && pts.find((z) => z.p.milestone === pt.milestone);
-    return q ? [{ x: q.x, kind }] : [];
-  };
-  // 图表只会用画过的点回调，必定找得到
-  const find = (x: number) => pts.find((q) => q.x === x)!.p;
-  const base = {
-    xFmt: ax.tick,
-    xInt: prefs.x !== "pflops",
-    marks: [...mark(summary.latest, "ring"), ...mark(summary.strongest, "seal")],
-    empty: missingFlops(d, prefs) ? NO_FLOPS : "第一个里程碑评测完成后，这里会出现曲线",
-    tipTitle: (x: number) => `第 ${find(x).milestone} 轮里程碑`,
-  };
+type Metric = "win" | "elo";
+
+function strengthSpec({ group, latest, strongest }: StrengthSummary, metric: Metric): ChartSpec {
+  const points = group?.points ?? [];
+  const find = (x: number) => points.find((p) => p.milestone === x)!; // 只会用画过的点回调
   const finite = (v: number) => (Number.isFinite(v) ? v : null);
-  return [
-    {
-      ...base,
-      label: "各里程碑胜率",
-      yMin: 0,
-      yMax: 1,
-      yFmt: (v) => `${Math.round(v * 100)}%`,
-      refLine: { y: 0.5, text: "五五开" },
-      series: [
-        {
-          cls: "ink",
-          dots: true,
-          points: pts.map(({ p, x }) => ({
-            x,
-            y: p.rate.score,
-            lo: p.rate.lo,
-            hi: p.rate.hi,
-            open: !p.confident,
-          })),
-        },
-      ],
-      tip: (x) => {
-        const p = find(x);
-        const m = p.match;
-        return [
-          { cls: "ink", value: pct(p.rate.score), name: `${pct(p.rate.lo, 0)} – ${pct(p.rate.hi, 0)}` },
-          {
-            value: `${int(m.games)} 盘`,
-            name: m.wins === null ? "" : `${m.wins} 胜 ${m.draws} 和 ${m.losses} 负`,
-          },
-        ];
-      },
-    },
-    {
-      ...base,
-      label: "各里程碑 Elo 分差",
-      yFmt: (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(Math.round(v)),
-      refLine: { y: 0, text: "与对手持平" },
-      series: [
-        {
-          cls: "ink",
-          dots: true,
-          points: pts.map(({ p: { rate: r, confident }, x }) => {
-            // 全胜或全负没有点估计，画在能确定的那一侧
-            const y = finite(r.bounded ? r.elo : r.score >= 1 ? r.eloLo : r.eloHi);
-            return { x, y, lo: r.bounded ? r.eloLo : y, hi: r.bounded ? r.eloHi : y, open: !confident };
-          }),
-        },
-      ],
-      tip: (x) => {
-        const p = find(x);
-        return [
+  const same = latest && latest === strongest;
+  const base = {
+    xFmt: int,
+    xInt: true,
+    empty: "还没有评测结果",
+    marks: [
+      ...(strongest
+        ? [{ x: strongest.milestone, kind: "seal" as const, text: same ? "最强，也是最新" : "最强" }]
+        : []),
+      ...(latest && !same ? [{ x: latest.milestone, kind: "ring" as const, text: "最新" }] : []),
+    ],
+    tipTitle: (x: number) => `第 ${x} 轮`,
+  };
+  const tip = (x: number) => {
+    const { rate: r, match: m } = find(x);
+    const win = { value: pct(r.score), name: `胜率 ${pct(r.lo, 0)}–${pct(r.hi, 0)}` };
+    const elo = { value: eloText(r), name: "Elo 分差" };
+    return [
+      { cls: "ink", ...(metric === "win" ? win : elo) },
+      metric === "win" ? elo : win,
+      { value: `${int(m.games)} 盘`, name: m.wins === null ? "" : `${m.wins} 胜 ${m.draws} 和 ${m.losses} 负` },
+    ];
+  };
+  return metric === "win"
+    ? {
+        ...base,
+        tip,
+        label: "每次评测的胜率",
+        yMin: 0,
+        yMax: 1,
+        yFmt: (v) => `${Math.round(v * 100)}%`,
+        refLine: { y: 0.5, text: "五五开" },
+        series: [
           {
             cls: "ink",
-            value: eloText(p.rate),
-            name: p.rate.bounded
-              ? "Elo 分差"
-              : p.rate.score >= 1
-                ? "全胜，只能给出下限"
-                : "全负，只能给出上限",
+            dots: true,
+            points: points.map((p) => ({
+              x: p.milestone,
+              y: p.rate.score,
+              lo: p.rate.lo,
+              hi: p.rate.hi,
+              open: !p.confident,
+            })),
           },
-          { value: `${int(p.match.games)} 盘`, name: p.confident ? "可信" : "对局太少或误差太大" },
-        ];
-      },
-    },
-  ];
+        ],
+      }
+    : {
+        ...base,
+        tip,
+        label: "每次评测的 Elo 分差",
+        yFmt: (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(Math.round(v)),
+        refLine: { y: 0, text: "与对手持平" },
+        series: [
+          {
+            cls: "ink",
+            dots: true,
+            points: points.map(({ rate: r, confident, milestone }) => {
+              // 全胜或全负没有点估计，画在能确定的那一侧
+              const y = finite(r.bounded ? r.elo : r.score >= 1 ? r.eloLo : r.eloHi);
+              return {
+                x: milestone,
+                y,
+                lo: r.bounded ? r.eloLo : y,
+                hi: r.bounded ? r.eloHi : y,
+                open: !confident,
+              };
+            }),
+          },
+        ],
+      };
 }
 
-function Strength({
+/** 图旁边的评测详情：选中哪个点，就显示哪一轮。 */
+function Evaluation({
   d,
-  run,
+  demo,
+  p,
   summary,
   onPick,
-  prefs,
+  onAnchor,
 }: {
   d: RunDetail;
-  run: RatedRun;
+  demo: boolean;
+  p: RatedPoint;
   summary: StrengthSummary;
-  onPick(key: string): void;
-  prefs: Prefs;
+  onPick(milestone: number): void;
+  onAnchor(key: string): void;
 }) {
-  const { groups, group } = summary;
-  const [win, elo] = useMemo(() => strengthSpecs(d, summary, prefs), [d, summary, prefs]);
+  const points = summary.group!.points;
+  const i = points.indexOf(p);
+  const e = d.evals.find((x) => x.milestone === p.milestone)!;
+  const m = p.match;
+  const samples = parseJson<SampleGame[]>(e.sample_games_json, []);
+  const others = summary.groups.flatMap((g) => {
+    const q = g !== summary.group && g.points.find((x) => x.milestone === p.milestone);
+    return q ? [{ key: g.key, q }] : [];
+  });
+  const step = (to: number, text: string) => (
+    <button
+      type="button"
+      className="btn small"
+      aria-label={text}
+      title={text}
+      disabled={!points[to]}
+      onClick={() => onPick(points[to].milestone)}
+    >
+      {to < i ? "←" : "→"}
+    </button>
+  );
+  return (
+    <aside className="ev" aria-label="评测详情">
+      <div className="ev-head">
+        <h3 className="num">第 {p.milestone} 轮</h3>
+        {p === summary.strongest && <span className="tag best">最强</span>}
+        {p === summary.latest && <span className="tag">最新</span>}
+        {!p.confident && (
+          <span className="tag" title="盘数太少或误差太大，不参与评最强">
+            暂定
+          </span>
+        )}
+        <span className="ev-step">
+          {step(i - 1, "上一次评测")}
+          {step(i + 1, "下一次评测")}
+        </span>
+      </div>
+      <p className="ev-win num">
+        <b>{pct(m.score)}</b>
+        <span title="约 95% 的误差范围">
+          {pct(p.rate.lo, 0)}–{pct(p.rate.hi, 0)}
+        </span>
+      </p>
+      <dl className="ev-facts">
+        {(
+          [
+            ["Elo 分差", eloText(p.rate)],
+            ["战绩", m.wins === null ? `${int(m.games)} 盘` : `${m.wins} 胜 ${m.draws} 和 ${m.losses} 负`],
+            ["我方每步", m.our_budget && `${int(m.our_budget)} 次评估`],
+            ["对方每步", m.anchor_budget && `${int(m.anchor_budget)} 节点`],
+            ["评测", e.evaluator_owner],
+            ["完成于", e.completed_at && <Stamp t={e.completed_at} />],
+          ] as [string, ReactNode][]
+        ).map(
+          ([k, v]) =>
+            v && (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd className="num">{v}</dd>
+              </div>
+            ),
+        )}
+      </dl>
+      {samples.length > 0 && (
+        <p className="btn-row">
+          {samples.map((g, n) => (
+            <button
+              key={n}
+              type="button"
+              className="btn small"
+              data-action="replay"
+              onClick={() =>
+                replay.set({
+                  game: d.run.game,
+                  record: g,
+                  eyebrow: `第 ${e.milestone} 轮评测`,
+                  title: d.run.title,
+                  demo,
+                })
+              }
+            >
+              回放第 {n + 1} 局 · {resultText(g)}
+            </button>
+          ))}
+        </p>
+      )}
+      {others.length > 0 && (
+        <ul className="ev-others" aria-label="同一轮对其他对手">
+          {others.map(({ key, q }) => (
+            <li key={key}>
+              <button type="button" onClick={() => onAnchor(key)}>
+                <span>{anchorText(q.match)}</span>
+                <b className="num">{pct(q.match.score)}</b>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </aside>
+  );
+}
+
+function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const [anchor, setAnchor] = useState<string>();
+  const [metric, setMetric] = useState<Metric>("win");
+  const [picked, setPicked] = useState<number>();
+  const summary = useMemo(() => summarize(d.evals, anchor), [d.evals, anchor]);
+  const spec = useMemo(() => strengthSpec(summary, metric), [summary, metric]);
+  const { groups, group, latest, strongest } = summary;
+  const running = d.evals.find((e) => e.status === "running" || e.status === "pending");
+  const wait = running && <p className="ev-wait num">第 {running.milestone} 轮等待评测结果</p>;
+  if (!group || !latest) return wait || <p className="quiet">还没有评测结果。</p>;
+  const p = group.points.find((x) => x.milestone === picked) ?? strongest ?? latest;
   return (
     <>
-      {groups.length > 1 ? (
-        <label className="field inline">
-          参照对手{" "}
-          <select value={group?.key} onChange={(ev) => onPick(ev.target.value)}>
-            {groups.map((g) => (
-              <option key={g.key} value={g.key}>
-                {anchorText(g.match)}（{g.points.length} 次评测）
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : (
-        group && <p className="run-vs">参照对手：{anchorText(group.match)}</p>
-      )}
-      <div className="strength-grid">
-        <DualStatus run={run} summary={summary} />
-        <div className="caveats">
-          <h4>注意事项</h4>
-          <ul>
-            {caveats(summary.strongest || summary.latest).map((c) => (
-              <li key={c}>{c}</li>
-            ))}
-          </ul>
-        </div>
+      <div className="controls">
+        {groups.length > 1 ? (
+          <label className="field inline">
+            对手
+            <select value={group.key} onChange={(ev) => setAnchor(ev.target.value)}>
+              {groups.map((g) => (
+                <option key={g.key} value={g.key}>
+                  {anchorText(g.match)}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <p className="run-vs">对 {anchorText(group.match)}</p>
+        )}
+        <Seg<Metric>
+          label="纵轴"
+          value={metric}
+          options={[
+            ["win", "胜率"],
+            ["elo", "Elo 分差"],
+          ]}
+          onChange={setMetric}
+        />
+        {wait}
       </div>
-      <div className="panels two-up">
-        <Panel id="c-win" title="对阵胜率" height={250} spec={win}>
-          横线表示五五开，竖线为误差范围，空心点表示对局太少或误差过大、暂不参评。方印是最强可信权重，圆圈是最近一次评测。
-        </Panel>
-        <Panel id="c-elo" title="Elo 分差" height={250} spec={elo}>
-          由同一组胜率换算而来，0 表示与对手实力相当；全胜或全负时只标出可确定的下限或上限。
-        </Panel>
+      <div className="strength">
+        <Chart id="c-strength" spec={spec} height={460} selected={p.milestone} onSelect={setPicked} />
+        <Evaluation d={d} demo={demo} p={p} summary={summary} onPick={setPicked} onAnchor={setAnchor} />
       </div>
       <DataTable
-        head={["里程碑", "盘数", "胜 / 和 / 负", "胜率", "胜率区间", "Elo 分差", "可信"]}
-        rows={(group?.points ?? [])
+        head={["轮次", "盘数", "胜 / 和 / 负", "胜率", "误差范围", "Elo 分差"]}
+        rows={group.points
           .toReversed()
-          .map((p) => [
-            `第 ${p.milestone} 轮`,
-            int(p.match.games),
-            wdl(p.match),
-            pct(p.match.score),
-            `${pct(p.rate.lo)} – ${pct(p.rate.hi)}`,
-            eloText(p.rate),
-            p.confident ? "是" : "否",
+          .map((q) => [
+            `第 ${q.milestone} 轮`,
+            int(q.match.games),
+            wdl(q.match),
+            pct(q.match.score),
+            `${pct(q.rate.lo)} – ${pct(q.rate.hi)}`,
+            eloText(q.rate),
           ])}
       />
     </>
@@ -427,57 +519,38 @@ function Telemetry({
           onChange={(v) => setPrefs({ ema: v })}
         />
       </div>
-      <p className="sec-note">
-        以下是训练过程中的内部指标，只反映训练是否正常，不代表棋力变强。横轴切换对上方棋力曲线同样生效；顶部小三角标出了公告对应的轮次。
-      </p>
       <div className="panels two-up">
-        <Panel id="c-total" title="总损失" now={last && f3(last.loss_total)} spec={specs.total}>
-          模型在训练数据上的总误差。通常先快后慢地下降；更换开局库或调整超参后会先升高再回落。
-        </Panel>
-        <Panel
-          id="c-split"
-          title="策略损失与价值损失"
-          now={last && `${f3(last.loss_policy)} / ${f3(last.loss_value)}`}
-          legend={
-            last && (
-              <>
-                <span>
-                  <i className="key s1" />
-                  策略：下一手猜得准不准
-                </span>
-                <span>
-                  <i className="key s2" />
-                  价值：输赢判断得准不准
-                </span>
-              </>
-            )
-          }
-          spec={specs.split}
-        >
-          把总误差拆成“下一手”和“输赢”两部分，看哪一部分还在进步。
-          {splitLossIsSynthetic(ms) && (
-            <span className="warn-text">
-              注意：当前驱动未分别统计两项损失，而是把总损失按 7 : 3 固定拆分上报，这两条曲线不反映各自变化。
-            </span>
-          )}
-        </Panel>
+        <Panel id="c-total" title="总损失" now={last && f3(last.loss_total)} spec={specs.total} />
+        {/* 有的驱动只把总损失按固定比例拆开上报，这时两条曲线不含新信息，不画 */}
+        {!splitLossIsSynthetic(ms) && (
+          <Panel
+            id="c-split"
+            title="策略与价值损失"
+            now={last && `${f3(last.loss_policy)} / ${f3(last.loss_value)}`}
+            legend={
+              last && (
+                <>
+                  <span>
+                    <i className="key s1" />
+                    策略
+                  </span>
+                  <span>
+                    <i className="key s2" />
+                    价值
+                  </span>
+                </>
+              )
+            }
+            spec={specs.split}
+          />
+        )}
         <Panel
           id="c-wall"
-          title="每轮学习耗时"
+          title={`每轮耗时（${minutes ? "分钟" : "秒"}）`}
           now={last && duration(last.wall_sec)}
-          legend={last && `纵轴单位：${minutes ? "分钟" : "秒"}`}
           spec={specs.wall}
-        >
-          学习节点跑完一轮所用的时间。突然变长通常是机器被抢占，或棋谱分片还没送到。
-        </Panel>
-        <Panel
-          id="c-shards"
-          title="每轮吸收的棋谱分片"
-          now={last && `${last.shards_ingested} 个`}
-          spec={specs.shards}
-        >
-          每轮吸收的自对弈棋谱分片数。长期偏低说明对弈节点不够，学习节点在等棋谱。
-        </Panel>
+        />
+        <Panel id="c-shards" title="每轮吸收的棋谱分片" now={last && `${last.shards_ingested} 个`} spec={specs.shards} />
       </div>
       <DataTable
         head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "耗时（秒）", "分片"]}
@@ -495,84 +568,6 @@ function Telemetry({
             m.shards_ingested,
           ])}
       />
-    </>
-  );
-}
-
-// ---------------------------------------------------------------- 里程碑
-
-const EVALS_SHOWN = 6;
-
-function Milestones({ d, demo }: { d: RunDetail; demo: boolean }) {
-  const [showAll, setShowAll] = useState(false);
-  const all = d.evals.toReversed();
-  if (!all.length)
-    return (
-      <p className="quiet">还没有里程碑。每 {d.run.milestone_interval} 轮会保存一次检查点并派发给评测节点。</p>
-    );
-  return (
-    <>
-      <Table head={["里程碑", "状态", "对手 · 胜率 · Elo 分差", "总盘数", "评测人", "完成时间", "样局回放"]}>
-        {(showAll ? all : all.slice(0, EVALS_SHOWN)).map((e) => {
-          const samples = parseJson<SampleGame[]>(e.sample_games_json, []);
-          const games = e.matches.reduce((a, m) => a + m.games, 0);
-          return (
-            <tr key={e.milestone}>
-              <td className="num">第 {e.milestone} 轮</td>
-              <td>
-                <Status s={e.status} />
-              </td>
-              <td>
-                {e.matches.map((m) => (
-                  <div className="ms-match" key={anchorText(m)}>
-                    <span>{anchorText(m)}</span>
-                    <b className="num">{pct(m.score)}</b>
-                    <span className="num">{eloText(rate(m))}</span>
-                  </div>
-                ))}
-                {!e.matches.length && (
-                  <span className="quiet">{e.status === "completed" ? "评测报告中没有可用的对局" : "—"}</span>
-                )}
-              </td>
-              <td className="num">{games ? int(games) : "—"}</td>
-              <td>{e.evaluator_owner || "—"}</td>
-              <td>
-                <Stamp t={e.completed_at} />
-              </td>
-              <td className="btns">
-                {samples.map((g, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    className="btn small"
-                    data-action="replay"
-                    onClick={() =>
-                      replay.set({
-                        game: d.run.game,
-                        record: g,
-                        eyebrow: `第 ${e.milestone} 轮里程碑评测`,
-                        title: d.run.title,
-                        demo,
-                      })
-                    }
-                  >
-                    第 {i + 1} 局 · {resultText(g)} ·{" "}
-                    {Math.max(g.moves?.length ?? 0, g.moves_uci?.length ?? 0)} 手
-                  </button>
-                ))}
-                {!samples.length && <span className="quiet">无</span>}
-              </td>
-            </tr>
-          );
-        })}
-      </Table>
-      {all.length > EVALS_SHOWN && (
-        <p className="btn-row">
-          <button type="button" className="btn small" onClick={() => setShowAll(!showAll)}>
-            {showAll ? "只看最近几次" : `显示全部 ${all.length} 个里程碑`}
-          </button>
-        </p>
-      )}
     </>
   );
 }
@@ -611,10 +606,6 @@ function Usage({ d }: { d: RunDetail }) {
           ["档案编号", r.id],
         ]}
       />
-      <p className="sec-note">
-        此处时长由 Hub 按任务领取到结束计时，包含下载上传以及失败、超时的任务；首页的 GPU
-        用时则是各节点自行上报的耗时之和，两者统计口径不同，不必相等。
-      </p>
       <div className="two">
         <div>
           <h4>按任务类型</h4>
@@ -701,37 +692,64 @@ const Shards = ({ d }: { d: RunDetail }) =>
 export const setRunStatus = (id: string, status: string) =>
   api(`/api/v1/admin/runs/${encodeURIComponent(id)}`, { method: "PATCH", body: { status } });
 
+const TABS = [
+  [undefined, "棋力"],
+  ["train", "训练"],
+  ["games", "棋谱"],
+  ["usage", "资源"],
+] as const;
+export type RunTab = (typeof TABS)[number][0];
+
+function Train({ d }: { d: RunDetail }) {
+  const [prefs, setPrefs] = usePrefs();
+  return (
+    <>
+      <Telemetry d={d} prefs={prefs} setPrefs={setPrefs} />
+      {d.notices.length > 0 && (
+        <>
+          <h2 className="tab-h">公告</h2>
+          <NoticeList notices={d.notices} withRun={false} />
+        </>
+      )}
+    </>
+  );
+}
+
+function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const items = useMemo(() => collectKifu([d]), [d]);
+  return items.length ? (
+    <ul className="kifus">
+      {items.map((it) => (
+        <KifuCard key={it.record.game_id} it={it} demo={demo} />
+      ))}
+    </ul>
+  ) : (
+    <p className="quiet">还没有棋谱。</p>
+  );
+}
+
 function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
   const { isAdmin } = useMe();
-  const [prefs, setPrefs] = usePrefs();
-  const [anchor, setAnchor] = useState<string>();
+  const { tab } = useSearch({ from: "/runs/$id" });
   const r = d.run;
   useTitle(r.title);
-  const run: RatedRun = useMemo(() => ({ ...d.run, ratings: d.evals }), [d]);
-  const summary = useMemo(() => summarize(d.evals, anchor), [d.evals, anchor]);
   return (
     <>
       <div className="run-head" id="r-head">
         <p className="crumb">
-          <Link to="/">实况</Link> / 训练线
+          <Link to="/">实况</Link> / {gameSpec(r.game)?.name ?? r.game}
         </p>
         <div className="run-head-row">
-          <div>
-            <h1>
-              {r.title}
-              {demo && <DemoChip />}
-            </h1>
-            <p className="run-arm num">
-              {gameSpec(r.game)?.name ?? r.game} · {r.arm} · 种子 {r.seed}
-            </p>
-          </div>
+          <h1>
+            {r.title}
+            {demo && <DemoChip />}
+          </h1>
           <div className="run-head-act">
             <Status s={r.status} />
+            <b className="num">{roundText(r)}</b>
+            <span className="num">{r.arm}</span>
             <span>
               始于 <Stamp t={r.created_at} />
-            </span>
-            <span>
-              更新于 <Ago t={r.updated_at} />
             </span>
             {isAdmin && !demo && (r.status === "active" || r.status === "paused") && (
               <ActionButton run={() => setRunStatus(r.id, r.status === "active" ? "paused" : "active")}>
@@ -740,31 +758,37 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
             )}
           </div>
         </div>
-        <Spine run={run} summary={summary} big />
-        <SpineLegend />
+        <nav className="tabs" aria-label="训练线档案">
+          {TABS.map(([key, text]) => (
+            <Link
+              key={text}
+              to="/runs/$id"
+              params={{ id: r.id }}
+              search={key ? { tab: key } : {}}
+              replace
+              resetScroll={false}
+              activeOptions={{ exact: true, includeSearch: true }}
+            >
+              {text}
+            </Link>
+          ))}
+        </nav>
       </div>
-      <Section id="strength" title="棋力">
-        <Strength d={d} run={run} summary={summary} onPick={setAnchor} prefs={prefs} />
-      </Section>
-      <Section id="bench" title="训练指标">
-        <Telemetry d={d} prefs={prefs} setPrefs={setPrefs} />
-      </Section>
-      <Section id="run-notices" title="公告">
-        {d.notices.length ? (
-          <NoticeList notices={d.notices} withRun={false} />
+      <div className="tab-body">
+        {tab === "train" ? (
+          <Train d={d} />
+        ) : tab === "games" ? (
+          <Games d={d} demo={demo} />
+        ) : tab === "usage" ? (
+          <>
+            <Usage d={d} />
+            <h2 className="tab-h">最近的棋谱分片</h2>
+            <Shards d={d} />
+          </>
         ) : (
-          <p className="quiet">这条线还没有公告。</p>
+          <Strength d={d} demo={demo} />
         )}
-      </Section>
-      <Section id="milestones" title="里程碑与棋谱">
-        <Milestones d={d} demo={demo} />
-      </Section>
-      <Section id="usage" title="用量与参数">
-        <Usage d={d} />
-      </Section>
-      <Section id="shards" title="最近的棋谱分片">
-        <Shards d={d} />
-      </Section>
+      </div>
     </>
   );
 }

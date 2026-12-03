@@ -4,8 +4,9 @@ import games from "../test/fixtures/worker_games.json";
 import { buildTimeline, decodeXiangqi, goPlay, xiangqiMoveTable } from "./boards";
 import { DEMO_GAMES } from "./demo-games";
 import { demoData } from "./demo";
-import { caveats, eloText, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
-import type { EvalMatch, Rating } from "./types";
+import { buildLadder, ladderPools, type NetEntry } from "./ladder";
+import { eloText, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
+import type { EvalMatch, RatedRun, Rating } from "./types";
 
 const match = (over: Partial<EvalMatch>): EvalMatch => ({
   anchor: "Rapfi",
@@ -117,7 +118,6 @@ describe("strength reading", () => {
   it("treats random-move smoke evaluations as no evidence of strength", () => {
     const s = summarize([rating(2, match({ anchor: "rust_rollout_baseline", kind: "smoke", games: 500 }))]);
     expect(s.strongest).toBeNull();
-    expect(caveats(s.latest)[0]).toContain("随机落子");
   });
 
   it("flags policy/value losses that are just a fixed split", () => {
@@ -129,6 +129,84 @@ describe("strength reading", () => {
     });
     expect(splitLossIsSynthetic([row(2, 1.4), row(1, 0.7)])).toBe(true);
     expect(splitLossIsSynthetic([row(2, 1.4), row(1, 0.6)])).toBe(false);
+  });
+});
+
+describe("ladder", () => {
+  const run = (id: string, ratings: Rating[], over: Partial<RatedRun> = {}) =>
+    ({ id, title: id, game: "xiangqi", status: "active", ratings, ...over }) as RatedRun;
+  const p = (elo: number) => 1 / (1 + 10 ** (-elo / 400));
+  const vs = (elo: number, anchorElo: number, budget: number, games = 4000) =>
+    match({ anchor: "Pikafish", anchor_budget: budget, games, score: p(elo - anchorElo) });
+  const only = (runs: RatedRun[]) => {
+    const pools = ladderPools(runs);
+    expect(pools).toHaveLength(1);
+    return buildLadder(pools[0]);
+  };
+  const elo = (l: ReturnType<typeof buildLadder>, id: string) => l.entries.find((e) => e.id.startsWith(id))!.elo;
+
+  it("recovers known ratings through shared opponents and pins the weakest rung at 0", () => {
+    // a 只见过 100 和 500 两档，b 只见过 500 和 2000 两档，靠 500 这一档连起来
+    const l = only([
+      run("a", [rating(8, vs(150, 0, 100), vs(150, 300, 500))]),
+      run("b", [rating(8, vs(450, 300, 500), vs(450, 620, 2000))]),
+    ]);
+    expect(elo(l, "Pikafish|100")).toBe(0);
+    for (const [id, want] of [["Pikafish|500", 300], ["Pikafish|2000", 620], ["a", 150], ["b", 450]] as const)
+      expect(Math.abs(elo(l, id) - want)).toBeLessThan(3);
+    expect(l.entries.map((e) => e.id.split("|").slice(0, 2).join("|"))).toEqual([
+      "Pikafish|2000",
+      "b|8",
+      "Pikafish|500",
+      "a|8",
+      "Pikafish|100",
+    ]);
+    expect(l.unlinked).toBe(0);
+  });
+
+  it("matches the analytic error for a single pairing and shrinks with more games", () => {
+    const pm = (games: number) => (only([run("a", [rating(8, vs(0, 0, 100, games))])]).entries[0] as NetEntry).pm;
+    const net = (games: number) => only([run("a", [rating(8, vs(0, 0, 100, games))])]).entries.find((e) => e.kind === "net")!.pm;
+    // 五五开时标准差 = 2 / √n（自然对数），两倍标准差换算成 Elo
+    expect(net(400)).toBeCloseTo((2 * 2 * 400) / Math.LN10 / Math.sqrt(401), 6);
+    expect(net(1600)).toBeLessThan(net(400) * 0.51);
+    expect(Number.isFinite(pm(400))).toBe(true);
+  });
+
+  it("stays finite on clean sweeps and does not call a tiny sample the best", () => {
+    const l = only([
+      run("a", [
+        rating(8, vs(100, 0, 100, 200)),
+        rating(16, match({ anchor: "Pikafish", anchor_budget: 100, games: 6, score: 1, wins: 6, losses: 0 })),
+      ]),
+    ]);
+    const nets = l.entries.filter((e): e is NetEntry => e.kind === "net");
+    expect(nets.every((e) => Number.isFinite(e.elo) && Number.isFinite(e.pm))).toBe(true);
+    expect(nets.find((e) => e.latest)?.milestone).toBe(16);
+    expect(nets.find((e) => e.best)?.milestone).toBe(8);
+  });
+
+  it("keeps games, gomoku rules, internal opponents and archived runs apart", () => {
+    const gm = (rule: string) => match({ rule });
+    const pools = ladderPools([
+      run("g", [rating(8, gm("renju"), gm("freestyle"))], { game: "gomoku15_multirule" }),
+      run("x", [rating(8, vs(0, 0, 100), match({ anchor: "untrained_init", kind: "internal" }))]),
+      run("old", [rating(8, vs(0, 0, 100))], { status: "archived" }),
+    ]);
+    expect(pools.map((x) => [x.key, x.matches.length])).toEqual([
+      ["gomoku15_multirule|renju", 1],
+      ["gomoku15_multirule|freestyle", 1],
+      ["xiangqi|", 1],
+    ]);
+  });
+
+  it("leaves out nets without a common opponent instead of inventing a comparison", () => {
+    const l = only([
+      run("a", [rating(8, vs(0, 0, 100)), rating(16, vs(50, 0, 100))]),
+      run("b", [rating(8, vs(0, 0, 9999))]),
+    ]);
+    expect(l.unlinked).toBe(1);
+    expect(l.entries.some((e) => e.id.startsWith("b|"))).toBe(false);
   });
 });
 

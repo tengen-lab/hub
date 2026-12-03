@@ -1,6 +1,6 @@
 import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { agoText, clock, elapsed, stampText, STATUS, utcText } from "./format";
+import { agoText, stampText, STATUS, utcText } from "./format";
 import { toast, useNow } from "./store";
 
 // ---------------------------------------------------------------- 时间
@@ -24,10 +24,6 @@ export function Ago({ t }: { t: string | null | undefined }) {
     <>—</>
   );
 }
-export function Since({ t }: { t: string }) {
-  return <span className="num">{elapsed(useNow() - new Date(t).getTime())}</span>;
-}
-export const Clock = ({ east }: { east: number }) => <>{clock(useNow(), east)}</>;
 
 // ---------------------------------------------------------------- 小件
 

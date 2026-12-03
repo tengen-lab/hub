@@ -30,19 +30,12 @@ export function hours(sec: number | null | undefined) {
   return h >= 100 ? int(h) : h.toFixed(h >= 10 ? 1 : 2);
 }
 
-const two = (n: number) => String(n).padStart(2, "0");
 
 /** 12 天 04:33:12 */
-export function elapsed(ms: number) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const d = Math.floor(s / 86400);
-  return `${(d ? `${d} 天 ` : "") + two(Math.floor(s / 3600) % 24)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
-}
 
 function shifted(t: string | number, hoursEast: number) {
   return new Date(new Date(t).getTime() + hoursEast * 3600e3).toISOString();
 }
-export const clock = (t: string | number, east: number) => shifted(t, east).slice(11, 19);
 
 /** 页面上的时间戳统一用北京时间，悬停可见 UTC。 */
 export const stampText = (t: string) => shifted(t, 8).slice(5, 16).replace("T", " ");
@@ -89,6 +82,10 @@ export const NOTICE: Record<NoticeKind, string> = {
   eval: "评测",
   note: "说明",
 };
+/** 总轮数为 0 表示一直训，没有终点。 */
+export const roundText = (r: { current_round: number; target_rounds: number }) =>
+  r.target_rounds > 0 ? `第 ${r.current_round} / ${r.target_rounds} 轮` : `第 ${r.current_round} 轮`;
+
 export const REG_MODE: Record<RegistrationMode, [string, string]> = {
   approval: ["审批制", "注册后需管理员审批"],
   invite: ["邀请制", "需要邀请码注册"],

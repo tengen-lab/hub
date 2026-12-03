@@ -6,10 +6,10 @@ import { Theater } from "./components/theater";
 import { agoText } from "./format";
 import { useDemo, useMe, useRealOverview } from "./hooks";
 import { autoRefresh, demoMode, replay, theme, useNow, useStore, useToast } from "./store";
-import { Clock, Seg } from "./ui";
 
 const NAV = [
   ["/", "实况"],
+  ["/ladder", "天梯"],
   ["/games", "棋谱"],
   ["/nodes", "算力"],
   ["/connect", "接入"],
@@ -48,11 +48,28 @@ function Freshness() {
   );
 }
 
+const THEMES = { auto: "跟随系统", light: "浅色", dark: "深色" } as const;
+const NEXT = { auto: "light", light: "dark", dark: "auto" } as const;
+
+function ThemeButton() {
+  const now = useStore(theme) ?? "auto";
+  const text = `配色：${THEMES[now]}，点击换成${THEMES[NEXT[now]]}`;
+  return (
+    <button type="button" className="theme" title={text} aria-label={text} onClick={() => theme.set(NEXT[now])}>
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r="7.25" />
+        {now === "auto" && <path d="M10 2.75a7.25 7.25 0 0 1 0 14.5z" />}
+        {now === "dark" && <path d="M10 2.75a7.25 7.25 0 0 1 0 14.5 7.25 7.25 0 0 1 0-14.5z" />}
+      </svg>
+    </button>
+  );
+}
+
 function Header() {
   const path = useLocation({ select: (l) => l.pathname });
   const { me, isAdmin } = useMe();
   const board = useRealOverview().data?.summary.board_url;
-  const item = (to: "/" | "/games" | "/nodes" | "/connect" | "/admin", text: string) => (
+  const item = (to: "/" | "/ladder" | "/games" | "/nodes" | "/connect" | "/admin", text: string) => (
     <Link key={to} to={to} aria-current={sectionOf(path) === to ? "page" : undefined}>
       {text}
     </Link>
@@ -84,21 +101,8 @@ function Header() {
         )}
       </nav>
       <div className="top-right">
-        <dl className="clocks num">
-          <div>
-            <dt>北京</dt>
-            <dd>
-              <Clock east={8} />
-            </dd>
-          </div>
-          <div>
-            <dt>UTC</dt>
-            <dd>
-              <Clock east={0} />
-            </dd>
-          </div>
-        </dl>
         <Freshness />
+        <ThemeButton />
         <Link className="account" to="/connect">
           {me ? me.user.name : "登录 / 注册"}
         </Link>
@@ -161,7 +165,6 @@ export function Shell() {
   const path = useLocation({ select: (l) => l.pathname });
   const main = useRef<HTMLElement>(null);
   const first = useRef(true);
-  const current = useStore(theme);
   const toast = useToast();
   useEffect(() => {
     replay.set(null);
@@ -179,16 +182,7 @@ export function Shell() {
         <Outlet />
       </main>
       <footer className="foot">
-        <Seg
-          label="配色"
-          value={current}
-          options={[
-            ["auto", "跟随系统"],
-            ["light", "宣纸"],
-            ["dark", "砚黑"],
-          ]}
-          onChange={theme.set}
-        />
+        <Link to="/guide">说明</Link>
         <DemoToggle className="link" off="退出示例预览" />
       </footer>
       <Theater />

@@ -5,8 +5,9 @@ import { useState } from "react";
 import { isAdminKey } from "../../src/domain";
 import { api, authMetaQuery } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
-import { cnText, hours, int, REG_MODE, ROLE } from "../format";
-import { useMe, useRealOverview, useTitle } from "../hooks";
+import { cnText, hours, int, ROLE } from "../format";
+import { useMe, useTitle } from "../hooks";
+import { toast } from "../store";
 import type { Me } from "../types";
 import { ActionButton, Ago, Command, Facts, Field, Form, Section, Status, Table } from "../ui";
 
@@ -333,11 +334,9 @@ function AccountPanel({ me }: { me: Me }) {
       )}
       <Facts
         items={[
-          ["身份", u.role === "admin" ? "管理员" : "贡献者"],
           ["可用角色", u.allowed_roles.map((r) => ROLE[r]).join("、") || "暂无"],
           ["贡献评估", cnText(u.evals_contributed)],
           ["棋局", cnText(u.games_contributed)],
-          ["评测对局", int(u.eval_matches_contributed)],
           ["GPU 小时", hours(u.gpu_seconds)],
         ]}
       />
@@ -347,81 +346,55 @@ function AccountPanel({ me }: { me: Me }) {
 
 // ---------------------------------------------------------------- 终端设备授权
 
-function DevicePanel({ me }: { me: Me | null }) {
-  const { user_code: fromUrl } = useSearch({ strict: false });
-  const navigate = useNavigate();
-  const [done, setDone] = useState(false);
+/** 授权码输入：平时在上手步骤第 2 步里；从终端给的链接打开时，单独放到页面最上面。 */
+function DeviceForm({ me, fromUrl, onDone }: { me: Me | null; fromUrl?: string; onDone(): void }) {
   const user = me?.user;
   const ready = user?.approval_status === "approved";
-
-  if (done)
-    return (
-      <div className="device done">
-        <h2>授权成功</h2>
-        <p>现在可以关闭此页面，回到终端继续操作。之后如需收回权限，在下方 API Key 列表中撤销即可。</p>
-        <p className="btn-row">
-          <button type="button" className="btn" onClick={() => setDone(false)}>
-            再授权一台
-          </button>
-        </p>
-      </div>
-    );
   return (
-    <div className={fromUrl ? "device hot" : "device"}>
+    <Form
+      key={fromUrl ?? ""}
+      name="device"
+      className="form row"
+      onSubmit={async (v) => {
+        const userCode = v.code.trim();
+        await api(`/api/auth/device?user_code=${encodeURIComponent(userCode)}`);
+        await api("/api/auth/device/approve", { body: { userCode } });
+        onDone();
+      }}
+    >
+      {(pending) => (
+        <>
+          <label className="field">
+            <span>授权码</span>
+            <input
+              name="code"
+              className="num code-input"
+              required
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="ABCD-1234"
+              defaultValue={fromUrl}
+              disabled={!ready}
+            />
+          </label>
+          <button className="btn primary" id="approveDeviceBtn" disabled={!ready || pending}>
+            授权这台机器
+          </button>
+          {!ready && <p className="quiet">{user ? "账号启用后才能授权。" : "登录后才能授权。"}</p>}
+        </>
+      )}
+    </Form>
+  );
+}
+
+function DevicePanel({ me, code, onDone }: { me: Me | null; code: string; onDone(): void }) {
+  return (
+    <div className="device">
       <div>
-        <h2>{fromUrl ? "终端正在请求授权" : "授权机器"}</h2>
-        {fromUrl ? (
-          <p>请核对授权码是否与终端中显示的一致。如果不是你本人发起的请求，请勿授权。</p>
-        ) : (
-          <p>
-            在终端执行 <code>tengen login</code> 后，将显示的授权码填在这里。
-          </p>
-        )}
+        <h2>有一台机器请求接入</h2>
+        <p>核对授权码和终端里显示的一致。不是你本人发起的，请勿授权。</p>
       </div>
-      <Form
-        key={fromUrl ?? ""}
-        name="device"
-        className="form row"
-        onSubmit={async (v) => {
-          const userCode = v.code.trim();
-          await api(`/api/auth/device?user_code=${encodeURIComponent(userCode)}`);
-          await api("/api/auth/device/approve", { body: { userCode } });
-          setDone(true);
-          void navigate({ to: "/connect", search: {}, replace: true });
-        }}
-      >
-        {(pending) => (
-          <>
-            <label className="field">
-              <span>授权码</span>
-              <input
-                name="code"
-                className="num code-input"
-                required
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="ABCD-1234"
-                defaultValue={fromUrl}
-              />
-            </label>
-            <button className="btn primary" id="approveDeviceBtn" disabled={!ready || pending}>
-              授权这台机器
-            </button>
-            <p className="quiet">
-              {!user ? (
-                "请先在下方登录，登录后授权码会自动保留。"
-              ) : ready ? (
-                <>
-                  授权后，这台机器会以 <b>{user.name}</b> 的身份领取
-                  {user.allowed_roles.map((r) => ROLE[r]).join("、")}任务。
-                </>
-              ) : (
-                "账号启用后才能授权机器。"
-              )}
-            </p>
-          </>
-        )}
-      </Form>
+      <DeviceForm me={me} fromUrl={code} onDone={onDone} />
     </div>
   );
 }
@@ -435,8 +408,7 @@ function Keys({ me }: { me: Me }) {
   return (
     <>
       <p className="sec-note">
-        一般用 <code>tengen login</code> 授权即可。没有浏览器的环境（如 Colab）可以创建 API Key，用{" "}
-        <code>tengen login --token</code> 登录。
+        没有浏览器的环境（如 Colab）用 <code>tengen login --token</code> 登录，其他机器不需要。
       </p>
       {fresh && <FreshKey id="new-key" label="新的 API Key " value={fresh} />}
       <Form
@@ -467,8 +439,7 @@ function Keys({ me }: { me: Me }) {
   );
 }
 
-const MyNodes = ({ me }: { me: Me }) =>
-  me.nodes.length ? (
+const MyNodes = ({ me }: { me: Me }) => (
     <Table head={["节点", "硬件", "状态", right("速度（次/秒）"), right("累计评估"), "最近心跳"]}>
       {me.nodes.map((n) => (
         <tr key={n.id}>
@@ -487,63 +458,41 @@ const MyNodes = ({ me }: { me: Me }) =>
         </tr>
       ))}
     </Table>
-  ) : (
-    <p className="quiet">还没有接入机器。按下面的步骤启动客户端后，机器会在几秒内出现在这里。</p>
-  );
+);
 
 // ---------------------------------------------------------------- 上手步骤
 
-function Steps({ canLearn }: { canLearn: boolean }) {
-  const games = useRealOverview().data?.games ?? [];
+function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
   return (
     <>
       <ol className="steps">
         <li>
           <h3>编译客户端</h3>
-          <p>在 engine 仓库中执行，需要安装 Rust 环境。</p>
+          <p>在 engine 仓库里执行，需要 Rust。</p>
           <Command text="cargo build --release -p tengen-worker" />
         </li>
         <li>
           <h3>登录这台机器</h3>
-          <p>终端会显示网址和授权码。用浏览器打开链接，核对授权码无误后点击“授权这台机器”。</p>
           <Command text={`./target/release/tengen login --hub ${location.origin}`} />
+          <p>终端会显示授权码，打开它给的网址，或填在这里：</p>
+          <DeviceForm me={me} onDone={onDone} />
         </li>
         <li>
           <h3>开始领任务</h3>
-          <p>默认执行对弈和评测任务。按 Ctrl-C 可随时停止，未完成的任务超时后会自动重新分配。</p>
           <Command text="./target/release/tengen join --roles actor,evaluator --driver pytorch --device cuda:0" />
-          {canLearn ? (
+          <p>按 Ctrl-C 随时停止，没做完的任务会自动派给别人。</p>
+          {me?.user.can_learn && (
             <>
-              <p>你的账号拥有学习权限，也可以运行学习节点：</p>
+              <p>你的账号可以运行学习节点：</p>
               <Command text="./target/release/tengen join --roles learner --driver pytorch --device cuda:0" />
             </>
-          ) : (
-            <p className="quiet">学习任务会更新主力权重，仅对管理员授权的账号开放。</p>
           )}
         </li>
-        <li>
-          <h3>没有显卡，先试流程</h3>
-          <p>用 CPU 随机落子试跑一个任务，不产生有效棋谱，只用来确认能正常连通。</p>
-          <Command text="./target/release/tengen join --driver rust-rollout --once" />
-        </li>
       </ol>
-      {games.length > 0 && (
-        <>
-          <h4>已支持的棋种</h4>
-          <ul className="plain-list">
-            {games.map((g) => (
-              <li key={g.game_id}>
-                <b>{g.display_name.replace(/\s*\(.*\)$/, "")}</b>
-                <span className="num">{g.game_id}</span>
-                <span className="num">
-                  {g.board_rows} × {g.board_cols}
-                </span>
-                <span className="num quiet">{g.default_arms.join("、")}</span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+      <details className="twin">
+        <summary>没有显卡，先试连通</summary>
+        <Command text="./target/release/tengen join --driver rust-rollout --once" />
+      </details>
     </>
   );
 }
@@ -551,42 +500,49 @@ function Steps({ canLearn }: { canLearn: boolean }) {
 export function Connect() {
   useTitle("接入");
   const { me } = useMe();
-  const reg = useRealOverview().data?.summary.registration_mode;
+  const { user_code: code } = useSearch({ strict: false });
+  const navigate = useNavigate();
+  const onDone = () => {
+    toast("授权成功，可以回到终端继续");
+    if (code) void navigate({ to: "/connect", search: {}, replace: true });
+  };
   return (
     <>
       <div className="page-head">
         <h1>接入</h1>
-        <p>
-          {reg && (
-            <>
-              当前加入方式：<b>{REG_MODE[reg][0]}</b>，{REG_MODE[reg][1]}。有显卡就能出一份力。
-            </>
-          )}
-        </p>
       </div>
       {me === undefined ? (
         <p className="quiet loading">正在确认登录状态…</p>
       ) : (
         <>
-          <DevicePanel me={me} />
-          <Section id="account" title="账号">
-            {me ? <AccountPanel me={me} /> : <AuthPanel />}
-          </Section>
+          {code && <DevicePanel me={me} code={code} onDone={onDone} />}
+          {me && me.nodes.length > 0 && (
+            <Section id="my-nodes" title="我的机器">
+              <MyNodes me={me} />
+            </Section>
+          )}
+          <div className={me ? undefined : "split"}>
+            {!me && (
+              <Section id="account" title="账号">
+                <AuthPanel />
+              </Section>
+            )}
+            <Section id="howto" title="接入一台机器">
+              <Steps me={me} onDone={onDone} />
+            </Section>
+          </div>
           {me && (
             <>
-              <Section id="my-nodes" title="我的机器">
-                <MyNodes me={me} />
-              </Section>
               <Section id="keys" title="API Key">
                 <Keys me={me} />
+              </Section>
+              <Section id="account" title="账号">
+                <AccountPanel me={me} />
               </Section>
             </>
           )}
         </>
       )}
-      <Section id="howto" title="上手步骤">
-        <Steps canLearn={me?.user.can_learn ?? false} />
-      </Section>
     </>
   );
 }
