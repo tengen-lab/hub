@@ -795,12 +795,12 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
 
 export function RunPage() {
   const { id } = useParams({ from: "/runs/$id" });
-  const demo = isDemoId(id);
+  const demo = import.meta.env.DEV && isDemoId(id);
   // 打开示例档案的链接等于进入示例模式，打开真实档案则退出
   useEffect(() => demoMode.set(demo), [demo]);
   const poll = usePoll();
   const q = useQuery({ ...runQuery(id), enabled: !demo, refetchInterval: poll });
-  const d = demo ? demoData().details[id] : q.data;
+  const d = import.meta.env.DEV && demo ? demoData().details[id] : q.data;
   if (d) return <Archive key={id} d={d} demo={demo} />;
   if (!demo && q.isPending) return <p className="quiet loading">正在加载档案…</p>;
   const missing = demo || (q.error instanceof ApiError && q.error.status === 404);

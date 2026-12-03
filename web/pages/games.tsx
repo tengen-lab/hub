@@ -6,7 +6,6 @@ import { api } from "../api";
 import { collectKifu, KifuCard } from "../components/kifu";
 import { demoData } from "../demo";
 import { useOverview, useTitle } from "../hooks";
-import { DemoToggle } from "../shell";
 import type { RunDetail } from "../types";
 import { Seg } from "../ui";
 
@@ -29,7 +28,7 @@ export function Games() {
           staleTime: Infinity,
         })),
   });
-  const items = demo
+  const items = import.meta.env.DEV && demo
     ? collectKifu(Object.values(demoData().details))
     : collectKifu(results.flatMap((q) => q.data ?? []));
   const pending = !overview || results.some((q) => q.isPending);
@@ -63,9 +62,6 @@ export function Games() {
         <div className="empty">
           <h3>还没有棋谱</h3>
           <p>里程碑评测完成后，样局会自动出现在这里。</p>
-          <p className="btn-row">
-            <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
-          </p>
         </div>
       )}
     </>

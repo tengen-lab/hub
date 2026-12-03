@@ -10,7 +10,6 @@ import { useOverview, useTitle } from "../hooks";
 import { replay } from "../store";
 import { anchorText, eloText, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
-import { DemoToggle } from "../shell";
 import { DemoChip, Section, Status } from "../ui";
 
 // ---------------------------------------------------------------- 首屏
@@ -70,8 +69,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
         <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
         {!s.total_runs && (
           <p className="btn-row">
-            <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
-            <Link className="btn" to="/connect">
+            <Link className="btn primary" to="/connect">
               接入机器
             </Link>
           </p>

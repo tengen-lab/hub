@@ -6,7 +6,6 @@ import { Climb, type ClimbAxis } from "../components/climb";
 import { int, pct } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, ladderPools, type LadderEntry, type LadderPool } from "../ladder";
-import { DemoToggle } from "../shell";
 import { budgetText, ruleShort } from "../strength";
 import { DemoChip, Seg } from "../ui";
 
@@ -175,9 +174,6 @@ export function LadderPage() {
         <div className="empty">
           <h3>还没有天梯</h3>
           <p>有权重和外部引擎下过棋后，这里会排出名次。</p>
-          <p className="btn-row">
-            <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
-          </p>
         </div>
       ) : (
         <Board

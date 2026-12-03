@@ -114,18 +114,18 @@ function Header() {
 function DemoBar() {
   const on = useStore(demoMode);
   const here = useDemo();
-  if (!on) return null;
+  if (!import.meta.env.DEV || !on) return null;
   return (
     <div className="demo-bar" role="status">
       <p>
-        <strong>示例实况预览</strong>
+        <strong>示例预览</strong>
         <span>
           {here
             ? "本页的数字、公告和棋谱都是编造的演示数据，不是真实运行。"
             : "当前处于示例预览模式，但本页连接的是真实服务，所有操作都会实际生效。"}
         </span>
       </p>
-      <DemoToggle className="btn small" off="退出示例预览" />
+      <DemoToggle className="btn small" />
     </div>
   );
 }
@@ -135,18 +135,10 @@ const toggleDemo = () => {
   window.scrollTo(0, 0);
 };
 
-export function DemoToggle({
-  className,
-  off,
-  on = "示例实况预览",
-}: {
-  className: string;
-  off: string;
-  on?: string;
-}) {
+function DemoToggle({ className }: { className: string }) {
   const demo = useStore(demoMode);
   const path = useLocation({ select: (l) => l.pathname });
-  const text = demo ? off : on;
+  const text = demo ? "退出示例预览" : "示例预览（仅本机）";
   // 示例档案和真实档案的地址不通用，切换时回首页
   if (path.startsWith("/runs/"))
     return (
@@ -183,7 +175,7 @@ export function Shell() {
       </main>
       <footer className="foot">
         <Link to="/guide">说明</Link>
-        <DemoToggle className="link" off="退出示例预览" />
+        {import.meta.env.DEV && <DemoToggle className="link" />}
       </footer>
       <Theater />
       <div className={toast ? "toast on" : "toast"} role="status" aria-live="polite">

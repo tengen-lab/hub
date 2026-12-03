@@ -20,7 +20,7 @@ npm run dev
 
 接口源码在 `src/`，页面源码在 `web/`。`npm run dev` 用一个 Vite 进程同时运行两者，改动即时生效。构建产物在 `dist/`，不进 git。界面取舍见 [docs/frontend-design-notes.md](docs/frontend-design-notes.md)。
 
-数据库为空时，首页可以打开“示例实况预览”，用编造的演示数据查看全部页面。
+`npm run dev` 时页脚有“示例预览”，用编造的数据查看全部页面。线上构建里没有这个入口，示例数据也不打包。
 
 查看本机网页：`http://127.0.0.1:8787`。首个用 `ADMIN_EMAIL` 或本地 `BOOTSTRAP_FIRST_USER_ADMIN=true` 注册的账号自动成为管理员。
 

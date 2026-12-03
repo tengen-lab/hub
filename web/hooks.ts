@@ -27,7 +27,8 @@ export const useRealOverview = () => useQuery({ ...overviewQuery, refetchInterva
 export function useOverview() {
   const demo = useDemo();
   const real = useRealOverview();
-  return { demo, overview: demo ? demoData().overview : real.data, error: demo ? null : real.error };
+  if (import.meta.env.DEV && demo) return { demo, overview: demoData().overview, error: null };
+  return { demo: false, overview: real.data, error: real.error };
 }
 
 export function useMe() {

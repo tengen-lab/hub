@@ -28,8 +28,8 @@ function createStore<T>(initial: T, onChange?: (v: T) => void): Store<T> {
 
 export const useStore = <T>(store: Store<T>) => useSyncExternalStore(store.subscribe, store.get);
 
-/** 示例实况预览。只影响观测页；接入页和管理页始终是真实服务。 */
-export const demoMode = createStore(sessionStorage.getItem("tengen-demo") === "1", (v) =>
+/** 示例数据只在本机开发时有，用来看有数据时的页面；线上构建里没有入口，也不打包。 */
+export const demoMode = createStore(import.meta.env.DEV && sessionStorage.getItem("tengen-demo") === "1", (v) =>
   sessionStorage.setItem("tengen-demo", v ? "1" : "0"),
 );
 

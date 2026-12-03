@@ -34,6 +34,9 @@
     "SF Mono", "JetBrains Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, "PingFang SC",
     "Noto Sans SC", "Microsoft YaHei", monospace;
   --gutter: clamp(16px, 3.4vw, 48px);
+  --page: 1440px;
+  /* 页眉、页脚的内容和正文同一条左右边线；百分比按各自所在的整行宽度算 */
+  --edge: max(var(--gutter), calc((100% - var(--page)) / 2 + var(--gutter)));
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -200,7 +203,7 @@ code {
   align-items: center;
   gap: 12px 34px;
   min-height: 60px;
-  padding: 0 var(--gutter);
+  padding: 0 var(--edge);
   background: var(--paper);
   border-bottom: 1px solid var(--rule-2);
 }
@@ -316,7 +319,7 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 8px var(--gutter);
+  padding: 8px var(--edge);
   background: var(--banner);
   color: #fbf3e6;
   font-size: 14px;
@@ -342,7 +345,7 @@ code {
 }
 
 main {
-  max-width: 1440px;
+  max-width: var(--page);
   margin: 0 auto;
   width: 100%;
   padding: 0 var(--gutter) 88px;
@@ -2207,7 +2210,7 @@ input[type="radio"] {
 }
 
 .foot {
-  margin: auto var(--gutter) 0;
+  margin: auto var(--edge) 0;
   padding: 18px 0 22px;
   border-top: 1px solid var(--rule);
   display: flex;
