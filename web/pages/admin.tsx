@@ -6,7 +6,7 @@ import { useState } from "react";
 import { isAdminKey } from "../../src/domain";
 import { adminQuery, api } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
-import { cnText, roundText } from "../format";
+import { cnText, nodeHardware, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import type { AdminState, AdminUser, Me } from "../types";
 import { ActionButton, Ago, Field, Form, Section, Seg, Stamp, Status, Table } from "../ui";
@@ -180,7 +180,7 @@ const Nodes = ({ list, comparisons }: { list: AdminState["nodes"]; comparisons: 
               <div className="num quiet">{n.id}</div>
             </td>
             <td>{n.owner_name}</td>
-            <td className="num">{n.gpu_name || "CPU"}</td>
+            <td className="num">{nodeHardware(n)}</td>
             <td>
               <Status s={n.status} />
               {n.verification_reason && <div>{n.verification_reason}</div>}

@@ -69,6 +69,7 @@ export interface ClusterNode {
   node_name: string;
   owner_name: string;
   gpu_name: string | null;
+  actor_backend: string | null;
   roles_json: string;
   status: string;
   wait_reason?: string | null;

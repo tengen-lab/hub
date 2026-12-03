@@ -3,10 +3,17 @@ import { normalizeMatches } from "../src/strength";
 import games from "../test/fixtures/worker_games.json";
 import { buildTimeline, decodeXiangqi, goPlay, xiangqiMoveTable } from "./boards";
 import { DEMO_GAMES } from "./demo-games";
+import { nodeHardware } from "./format";
 import { demoData } from "./demo";
 import { buildLadder, ladderPools, type NetEntry } from "./ladder";
 import { eloText, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
 import type { EvalMatch, RatedRun, Rating } from "./types";
+
+it("shows the registered inference backend beside the GPU when available", () => {
+  expect(nodeHardware({gpu_name:"NVIDIA L4", actor_backend:"native-cuda"})).toBe("NVIDIA L4 · native-cuda");
+  expect(nodeHardware({gpu_name:"NVIDIA L4", actor_backend:null})).toBe("NVIDIA L4");
+  expect(nodeHardware({gpu_name:null, actor_backend:"ort-webgpu"})).toBe("ort-webgpu");
+});
 
 const match = (over: Partial<EvalMatch>): EvalMatch => ({
   anchor: "Rapfi",

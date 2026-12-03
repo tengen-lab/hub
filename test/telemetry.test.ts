@@ -10,6 +10,16 @@ import {
 import { upload } from "./helpers";
 import { cleanTimings, timingFields } from "../src/telemetry";
 
+it("keeps only bounded lower-case inference backend names", () => {
+  for (const backend of ["native-cuda", "ort-webgpu", "ort-cuda", "pytorch", "0", "a".repeat(32)]) {
+    expect(cleanTimings({ actor_backend: backend })).toEqual({ actor_backend: backend });
+  }
+  for (const backend of ["", "a".repeat(33), "ORT", "ort_cuda", "a b", "cuda\n", 123, {}, null]) {
+    expect(cleanTimings({ actor_backend: backend })).toBeNull();
+    expect(timingFields(cleanTimings({ total: 1, actor_backend: backend })).actor_backend).toBeNull();
+  }
+});
+
 it("normalizes optional observations without accepting unbounded data or counting retry and wait twice", () => {
   const clean = cleanTimings({
     unknown: "x".repeat(64000),
@@ -50,6 +60,8 @@ it("exports per-round and per-task observations and keeps private fields off the
       roles: ["actor"],
       capabilities: {
         client_version: 3,
+        gpu_name: "GPU A",
+        actor_backend: "pytorch",
         engine_commit: "a".repeat(40),
         engine_dirty: true,
         driver_version: "570.23",
@@ -58,10 +70,9 @@ it("exports per-round and per-task observations and keeps private fields off the
     },
   });
   await learnRound(ctx, learner);
-  const actors = [];
-  for (let i = 0; i < 2; i++) {
+  const backends = ["ort-webgpu", "native-cuda", "ort-webgpu"];
+  for (const [i, backend] of backends.entries()) {
     const l = (await lease(ctx, actor, "actor"))!;
-    actors.push(l);
     await upload(ctx, actor, l.lease_id, "shard", "moves" + i);
     expect(
       (
@@ -85,6 +96,7 @@ it("exports per-round and per-task observations and keeps private fields off the
               gpu_util_pct: 80,
               upload_bytes: 4,
               gpu_model: "private-device",
+              actor_backend: backend,
               unexpected: "10.0.0.1",
             },
           },
@@ -127,13 +139,14 @@ it("exports per-round and per-task observations and keeps private fields off the
     actors: [
       {
         node_id: actor.nodeId,
-        shards: 2,
-        evals: 120,
-        rows: 2048,
-        seconds: { run: 16, wait_before: 4 },
+        actor_backends: ["native-cuda", "ort-webgpu"],
+        shards: 3,
+        evals: 180,
+        rows: 3072,
+        seconds: { run: 24, wait_before: 6 },
         avg_age: 0,
         gpu_util_pct: 80,
-        bytes: { upload_bytes: 8 },
+        bytes: { upload_bytes: 12 },
         versions: { engine_dirty: true, engine_commit: "a".repeat(40) },
       },
     ],
@@ -144,12 +157,19 @@ it("exports per-round and per-task observations and keeps private fields off the
   const pub = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
   for (const privateText of [
     "private-device",
+    "ort-webgpu",
     "10.0.0.1",
     "a".repeat(40),
     "telemetry_json",
     "error_text",
   ])
     expect(pub).not.toContain(privateText);
+  for (const path of ["/api/v1/dashboard/overview", "/api/v1/admin/state", "/api/v1/me"]) {
+    const { nodes } = await (await get(path)).json() as any;
+    const card = nodes.find((n: any) => n.id === actor.nodeId);
+    expect(card).toMatchObject({ gpu_name: "GPU A", actor_backend: "pytorch" });
+    if (path === "/api/v1/dashboard/overview") expect(card).not.toHaveProperty("capabilities_json");
+  }
   const failed = (await lease(ctx, actor, "actor"))!;
   expect(
     (
@@ -158,7 +178,7 @@ it("exports per-round and per-task observations and keeps private fields off the
         body: {
           node_id: actor.nodeId,
           error: "disk https://host/?sig=secret",
-          timings: { total: 3, bad: 5 },
+          timings: { total: 3, actor_backend: "ort-cuda", bad: 5 },
         },
       })
     ).ok,
@@ -168,14 +188,32 @@ it("exports per-round and per-task observations and keeps private fields off the
       `/api/v1/admin/telemetry/tasks?run=${run.id}&kind=self_play_batch&node=${actor.nodeId}`,
     )
   ).json()) as any;
-  expect(tasks).toHaveLength(3);
+  expect(tasks).toHaveLength(4);
+  const completedBackends = tasks.filter((r: any) => r.status === "completed").map((r: any) => r.timings.actor_backend);
+  expect(completedBackends.sort()).toEqual([...backends].sort());
   expect(tasks.find((r: any) => r.status === "failed")).toMatchObject({
     error_text: "disk [url]",
-    timings: { total: 3, other: 3, run: null },
+    timings: { total: 3, other: 3, run: null, actor_backend: "ort-cuda" },
   });
   expect(
     await db.prepare("SELECT COUNT(*) n FROM round_metrics").first("n"),
   ).toBe(2);
+  await db.prepare("UPDATE round_metrics SET telemetry_json=json_remove(telemetry_json,'$.actors[0].actor_backends') WHERE run_id=? AND round=2")
+    .bind(run.id).run();
+  const historic = await (await get(base + "?from=2&to=2")).json() as any;
+  expect(historic.rounds[0].actors[0].actor_backends).toEqual([]);
+});
+
+it("preserves registered capabilities and omits invalid backends from public node details", async () => {
+  const { ctx, actor } = await setup();
+  const capabilities = { client_version: 3, actor_backend: { implementation:"local" } };
+  await ctx.request("/api/v1/nodes/register", { key:actor.key, body:{
+    node_name:"actor", machine_fingerprint:"actor", roles:["actor"], capabilities,
+  } });
+  const raw = await ctx.env.DB.prepare("SELECT capabilities_json FROM worker_nodes WHERE id=?").bind(actor.nodeId).first<string>("capabilities_json");
+  expect(JSON.parse(raw!)).toEqual(capabilities);
+  const { nodes } = await (await ctx.request("/api/v1/dashboard/overview")).json() as any;
+  expect(nodes.find((n: any) => n.id === actor.nodeId).actor_backend).toBeNull();
 });
 
 it("logs one structured request with real per-request D1 counts and a route without query values", async () => {

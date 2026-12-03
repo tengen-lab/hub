@@ -1,4 +1,4 @@
-import {overviewTelemetry} from "./telemetry";
+import { actorBackend, overviewTelemetry } from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
@@ -42,7 +42,7 @@ export async function getDashboardOverview(env: Env) {
        ORDER BY CASE WHEN r.status = 'active' THEN 0 WHEN r.status = 'paused' THEN 1 ELSE 2 END, r.priority DESC, r.updated_at DESC`,
       ).all(),
       env.DB.prepare(
-        `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name,
+        `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
               n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<? THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
               n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at
        FROM node_presence n
@@ -104,7 +104,7 @@ export async function getDashboardOverview(env: Env) {
   }));
   const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
   const startedAt = runs.map((r) => String(r.created_at)).sort()[0] ?? null;
-  const nodes = nodesRes.results ?? [];
+  const nodes = nodesRes.results.map(n => ({ ...n, actor_backend: actorBackend(n.actor_backend) }));
   const onlineNodes = nodes.filter(
     (n: Record<string, unknown>) => n.status === "online" || n.status === "idle",
   );

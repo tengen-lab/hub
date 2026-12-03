@@ -663,6 +663,7 @@ export function demoData(): DemoData {
     node_name: name,
     owner_name: owner,
     gpu_name: gpu,
+    actor_backend: null,
     roles_json: JSON.stringify(roles),
     status: st,
     current_run_id: run,

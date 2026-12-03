@@ -48,6 +48,7 @@ const verification = ["replay", "recompute", "research"] as const;
 type NumericKey = (typeof values)[number] | (typeof counts)[number];
 export type Timings = Partial<Record<NumericKey, number>> & {
   gpu_model?: string;
+  actor_backend?: string;
   verify?: Partial<Record<(typeof verification)[number], number>>;
   deliver_retries?: { count?: number; seconds?: number };
 };
@@ -58,6 +59,9 @@ const number = (v: unknown): v is number =>
   Number.isFinite(v) &&
   v >= 0 &&
   v <= Number.MAX_SAFE_INTEGER;
+
+export const actorBackend = (value: unknown): string | null =>
+  typeof value === "string" && /^[a-z0-9-]{1,32}$/.test(value) ? value : null;
 
 // Only copy bounded, recognized primitive fields. Never serialize an untrusted telemetry subtree.
 export function cleanTimings(input: unknown): Timings | null {
@@ -77,6 +81,8 @@ export function cleanTimings(input: unknown): Timings | null {
     /^[\p{L}\d ._()+/-]+$/u.test(input.gpu_model)
   )
     t.gpu_model = input.gpu_model;
+  const backend = actorBackend(input.actor_backend);
+  if (backend !== null) t.actor_backend = backend;
   if (object(input.verify))
     for (const k of verification) {
       const v = input.verify[k];
@@ -101,6 +107,7 @@ export function timingFields(t: Timings | null) {
       [...values, ...counts].map((k) => [k, t?.[k] ?? null]),
     ),
     gpu_model: t?.gpu_model ?? null,
+    actor_backend: t?.actor_backend ?? null,
     verify: Object.fromEntries(
       verification.map((k) => [k, t?.verify?.[k] ?? null]),
     ),
@@ -149,6 +156,7 @@ interface ShardObservation {
 }
 export interface ActorSummary {
   node_id: string;
+  actor_backends: string[];
   shards: number;
   evals: number;
   rows: number;
@@ -173,6 +181,7 @@ export function summarizeActors(
     grouped.set(s.node_id, group);
   }
   return [...grouped].map(([node_id, group]) => {
+    const backends = new Set<string>();
     const times: Record<string, number> = {},
       bytes: Record<string, number> = {};
     let evals = 0,
@@ -197,6 +206,7 @@ export function summarizeActors(
       reason = meta.wait_reason ?? reason;
       const t = meta.timings;
       if (!t) continue;
+      if (t.actor_backend) backends.add(t.actor_backend);
       if (t.run) measuredEvals += s.evals_verified;
       for (const k of [...seconds, "wait_before", "total"] as const)
         if (t[k] !== undefined) times[k] = (times[k] ?? 0) + t[k];
@@ -218,6 +228,7 @@ export function summarizeActors(
     }
     return {
       node_id,
+      actor_backends: [...backends].sort(),
       shards: group.length,
       evals,
       rows,

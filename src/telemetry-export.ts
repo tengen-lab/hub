@@ -55,7 +55,7 @@ export async function exportRounds(
     return {
       ...metric,
       learner: expand(t?.learner ?? null),
-      actors: t?.actors ?? [],
+      actors: (t?.actors ?? []).map(actor => ({ ...actor, actor_backends: actor.actor_backends ?? [] })),
       phases:
         overviewTelemetry(telemetry_json as string | null)?.phases ?? null,
       evaluations: evals

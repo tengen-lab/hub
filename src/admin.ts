@@ -1,5 +1,6 @@
 import { importHistory } from "./import-history";
 import { onlineSince } from "./timing";
+import { actorBackend } from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
@@ -28,7 +29,7 @@ export async function getAdminState(env: Env) {
         `SELECT r.*,(r.latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports i WHERE i.run_id=r.id)) AS import_pending FROM training_runs r ORDER BY priority DESC, created_at DESC`,
       ).all<TrainingRunRow>(),
       env.DB.prepare(
-        `SELECT n.*, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
+        `SELECT n.*, n.capabilities_json->>'$.actor_backend' AS actor_backend, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
          FROM node_presence n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,
@@ -52,7 +53,7 @@ export async function getAdminState(env: Env) {
     users,
     invites,
     runs: await Promise.all(runs.map(async (r) => ({ ...r, supply: (await runSupply(env.DB, r, Date.now())).supply }))),
-    nodes: nodes.map(({effective_status,...n})=>({...n,status:effective_status})), comparisons, disputes, gate, blocked_evaluations: blockedEvals,
+    nodes: nodes.map(({effective_status,...n})=>({...n, actor_backend: actorBackend(n.actor_backend), status:effective_status})), comparisons, disputes, gate, blocked_evaluations: blockedEvals,
   };
 }
 

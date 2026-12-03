@@ -1,5 +1,5 @@
 // 纯格式化：数量级、时间、金额和固定标签。
-import type { CostCurrency, NoticeKind, RegistrationMode, WorkerRole } from "./types";
+import type { ClusterNode, CostCurrency, NoticeKind, RegistrationMode, WorkerRole } from "./types";
 
 /** 中文数量级：1.84 亿 / 32.8 万 / 9,120。返回 [数字, 单位]。 */
 export function cn(n: number | null | undefined): [string, string] {
@@ -14,6 +14,8 @@ export function cn(n: number | null | undefined): [string, string] {
 export const cnText = (n: number | null | undefined) => cn(n).filter(Boolean).join(" ");
 export const int = (n: number | null | undefined) => Math.round(Number(n || 0)).toLocaleString("en-US");
 export const pct = (p: number, d = 1) => `${(100 * p).toFixed(d)}%`;
+export const nodeHardware = (node: Pick<ClusterNode, "gpu_name" | "actor_backend">) =>
+  [node.gpu_name, node.actor_backend].filter(Boolean).join(" · ") || "CPU";
 
 export function money(v: number, currency: CostCurrency) {
   return (

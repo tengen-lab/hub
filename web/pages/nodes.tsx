@@ -1,6 +1,6 @@
 // 算力：节点、贡献榜。
 import { Link } from "@tanstack/react-router";
-import { cnText, hours, int, parseJson, ROLE } from "../format";
+import { cnText, hours, int, nodeHardware, parseJson, ROLE } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import type { Overview, WorkerRole } from "../types";
 import { Ago, Section, Status, Table } from "../ui";
@@ -41,7 +41,7 @@ function NodeTable({ ov }: { ov: Overview }) {
             <b>{n.node_name}</b>
           </td>
           <td>{n.owner_name}</td>
-          <td className="num">{n.gpu_name || "CPU"}</td>
+          <td className="num">{nodeHardware(n)}</td>
           <td>
             {parseJson<WorkerRole[]>(n.roles_json, [])
               .map((r) => ROLE[r] ?? r)

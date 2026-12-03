@@ -122,7 +122,8 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 
 - `GET /api/v1/admin/runs/:id/telemetry?from=2&to=100&format=json` 按轮升序返回 `rounds`。两端轮次都包含在内，每页最多 100 轮。下页从 `next_from` 继续。CSV 使用 `format=csv`，下页起点在 `X-Next-From` 响应头，复杂字段保留为 JSON 单元格。
 - `GET /api/v1/admin/telemetry/tasks?run=<id>&kind=self_play_batch&node=<节点>&since=2026-12-03T00:00:00Z` 返回租约保留期内已结束的任务，包括失败、取消和过期任务。过滤项均可省略，每页最多 100 项，按结束时间倒序。将返回的 `next.before`、`next.before_id` 原样放入下次查询。
-- 客户端交任务或报失败时可传顶层 `timings`。耗时单位为秒，内存与传输量为字节，GPU 利用率为百分数。Hub 只保留协议中的数值和最多 96 个字符的 GPU 型号。缺失的观测在明细中显示为 null。节点的协议、engine 提交号与工作区状态、torch 和驱动版本取自领任务时的注册信息。
+- 客户端交任务或报失败时可传顶层 `timings`。耗时单位为秒，内存与传输量为字节，GPU 利用率为百分数。`gpu_model` 最多 96 个字符。`actor_backend` 是该任务实际使用的推理后端，例如 `native-cuda` 或 `ort-webgpu`，须匹配 `^[a-z0-9-]{1,32}$`。缺失或格式错误的观测在明细中显示为 null。节点的协议、engine 提交号与工作区状态、torch 和驱动版本取自领任务时的注册信息。
+- 每轮 `actors[].actor_backends` 按节点列出本轮已吸收分片上报的后端，去重后按名称排序。没有上报时列表为空。节点列表中显卡旁的后端取自节点注册能力。
 - `learner` 是本轮学习节点的观测，`actors` 按提交节点汇总实际吸收的分片。评估数、盘数使用校验结果，局面数是这些分片登记的根局面数。平均旧几轮按分片数取平均，基准是学习前的权重轮次。GPU 利用率按有采样任务的时长加权。忙碌比例只用同时记录了 total 和 wait_before 的任务，算作 total ÷ (total + wait_before)。
 - 每个任务的 `total` 从收到租约算到首次发出交单请求。空闲等待 `wait_before` 单列。`run` 用于对弈与评测，学习净计算用 `train`。校验细分为 `verify.replay`、`verify.recompute`、`verify.research`。重试耗时不再加进总和。`other_raw` 是 total 减去已记录的互斥环节，`other` 把负差额按零显示。
 - 按轮的 `phases.wait` 从上轮发布算到本轮学习领单，含等棋谱和停机时间。比如 wait 为 10 秒，学习任务 total 为 50 秒，其中校验 5 秒、训练 35 秒、压缩传输 8 秒、其余 2 秒，则该轮校验占 5 ÷ 60 = 8.3%，训练占 35 ÷ 60 = 58.3%。下棋节点彼此并行，下棋用时不能叠加进这 60 秒。

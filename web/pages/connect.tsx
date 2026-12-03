@@ -5,7 +5,7 @@ import { useState } from "react";
 import { isAdminKey } from "../../src/domain";
 import { api, authMetaQuery } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
-import { cnText, hours, int, ROLE } from "../format";
+import { cnText, hours, int, nodeHardware, ROLE } from "../format";
 import { useMe, useTitle } from "../hooks";
 import { toast } from "../store";
 import type { Me } from "../types";
@@ -447,7 +447,7 @@ const MyNodes = ({ me }: { me: Me }) => (
           <td>
             <b>{n.node_name}</b>
           </td>
-          <td className="num">{n.gpu_name || "CPU"}</td>
+          <td className="num">{nodeHardware(n)}</td>
           <td>
             <Status s={n.status} /> {n.current_role && ROLE[n.current_role]}
           </td>
