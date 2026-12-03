@@ -2,7 +2,7 @@
 # Copy to `.dev.vars` (gitignored) and fill in test or staging credentials.
 BETTER_AUTH_SECRET=replace-with-at-least-32-chars-local-secret
 BETTER_AUTH_URL=http://127.0.0.1:8787
-ADMIN_EMAIL=admin@example.com
+ADMIN_EMAIL=owner@example.com
 BOOTSTRAP_FIRST_USER_ADMIN=true
 REQUIRE_EMAIL_VERIFICATION=false
 RESEND_API_KEY=

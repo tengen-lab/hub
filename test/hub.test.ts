@@ -550,7 +550,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
 
     try {
       const ctx = createTestEnv({
-        ADMIN_EMAIL: "admin@example.com",
+        ADMIN_EMAIL: "owner@example.com",
         BOOTSTRAP_FIRST_USER_ADMIN: "false",
         REQUIRE_EMAIL_VERIFICATION: "true",
         RESEND_API_KEY: "re_test_key",
@@ -608,12 +608,12 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
 
       // Configured ADMIN_EMAIL still auto-promotes to admin
       await ctx.request("/api/auth/sign-up/email", {
-        body: { email: "admin@example.com", password: "password-1234", name: "Owner" },
+        body: { email: "owner@example.com", password: "password-1234", name: "Owner" },
       });
       const adminVerifyUrl = new URL(sent[2].text.match(/https?:\/\/[^\s]+/)![0]);
       await ctx.request(adminVerifyUrl.pathname + adminVerifyUrl.search, { method: "GET" });
       const adminLogin = await ctx.request("/api/auth/sign-in/email", {
-        body: { email: "admin@example.com", password: "password-1234" },
+        body: { email: "owner@example.com", password: "password-1234" },
       });
       expect(adminLogin.status).toBe(200);
       const adminCookie = adminLogin.headers.get("set-cookie")?.split(";")[0] ?? "";

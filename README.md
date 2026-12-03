@@ -44,8 +44,8 @@ TENGEN_BIN=/path/to/tengen npm run test:e2e
 
 1. `npx wrangler login`。
 2. `npx wrangler d1 create tengen-hub`，把返回的 id 填进 `wrangler.jsonc`（仓库里是占位值）；`npx wrangler r2 bucket create tengen-hub-artifacts`。
-3. 把 `wrangler.jsonc` 里的 `BETTER_AUTH_URL` 改成正式网址，`ADMIN_EMAIL` 改成管理员邮箱，`BOOTSTRAP_FIRST_USER_ADMIN` 改成 `"false"`，否则第一个注册的陌生人会成为管理员。没有开启邮件验证（`REQUIRE_EMAIL_VERIFICATION`）时，系统不核实邮箱归属，部署后请立刻自己用 `ADMIN_EMAIL` 注册，别让人抢先。
-4. `npx wrangler secret put BETTER_AUTH_SECRET`（至少 32 个字符）。
+3. 把 `wrangler.jsonc` 里的 `BETTER_AUTH_URL` 改成正式网址，`BOOTSTRAP_FIRST_USER_ADMIN` 改成 `"false"`，否则第一个注册的陌生人会成为管理员。没有开启邮件验证（`REQUIRE_EMAIL_VERIFICATION`）时，系统不核实邮箱归属，部署后请立刻自己用 `ADMIN_EMAIL` 注册，别让人抢先。
+4. 运行 `npx wrangler secret put ADMIN_EMAIL`，输入管理员邮箱。再运行 `npx wrangler secret put BETTER_AUTH_SECRET`，输入至少 32 个字符的会话密钥。
 
 之后每次：
 

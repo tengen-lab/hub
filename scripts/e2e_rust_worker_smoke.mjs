@@ -1,16 +1,13 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const HUB_DIR = resolve(import.meta.dirname, "..");
-const TENGEN_BIN =
+const BIN =
   process.env.TENGEN_BIN ||
   resolve(HUB_DIR, "..", "engine", "target", "release", "tengen");
-const WORKTREE_BIN = "/path/to/engine";
-import { existsSync } from "node:fs";
-const BIN = existsSync(TENGEN_BIN) ? TENGEN_BIN : WORKTREE_BIN;
 
 const PORT = 18787;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -86,7 +83,7 @@ async function waitForServerReady(timeoutMs = 30000) {
 }
 
 async function main() {
-  assert.ok(existsSync(BIN), `Missing compiled tengen binary at ${BIN}`);
+  assert.ok(existsSync(BIN), `Missing tengen binary at ${BIN}. Set TENGEN_BIN to the executable path.`);
   const persistDir = mkdtempSync(join(tmpdir(), "tengen-hub-e2e-"));
   const workerCfgAdmin = join(persistDir, "admin-worker.json");
   const workerCfgBob = join(persistDir, "bob-worker.json");

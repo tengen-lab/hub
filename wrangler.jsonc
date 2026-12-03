@@ -25,7 +25,6 @@
   ],
   "vars": {
     "BETTER_AUTH_URL": "https://tengen.atoma.one",
-    "ADMIN_EMAIL": "admin@example.com",
     "BOOTSTRAP_FIRST_USER_ADMIN": "false",
     "REQUIRE_EMAIL_VERIFICATION": "true",
     "RESEND_FROM_EMAIL": "Tengen Hub <noreply@notifications.atoma.one>",
