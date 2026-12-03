@@ -272,6 +272,7 @@ function Evaluation({
             ["我方每步", m.our_budget && `${int(m.our_budget)} 次评估`],
             ["对方每步", m.anchor_budget && `${int(m.anchor_budget)} 节点`],
             ["评测", e.evaluator_owner],
+            ["权重", e.checkpoint_key === null && "已清理"],
             ["完成于", e.completed_at && <Stamp t={e.completed_at} />],
           ] as [string, ReactNode][]
         ).map(

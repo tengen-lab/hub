@@ -150,6 +150,7 @@ export interface RoundMetric {
 }
 
 export interface EvalRow extends Rating {
+  checkpoint_key?: string | null;
   id: number;
   sample_games_json: string | null;
   evaluator_owner: string | null;

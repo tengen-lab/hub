@@ -1,0 +1,220 @@
+import { describe, expect, it } from "vitest";
+import { issueBlobUpload } from "../src/storage";
+import { checkUploads, type LeaseRef, sweepArtifacts } from "../src/uploads";
+import { putBlob, requestUpload, sha256, upload } from "./helpers";
+import { complete, learnRound, lease, playShard, prepareRound, setup, verdict, type Ctx, type Lease } from "./training";
+
+const day = 86400_000;
+const state = (ctx: Ctx, id: string) => ctx.env.DB.prepare("SELECT * FROM training_runs WHERE id = ?").bind(id).first<any>();
+const remaining = async (ctx: Ctx, kind: string) => (await ctx.env.DB.prepare(
+  "SELECT round FROM uploads WHERE kind = ? AND status = 'committed' ORDER BY round",
+).bind(kind).all<{ round: number }>()).results.map((r) => r.round);
+function learned(l: Lease) {
+  return { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)),
+    evals_added: 60, games_added: 2, rows_added: 30, flops_added: 100 };
+}
+
+describe("local checkpoints and artifact retention", () => {
+  it("trains 40 rounds locally and prunes the actual R2 objects at each retention boundary", async () => {
+    const { ctx, run, node, learner, actor, admin } = await setup({ target_rounds: 40, milestone_interval: 3, max_model_lag_rounds: 2 });
+    const evaluator = await node("katago", ["evaluator"], ["katago"]);
+    const archives = [], milestones = [];
+    let previous: string | null = null;
+    await ctx.request("/api/v1/admin/settings", { method: "PATCH", cookie: admin.cookie, body: { spot_check_prob: 0 } });
+    for (let round = 1; round <= 40; round++) {
+      if (round > 1) await playShard(ctx, actor);
+      const l = (await lease(ctx, learner, "learner"))!;
+      expect(l.payload).toMatchObject({ target_round: round, resume_sha256: previous, resume_download: null, run: { epoch: 0 } });
+      if (l.payload.upload_resume) archives.push(round);
+      else expect((await requestUpload(ctx, learner, l.lease_id, "resume", "unneeded")).status).toBe(400);
+      await prepareRound(ctx, learner, l);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      previous = l.resumeHash!;
+      if (!l.payload.is_milestone) continue;
+      milestones.push(round);
+      const ev = (await lease(ctx, evaluator, "evaluator"))!;
+      expect(ev.payload.checkpoint_download.sha256).toBe(await sha256(`actor_model_${round}`));
+      expect(ev.payload).not.toHaveProperty("meta_download");
+      const wins = ({ 3: 9, 9: 8, 15: 7 } as Record<number, number>)[round] ?? 3;
+      const json = { game: "go9", milestone: round, elo_estimate: null, wins, draws: 0, losses: 10 - wins, win_rate: wins / 10,
+        games_played: 10, opponent: "KataGo", games: Array.from({ length: 10 }, (_, i) => ({ moves: [1], result: i < wins ? "win" : "loss" })), sample_games: [] };
+      await upload(ctx, evaluator, ev.lease_id, "report", JSON.stringify(json));
+      expect((await complete(ctx, evaluator, ev.lease_id, { kind: "eval_done", milestone: round, wall_sec: 1 })).status).toBe(200);
+      const verify = (await lease(ctx, learner, "learner"))!;
+      expect(verify.payload.checkpoint_download.sha256).toBe(ev.payload.checkpoint_download.sha256);
+      expect((await complete(ctx, learner, verify.lease_id, { kind: "verify_eval_done", milestone: round, ok: true, reason: null, wall_sec: 1 })).status).toBe(200);
+    }
+    expect(archives).toEqual([1, 3, 6, 9, 12, 15, 16, 18, 21, 24, 27, 30, 32, 33, 36, 39, 40]);
+    expect(milestones).toHaveLength(14);
+    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(40 + 17 + 39 + 14);
+    expect(await sweepArtifacts(ctx.env, Date.now() + 3600_000)).toBe(0);
+    await sweepArtifacts(ctx.env, Date.now() + 3 * 3600_000);
+    expect(await remaining(ctx, "resume")).toEqual([36, 39, 40]);
+    expect(await remaining(ctx, "actor_model")).toEqual([...new Set([...milestones, 37, 38])].sort((a, b) => a - b));
+    expect((await remaining(ctx, "shard")).length).toBe(39);
+    await sweepArtifacts(ctx.env, Date.now() + 4 * day);
+    expect(await remaining(ctx, "shard")).toEqual([]);
+    await sweepArtifacts(ctx.env, Date.now() + 31 * day);
+    expect(await remaining(ctx, "actor_model")).toEqual([3, 9, 15, 24, 37, 38, 39, 40]);
+    expect(await remaining(ctx, "report")).toEqual(milestones);
+    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(25);
+    const d = await (await ctx.request(`/api/v1/runs/${run.id}`)).json() as any;
+    expect(d.evals).toHaveLength(14);
+    expect(d.evals.find((e: any) => e.milestone === 6)).toMatchObject({ checkpoint_key: null, win_rate: 0.3 });
+    expect(d.evals.every((e: any) => e.matches.length && e.status === "completed")).toBe(true);
+  }, 30_000);
+
+  it.each(["offline", "quarantined", "lost"])("recovers from an %s checkpoint holder without duplicating credit or affecting the milestone", async (mode) => {
+    const { ctx, run, node, learner, actor, admin } = await setup({ milestone_interval: 3, max_model_lag_rounds: 0 });
+    const peer = await node("other-learner", ["learner"]);
+    await learnRound(ctx, learner);
+    for (let round = 2; round <= 3; round++) { await playShard(ctx, actor); await learnRound(ctx, learner); }
+    const durable = await state(ctx, run.id);
+    const milestone = await ctx.env.DB.prepare("SELECT * FROM eval_results").first();
+    for (let round = 4; round <= 5; round++) {
+      await playShard(ctx, actor);
+      const l = (await lease(ctx, learner, "learner"))!;
+      await prepareRound(ctx, learner, l);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+    }
+    const credits = await ctx.env.DB.prepare("SELECT evals_contributed FROM worker_nodes WHERE id = ?").bind(actor.nodeId).first("evals_contributed");
+    expect(await lease(ctx, peer, "learner")).toBeNull();
+    const outstanding = (await lease(ctx, actor, "actor"))!;
+    await upload(ctx, actor, outstanding.lease_id, "shard", "old epoch");
+    await playShard(ctx, actor);
+    const staleLearn = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, staleLearn);
+    await sweepArtifacts(ctx.env, Date.now() + 8 * day);
+    expect(await remaining(ctx, "shard")).toContain(3);
+    expect(await remaining(ctx, "actor_model")).toContain(3);
+    if (mode === "offline") {
+      await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = ? WHERE id = ?")
+        .bind(new Date(Date.now() - 9 * 60_000).toISOString(), learner.nodeId).run();
+      expect(await lease(ctx, peer, "learner")).toBeNull();
+      await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = ? WHERE id = ?")
+        .bind(new Date(Date.now() - 11 * 60_000).toISOString(), learner.nodeId).run();
+    } else if (mode === "quarantined") {
+      await ctx.request(`/api/v1/admin/nodes/${learner.nodeId}/quarantine`, { cookie: admin.cookie, body: { quarantined: true } });
+    } else {
+      await ctx.request(`/api/v1/tasks/${staleLearn.lease_id}/fail`, { key: learner.key,
+        body: { node_id: learner.nodeId, error: "local checkpoint unreadable" } });
+      learner.resumes = [];
+      await lease(ctx, learner, "learner"); // This worker may claim the recovered checkpoint.
+    }
+    const leases = await Promise.all([lease(ctx, peer, "learner"), lease(ctx, peer, "learner")]);
+    const restored = await state(ctx, run.id);
+    expect(restored).toMatchObject({ current_round: 3, epoch: 1, latest_actor_model_key: durable.latest_actor_model_key,
+      current_resume_sha256: durable.current_resume_sha256, total_evals: durable.total_evals, total_games: durable.total_games,
+      total_rows: durable.total_rows, total_flops: durable.total_flops });
+    expect(await ctx.env.DB.prepare("SELECT * FROM eval_results").first()).toEqual(milestone);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM round_metrics").first("n")).toBe(3);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM run_notices WHERE kind='restart'").first("n")).toBe(1);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='system.run.rollback'").first("n")).toBe(1);
+    expect((await complete(ctx, learner, staleLearn.lease_id, learned(staleLearn))).status).toBe(409);
+    const late = await complete(ctx, actor, outstanding.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: [5] });
+    expect(late.status).toBe(200);
+    expect((await late.json() as any).quarantined_shards).toHaveLength(1);
+    expect(await ctx.env.DB.prepare("SELECT verification_reason FROM worker_nodes WHERE id = ?").bind(actor.nodeId).first("verification_reason")).toBeNull();
+    if (mode === "lost") return;
+    expect(leases.filter(Boolean)).toHaveLength(1);
+    const restart = leases.find((l) => l)!;
+    expect(restart.payload).toMatchObject({ run: { epoch: 1 }, target_round: 4, resume_download: { sha256: durable.current_resume_sha256 },
+      verify_models: [{ round: 3 }], shards: [{ model_round: 3 }] });
+    await prepareRound(ctx, peer, restart);
+    expect((await complete(ctx, peer, restart.lease_id, learned(restart))).status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT evals_contributed FROM worker_nodes WHERE id = ?").bind(actor.nodeId).first("evals_contributed")).toBe(credits);
+    const active = await state(ctx, run.id);
+    expect(active.current_round).toBe(4);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM uploads WHERE kind='actor_model' AND round=4 AND invalidated=0 AND status='committed'").first("n")).toBe(1);
+    const actorLease = (await lease(ctx, actor, "actor"))!;
+    expect(actorLease.payload.run.epoch).toBe(1);
+    expect(new URL(actorLease.payload.model_download.url).pathname).toContain(active.latest_actor_model_key);
+  });
+
+  it("reuses digest-specific keys, bills each grant and rejects a fifth distinct version atomically", async () => {
+    const { ctx, learner } = await setup();
+    const l = (await lease(ctx, learner, "learner"))!;
+    const ask = async (v: string) => {
+      const response = await requestUpload(ctx, learner, l.lease_id, "actor_model", v);
+      return { code: response.status, grant: await response.json() as any };
+    };
+    const a = await ask("alpha");
+    expect((await putBlob(ctx, a.grant, "alpha")).status).toBe(200);
+    const b = await ask("beta");
+    expect(new URL(a.grant.url).pathname).not.toBe(new URL(b.grant.url).pathname);
+    const again = await ask("alpha");
+    expect(new URL(again.grant.url).pathname).toBe(new URL(a.grant.url).pathname);
+    expect((await putBlob(ctx, again.grant, "alpha")).status).toBe(412);
+    for (const v of ["gamma", "delta"]) expect((await ask(v)).code).toBe(201);
+    expect(await ask("epsilon")).toEqual({ code: 429, grant: { error: "too_many_upload_versions" } });
+    expect(await ctx.env.DB.prepare("SELECT SUM(size_bytes) AS n FROM upload_grants").first("n")).toBe(24);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM uploads").first("n")).toBe(4);
+    expect(await ctx.env.DB.prepare("SELECT sha256 FROM uploads WHERE status='issued'").first("sha256")).toBe(await sha256("delta"));
+  });
+
+  it("rolls back a stale checked registration, preserves both files and publishes only the latest", async () => {
+    const { ctx, run, learner } = await setup();
+    const l = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, l);
+    const ref = (await ctx.env.DB.prepare("SELECT * FROM task_leases WHERE id=?").bind(l.lease_id).first<LeaseRef>())!;
+    const checked = await checkUploads(ctx.env, ref, ["actor_model", "resume"]);
+    if ("error" in checked) throw new Error("initial files missing");
+    await upload(ctx, learner, l.lease_id, "actor_model", "replacement");
+    await expect(ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE task_leases SET status='completed' WHERE id=?").bind(l.lease_id),
+      checked.commit,
+    ])).rejects.toThrow(/artifact_registration_changed/);
+    expect(await ctx.env.DB.prepare("SELECT status FROM task_leases WHERE id=?").bind(l.lease_id).first("status")).toBe("leased");
+    expect(await ctx.env.ARTIFACT_BUCKET.head(checked.files.get("actor_model")!.object_key)).toBeTruthy();
+    expect(await sweepArtifacts(ctx.env, Date.now() + 2 * day)).toBe(0);
+    const [completed] = await Promise.all([complete(ctx, learner, l.lease_id, learned(l)), sweepArtifacts(ctx.env, Date.now() + 2 * day)]);
+    expect(completed.status).toBe(200);
+    const lateGrant = await requestUpload(ctx, learner, l.lease_id, "actor_model", "third");
+    expect(lateGrant.status).toBe(409);
+    const replay = await complete(ctx, learner, l.lease_id, learned(l));
+    expect(replay.status).toBe(409); expect(await replay.json()).toEqual({ error: "lease_not_active_completed" });
+    await sweepArtifacts(ctx.env, Date.now() + 2 * day);
+    const r = await state(ctx, run.id);
+    expect(r.latest_actor_model_sha256).toBe(await sha256("replacement"));
+    expect(await (await ctx.env.ARTIFACT_BUCKET.get(r.latest_actor_model_key))!.text()).toBe("replacement");
+    expect(await ctx.env.ARTIFACT_BUCKET.head(checked.files.get("actor_model")!.object_key)).toBeNull();
+  });
+
+  it("fences a concurrent old actor submission during rollback and accepts new-epoch work", async () => {
+    const { ctx, run, learner, actor, node } = await setup({ milestone_interval: 16 });
+    await learnRound(ctx, learner);
+    await playShard(ctx, actor); await learnRound(ctx, learner);
+    const actorJob = (await lease(ctx, actor, "actor"))!;
+    await upload(ctx, actor, actorJob.lease_id, "shard", "old branch");
+    const replacement = await node("replacement", ["learner"]);
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = '2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
+    const [restart, submitted] = await Promise.all([lease(ctx, replacement, "learner"), complete(ctx, actor, actorJob.lease_id,
+      { kind: "self_play_done", epoch: 0, model_rounds: [2] })]);
+    expect(submitted.status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE lease_id=?").bind(actorJob.lease_id).first())
+      .toEqual({ status: "quarantined", verdict: "stale" });
+    expect(restart!.payload.run.epoch).toBe(1);
+    await prepareRound(ctx, replacement, restart!);
+    expect((await complete(ctx, replacement, restart!.lease_id, learned(restart!))).status).toBe(200);
+    expect((await state(ctx, run.id)).current_round).toBe(2);
+  });
+
+  it("binds the base64 checksum in both upload paths and rejects changed or missing relay headers", async () => {
+    const { ctx, learner } = await setup();
+    const l = (await lease(ctx, learner, "learner"))!;
+    const grant = await (await requestUpload(ctx, learner, l.lease_id, "actor_model", "abc")).json() as any;
+    const b64 = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    expect(grant.headers["x-amz-checksum-sha256"]).toBe(b64);
+    const direct = await issueBlobUpload({ ...ctx.env, R2_ACCESS_KEY_ID: "test", R2_SECRET_ACCESS_KEY: "fixture",
+      R2_S3_ENDPOINT: "https://example.invalid" }, "http://localhost", { key: "fixture", size: 3, sha256: await sha256("abc") });
+    expect(direct.headers["x-amz-checksum-sha256"]).toBe(b64);
+    expect(new URL(direct.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host;if-none-match;x-amz-checksum-sha256");
+    for (const value of [null, "wrong"]) {
+      const headers = { ...grant.headers };
+      if (value) headers["x-amz-checksum-sha256"] = value; else delete headers["x-amz-checksum-sha256"];
+      expect((await putBlob(ctx, { ...grant, headers }, "abc")).status).toBe(403);
+    }
+    expect((await putBlob(ctx, grant, "xyz")).status).toBe(400);
+    expect((await putBlob(ctx, grant, "abc")).status).toBe(200);
+  });
+});

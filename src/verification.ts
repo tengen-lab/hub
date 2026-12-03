@@ -59,7 +59,7 @@ export function stopNode(db: D1Database, node: string, reason: string) {
   ).bind(reason, node);
 }
 
-export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string) {
+export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string, credited: Set<string>) {
   const stmts: D1PreparedStatement[] = [];
   const evidence: D1PreparedStatement[] = [];
   for (const [i, v] of verdicts.entries()) {
@@ -68,11 +68,11 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
     const status = ingested ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined";
     stmts.push(db.prepare(
       `UPDATE selfplay_shards SET status = ?, consumed_in_round = ?, quarantine_reason = ?,
-         verdict = ?, verdict_reason = ?, log_e = ?, evals_verified = ?, games_verified = ?
+         credited = MAX(credited, ?), verdict = ?, verdict_reason = ?, log_e = ?, evals_verified = ?, games_verified = ?
        WHERE id = ? AND (status = 'pending' OR ? = 'consumed')`,
     ).bind(status, ingested ? round : null, status === "quarantined" ? v.reason ?? v.outcome : null,
-      v.outcome, v.reason, v.log_e, v.evals_verified, v.games_verified, v.shard_id, status));
-    if (ingested) {
+      Number(ingested), v.outcome, v.reason, v.log_e, v.evals_verified, v.games_verified, v.shard_id, status));
+    if (ingested && !credited.has(v.shard_id)) {
       stmts.push(db.prepare(
         `UPDATE worker_nodes SET evals_contributed = evals_contributed + ?, games_contributed = games_contributed + ?
          WHERE id = ?`,

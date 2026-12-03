@@ -1,3 +1,4 @@
+import { rollbackIfUnavailable, type LocalResume } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
 import { writeAudit } from "./audit";
@@ -142,6 +143,7 @@ function toRunSummary(run: TrainingRunRow) {
     seed: run.seed,
     status: run.status,
     current_round: run.current_round,
+    epoch: run.epoch,
     target_rounds: run.target_rounds,
     evals_per_round: run.evals_per_round,
     evals_per_shard: run.evals_per_shard,
@@ -174,6 +176,7 @@ export async function leaseNextTask(
     games: string[];
     run_id?: string | null;
     driver?: string;
+    local_resumes?: LocalResume[];
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (identity.profile.approval_status !== "approved") {
@@ -233,11 +236,19 @@ export async function leaseNextTask(
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + LEASE_TTL_SEC * 1000).toISOString();
 
-  await env.DB.prepare(
-    `UPDATE worker_nodes SET status = 'online', last_seen_at = ? WHERE id = ? AND status <> 'quarantined'`,
-  )
-    .bind(nowIso, node.id)
-    .run();
+  const seen = env.DB.prepare("UPDATE worker_nodes SET status = 'online', last_seen_at = ? WHERE id = ? AND status <> 'quarantined'")
+    .bind(nowIso, node.id);
+  const locals = body.local_resumes;
+  if (body.roles.includes("learner")) {
+    if (!Array.isArray(locals) || !locals.every((v) => v && typeof v.run_id === "string" && typeof v.sha256 === "string" && /^[a-f0-9]{64}$/.test(v.sha256))) {
+      return { status: 400, body: { error: "invalid_local_resumes" } };
+    }
+    await env.DB.batch([seen, env.DB.prepare("DELETE FROM node_resumes WHERE node_id = ?").bind(node.id),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO node_resumes (node_id, run_id, sha256)
+         SELECT ?1, r.id, j.value->>'$.sha256' FROM json_each(?2) j JOIN training_runs r ON r.id = j.value->>'$.run_id'`,
+      ).bind(node.id, JSON.stringify(locals))]);
+  } else await seen.run();
 
   const busy = await env.DB.prepare(
     `SELECT COUNT(*) AS cnt FROM task_leases WHERE user_id = ? AND status = 'leased'`,
@@ -268,11 +279,15 @@ export async function leaseNextTask(
     return smoke || !need || (Array.isArray(engines) && engines.includes(need));
   };
 
-  for (const run of runs) {
+  for (let run of runs) {
     if (body.run_id && run.id !== body.run_id) continue;
     if (wantedGames.size > 0 && !wantedGames.has(run.game)) continue;
     if (smoke && run.arm !== SMOKE_ARM) continue;
     if (run.worker_driver && run.worker_driver !== driver) continue;
+    const hasLocal = locals?.some((x) => x.run_id === run.id && x.sha256 === run.current_resume_sha256) ?? false;
+    if (wantedRoles.has("learner") && !hasLocal && run.status === "active" && run.current_round > run.latest_resume_round) {
+      run = await rollbackIfUnavailable(env.DB, run, nowIso) ?? run;
+    }
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const grant = async (payload: Record<string, unknown>, role: WorkerRole, modelRound: number | null,
@@ -286,9 +301,13 @@ export async function leaseNextTask(
             payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver)
          SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
-         WHERE r.id = ?8 AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
+         WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.run.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
            AND (p.role = 'admin' OR NOT EXISTS (SELECT 1 FROM worker_nodes b WHERE b.user_id = p.user_id AND b.verification_reason IS NOT NULL))
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
+           AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
+           AND (?2 <> 'actor' OR (r.current_round = ?3 AND
+             (SELECT COUNT(*) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') +
+             (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < r.max_pending_shards))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.status = ?11
@@ -326,18 +345,16 @@ export async function leaseNextTask(
       ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id).first<{
         id: number;
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
-        meta_key: string | null; meta_sha256: string | null; meta_size: number | null;
         report_key: string; report_size: number; report_sha256: string;
       }>();
       if (!e) continue;
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
         checkpoint_download: { url: await issueBlobDownloadUrl(env, origin, e.checkpoint_key), sha256: e.checkpoint_sha256,
-          size_bytes: e.checkpoint_size, filename: `ckpt_m${e.milestone}.pt` },
+          size_bytes: e.checkpoint_size, filename: `model_r${e.milestone}.pt` },
         ...(verify ? { report_download: { url: await issueBlobDownloadUrl(env, origin, e.report_key),
           size_bytes: e.report_size, sha256: e.report_sha256, filename: "report.json" } }
-          : { meta_download: e.meta_key ? { url: await issueBlobDownloadUrl(env, origin, e.meta_key),
-            sha256: e.meta_sha256, size_bytes: e.meta_size, filename: "run_meta.json" } : null }),
+          : {}),
         config_overrides: overrides,
       };
       const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, e.id);
@@ -345,7 +362,7 @@ export async function leaseNextTask(
     }
 
     // 2. Learner round step (strictly single active learner lease per run)
-    if (wantedRoles.has("learner") && hasMoreRounds(run)) {
+    if (wantedRoles.has("learner") && hasMoreRounds(run) && (hasLocal || run.current_round === run.latest_resume_round)) {
       const activeLearn = await env.DB.prepare(
         `SELECT COUNT(*) AS cnt FROM task_leases
          WHERE run_id = ? AND role = 'learner' AND status = 'leased' AND json_extract(payload_json, '$.kind') = 'learn_round'`,
@@ -370,10 +387,10 @@ export async function leaseNextTask(
              CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level FROM selfplay_shards s
            LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
            JOIN task_leases l ON l.id = s.lease_id
-           WHERE s.run_id = ? AND s.status = 'pending'
+           WHERE s.run_id = ? AND s.epoch = ? AND s.status = 'pending'
            ORDER BY s.model_round DESC, s.created_at ASC, s.id`,
         )
-          .bind(run.id)
+          .bind(run.id, run.epoch)
           .all<{
             id: string;
             node_id: string | null;
@@ -427,7 +444,7 @@ export async function leaseNextTask(
           const rounds = [...new Set(shardInputs.flatMap((s) => s.model_rounds))];
           const { results: models } = await env.DB.prepare(
             `SELECT round, object_key, sha256, size_bytes FROM uploads WHERE run_id = ? AND kind = 'actor_model'
-             AND status = 'committed' AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
+             AND status = 'committed' AND invalidated = 0 AND deleting = 0 AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
              ORDER BY round`,
           ).bind(run.id, minModelRound, run.current_round, JSON.stringify(rounds))
             .all<{ round: number; object_key: string; sha256: string; size_bytes: number }>();
@@ -441,12 +458,14 @@ export async function leaseNextTask(
               round: m.round, sha256: m.sha256, size_bytes: m.size_bytes, filename: `model_r${m.round}.pt`,
               url: await issueBlobDownloadUrl(env, origin, m.object_key),
             }))),
-            resume_download: run.latest_resume_key
+            resume_sha256: run.current_resume_sha256,
+            upload_resume: isMilestone || targetRound === 1 || targetRound % 16 === 0,
+            resume_download: !hasLocal && run.latest_resume_key
               ? {
                   url: await issueBlobDownloadUrl(env, origin, run.latest_resume_key),
                   sha256: run.latest_resume_sha256,
                   size_bytes: run.latest_resume_size,
-                  filename: `round_${run.current_round}_resume.pt.gz`,
+                  filename: `round_${run.current_round}_resume.pt`,
                 }
               : null,
             is_milestone: isMilestone,
@@ -568,6 +587,11 @@ export async function heartbeatLease(
   return { status: 200, body: heartbeat.meta.changes ? { ok: true, cancel: false, expires_at: expiresIso } : { ok: false, cancel: true, expires_at: null } };
 }
 
+async function unavailableArtifact(db: D1Database, leaseId: string, error: Record<string, unknown>) {
+  const status = await db.prepare("SELECT status FROM task_leases WHERE id = ?").bind(leaseId).first<string>("status");
+  return status === "leased" ? { status: 400, body: error } : { status: 409, body: { error: `lease_not_active_${status}` } };
+}
+
 async function finishLease(db: D1Database, leaseId: string, now: string, effects: D1PreparedStatement[],
   response: Record<string, unknown>, error?: string) {
   try {
@@ -578,7 +602,11 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
     ]);
   } catch (err) {
     const message = String(err);
-    for (const conflict of ["lease_not_active", "shard_no_longer_pending"]) {
+    if (message.includes("lease_not_active")) {
+      const state = await db.prepare("SELECT status FROM task_leases WHERE id = ?").bind(leaseId).first<string>("status");
+      return { status: 409, body: { error: state === "leased" ? "lease_not_active" : `lease_not_active_${state}` } };
+    }
+    for (const conflict of ["shard_no_longer_pending", "artifact_registration_changed"]) {
       if (message.includes(conflict)) return { status: 409, body: { error: conflict } };
     }
     throw err;
@@ -630,30 +658,31 @@ export async function completeLease(
   if (lease.expires_at <= nowIso) return { status: 409, body: { error: "lease_not_active" } };
 
   if (kind === "self_play_done" && lease.role === "actor") {
+    if (!Number.isSafeInteger(rep.epoch) || Number(rep.epoch) < 0) return { status: 400, body: { error: "invalid_shard_epoch" } };
     const rounds = rep.model_rounds;
     if (!Array.isArray(rounds) || !rounds.every((r, i) => Number.isSafeInteger(r) && r >= 0 && (i === 0 || rounds[i - 1] < r))) {
       return { status: 400, body: { error: "invalid_model_rounds" } };
     }
     const up = await checkUploads(env, lease, ["shard"]);
-    if ("error" in up) return { status: 400, body: up.error };
+    if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const shard = up.files.get("shard")!;
     const modelRound = lease.model_round ?? 0;
     const evalsSpent = Math.max(0, Math.floor(Number(rep.evals_spent ?? 0)));
     const gamesCount = Math.max(0, Math.floor(Number(rep.games_count ?? 0)));
     const rowsCount = Math.max(0, Math.floor(Number(rep.rows_count ?? 0)));
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
-    const isStale = modelRound < run.current_round - run.max_model_lag_rounds;
+    const isStale = rep.epoch !== payload.run.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = `sh_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
 
 
     const sps = wallSec > 0 ? evalsSpent / wallSec : 0;
-    return finishLease(db, lease.id, nowIso, [
+    const completion = await finishLease(db, lease.id, nowIso, [
       env.DB.prepare(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, lease_id, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, settled_at, verdict
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -670,14 +699,17 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds),
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), isStale ? nowIso : null, isStale ? "stale" : null,
       ),
       up.commit,
       ...timing, releasedNode,
       db.prepare("UPDATE worker_nodes SET last_sps = ? WHERE id = ?").bind(sps, lease.node_id),
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?")
         .bind(wallSec, nowIso, identity.id),
-    ], { ok: true, quarantined_shards: isStale ? [shardId] : [] });
+    ], { ok: true });
+    if (completion.status !== 200) return completion;
+    const state = await db.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(shardId).first<string>("status");
+    return { status: 200, body: { ok: true, quarantined_shards: state === "quarantined" ? [shardId] : [] } };
   }
 
   if ((kind === "eval_done" && payload.kind === "eval_milestone") ||
@@ -698,7 +730,7 @@ export async function completeLease(
          (NOT ?1 AND e.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
        WHERE e.id = ?3`,
     ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number }>();
-    if (!submission) return { status: 400, body: { error: "missing_artifact", kind: "report" } };
+    if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
     const stmts = [...timing, releasedNode, db.prepare(
       "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
@@ -758,14 +790,16 @@ export async function completeLease(
     if (run.current_round !== newRound - 1) {
       return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
-    const required: ArtifactKind[] = ["actor_model", "resume"];
-    if (lease.milestone !== null) required.push("milestone");
+    const required: ArtifactKind[] = ["actor_model"];
+    if (payload.upload_resume) required.push("resume");
     const up = await checkUploads(env, lease, required);
-    if ("error" in up) return { status: 400, body: up.error };
+    if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
-    const resumeArt = up.files.get("resume")!;
-    const msArt = up.files.get("milestone");
-    const metaArt = up.files.get("meta");
+    const resumeArt = up.files.get("resume");
+    const resumeHash = rep.resume_sha256;
+    if (typeof resumeHash !== "string" || !/^[0-9a-f]{64}$/.test(resumeHash) || (resumeArt && resumeArt.sha256 !== resumeHash)) {
+      return { status: 400, body: { error: "invalid_resume_sha256" } };
+    }
 
     const evalsAdded = Math.max(0, Math.floor(Number(rep.evals_added ?? 0)));
     const gamesAdded = Math.max(0, Math.floor(Number(rep.games_added ?? 0)));
@@ -788,17 +822,21 @@ export async function completeLease(
     const newTotalFlops = run.total_flops + flopsAdded;
     const nextRunStatus = run.target_rounds > 0 && newRound >= run.target_rounds ? "completed" : run.status;
 
-    const stmts = [up.commit, releasedNode, ...recordVerdicts(db, verdicts, offered, newRound, run.id)];
+    const credited = await db.prepare("SELECT id FROM selfplay_shards WHERE credited = 1 AND id IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(offered.map((s) => s.shard_id))).all<{ id: string }>();
+    const stmts = [up.commit, releasedNode, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(credited.results.map((r) => r.id))),
+      db.prepare("DELETE FROM node_resumes WHERE node_id = ? AND run_id = ?").bind(lease.node_id, run.id),
+      db.prepare("INSERT INTO node_resumes (node_id, run_id, sha256) VALUES (?, ?, ?)").bind(lease.node_id, run.id, resumeHash),
+    ];
     stmts.push(
       env.DB.prepare(
         `UPDATE training_runs
          SET current_round = ?, status = ?, worker_driver = COALESCE(worker_driver, ?),
              total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?,
              latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
-             latest_resume_key = ?, latest_resume_sha256 = ?, latest_resume_size = ?,
-             latest_meta_key = COALESCE(?, latest_meta_key),
-             latest_meta_sha256 = COALESCE(?, latest_meta_sha256),
-             latest_meta_size = COALESCE(?, latest_meta_size),
+             current_resume_sha256 = ?, latest_resume_key = COALESCE(?, latest_resume_key),
+             latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
+             latest_resume_round = COALESCE(?, latest_resume_round),
              updated_at = ?
          WHERE id = ?`,
       ).bind(
@@ -812,12 +850,8 @@ export async function completeLease(
         actorArt.object_key,
         actorArt.sha256,
         actorArt.size_bytes,
-        resumeArt.object_key,
-        resumeArt.sha256,
-        resumeArt.size_bytes,
-        metaArt?.object_key ?? null,
-        metaArt?.sha256 ?? null,
-        metaArt?.size_bytes ?? null,
+        resumeHash, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
+        resumeArt ? newRound : null,
         nowIso,
         run.id,
       ),
@@ -848,27 +882,18 @@ export async function completeLease(
       ).bind(wallSec, nowIso, identity.id),
     );
 
-    if (msArt) {
-      stmts.push(
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO eval_results (
-             run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size,
-             meta_key, meta_sha256, meta_size, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-        ).bind(
-          run.id,
-          newRound,
-          msArt.object_key,
-          msArt.sha256,
-          msArt.size_bytes,
-          metaArt?.object_key ?? null,
-          metaArt?.sha256 ?? null,
-          metaArt?.size_bytes ?? null,
-          nowIso,
-        ),
-      );
+    if (payload.is_milestone) {
+      stmts.push(db.prepare(
+        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+      ).bind(run.id, newRound, actorArt.object_key, actorArt.sha256, actorArt.size_bytes, nowIso));
     }
-
+    stmts.push(db.prepare(
+      `UPDATE uploads SET retired_at = ?1 WHERE run_id = ?2 AND status = 'committed' AND retired_at IS NULL AND
+       ((kind = 'actor_model' AND round <= ?3) OR (kind = 'resume' AND round < (
+         SELECT MIN(round) FROM (SELECT round FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed'
+                                 ORDER BY round DESC LIMIT 3))))`,
+    ).bind(nowIso, run.id, newRound - run.max_model_lag_rounds - 2));
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) });
   }
 

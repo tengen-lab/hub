@@ -85,9 +85,9 @@ export interface TrainingRunRow {
   latest_resume_key: string | null;
   latest_resume_sha256: string | null;
   latest_resume_size: number | null;
-  latest_meta_key: string | null;
-  latest_meta_sha256: string | null;
-  latest_meta_size: number | null;
+  epoch: number;
+  current_resume_sha256: string | null;
+  latest_resume_round: number;
   config_overrides_json: string;
   created_by: string | null;
   created_at: string;

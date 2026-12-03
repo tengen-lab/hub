@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTestEnv, upload } from "./helpers";
+import { createTestEnv, sha256, upload } from "./helpers";
 import worker from "../src/index";
 import { issueBlobDownloadUrl } from "../src/storage";
 
@@ -57,7 +57,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Bob trying to lease as learner gets 403
     const forbiddenLease = await ctx.request("/api/v1/tasks/lease", {
       key: bobKey,
-      body: { node_id: bobNode.node_id, roles: ["learner"], games: ["go9"] },
+      body: { node_id: bobNode.node_id, roles: ["learner"], local_resumes: [], games: ["go9"] },
     });
     expect(forbiddenLease.status).toBe(403);
 
@@ -192,7 +192,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Learner leases bootstrap round 0 -> 1
     const l1Resp = (await (await ctx.request("/api/v1/tasks/lease", {
       key: learnKey,
-      body: { node_id: learnerNodeId, roles: ["learner"], games: ["go9"] },
+      body: { node_id: learnerNodeId, roles: ["learner"], local_resumes: [], games: ["go9"] },
     })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
     expect(l1Resp.lease.payload.kind).toBe("learn_round");
     expect(l1Resp.lease.payload.from_round).toBe(0);
@@ -209,6 +209,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_id: learnerNodeId,
         report: {
           kind: "learn_done",
+          resume_sha256: await sha256("resume_r1"),
           from_round: 0,
           new_round: 1,
           evals_added: 640,
@@ -239,7 +240,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           node_id: actorNodeId,
           report: {
             kind: "self_play_done",
-            model_round: 1, model_rounds: [1],
+            epoch: 0, model_round: 1, model_rounds: [1],
             evals_spent: 320,
             games_count: 6,
             rows_count: 90,
@@ -259,14 +260,13 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Learner leases round 1 -> 2 (milestone_interval=2 -> is a milestone)
     const l2Resp = (await (await ctx.request("/api/v1/tasks/lease", {
       key: learnKey,
-      body: { node_id: learnerNodeId, roles: ["learner"], games: ["go9"] },
+      body: { node_id: learnerNodeId, roles: ["learner"], local_resumes: [], games: ["go9"] },
     })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
     expect(l2Resp.lease.payload.shards).toHaveLength(2);
     expect(l2Resp.lease.payload.is_milestone).toBe(true);
 
     await upload(ctx, learner, l2Resp.lease.lease_id, "actor_model", "actor_r2");
     await upload(ctx, learner, l2Resp.lease.lease_id, "resume", "resume_r2");
-    await upload(ctx, learner, l2Resp.lease.lease_id, "milestone", "ckpt_m2");
     const shardIds = l2Resp.lease.payload.shards.map((s: any) => s.shard_id);
 
     const comp2 = await ctx.request(`/api/v1/tasks/${l2Resp.lease.lease_id}/complete`, {
@@ -275,6 +275,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_id: learnerNodeId,
         report: {
           kind: "learn_done",
+          resume_sha256: await sha256("resume_r2"),
           from_round: 1,
           new_round: 2,
           evals_added: 640,

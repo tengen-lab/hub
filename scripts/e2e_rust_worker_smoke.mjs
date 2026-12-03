@@ -265,6 +265,10 @@ async function main() {
     assert.equal(runDetail.data.metrics.length, 2);
     assert.equal(runDetail.data.evals.length, 1);
     assert.equal(runDetail.data.evals[0].status, "completed");
+    assert.equal(runDetail.data.run.epoch, 0);
+    assert.equal(runDetail.data.run.latest_resume_round, 2);
+    assert.equal(runDetail.data.run.latest_resume_sha256, runDetail.data.run.current_resume_sha256);
+    assert.equal(runDetail.data.evals[0].checkpoint_key, runDetail.data.run.latest_actor_model_key);
     assert.ok(runDetail.data.evals[0].games_played > 0);
     assert.equal(runDetail.data.recent_shards.filter((s) => s.status === "consumed").length, 2);
 

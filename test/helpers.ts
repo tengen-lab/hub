@@ -89,6 +89,7 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
 export interface TestNode {
   key: string;
   nodeId: string;
+  resumes?: { run_id: string; sha256: string }[];
 }
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");

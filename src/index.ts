@@ -269,6 +269,7 @@ app.post("/api/v1/tasks/lease", async (c) => {
     games: string[];
     run_id?: string | null;
     driver?: string;
+    local_resumes?: { run_id: string; sha256: string }[];
   }>(c.req.raw);
   if (!body?.node_id || !Array.isArray(body?.roles)) return c.json({ error: "Invalid lease request" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;

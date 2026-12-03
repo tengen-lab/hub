@@ -3,27 +3,23 @@ import type { Identity } from "./auth";
 import { issueBlobUpload } from "./storage";
 import type { Env, WorkerRole } from "./types";
 
-export type ArtifactKind = "shard" | "report" | "actor_model" | "resume" | "milestone" | "meta";
+export type ArtifactKind = "shard" | "report" | "actor_model" | "resume";
 
 const MB = 1024 * 1024;
 const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: string; ext: string }> = {
-  shard: { role: "actor", maxBytes: 256 * MB, dir: "shards", ext: "npz" },
+  shard: { role: "actor", maxBytes: 256 * MB, dir: "shards", ext: "npz.zst" },
   report: { role: "evaluator", maxBytes: 20 * MB, dir: "evals", ext: "json" },
-  actor_model: { role: "learner", maxBytes: 1024 * MB, dir: "models", ext: "pt" },
+  actor_model: { role: "learner", maxBytes: 1024 * MB, dir: "models", ext: "pt.zst" },
   // 单次 PUT 的上限是 5 GiB
-  resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.gz" },
-  milestone: { role: "learner", maxBytes: 1024 * MB, dir: "milestones", ext: "pt" },
-  meta: { role: "learner", maxBytes: 20 * MB, dir: "milestones", ext: "json" },
+  resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.zst" },
 };
 /** 每个账号 24 小时内最多能领多少上传额度。学习节点每轮要传完整存档，给得多。 */
-const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 400 * 1024 * MB };
+const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 100 * 1024 * MB };
 export const MAX_ACTIVE_LEASES_PER_USER = 32;
 
 const HOUR = 3600_000;
 const ABANDONED_MS = 24 * HOUR;
-const SHARD_KEEP_MS = 7 * 24 * HOUR;
-/** 训练存档和对弈权重保留最近几轮；里程碑和评测报告长期保留。 */
-const KEEP_ROUNDS = 3;
+const SHARD_KEEP_MS = 3 * 24 * HOUR;
 
 export interface UploadRow {
   id: string;
@@ -43,10 +39,6 @@ export interface LeaseRef {
 const fail = (status: number, error: string, extra: Record<string, unknown> = {}) =>
   Response.json({ error, ...extra }, { status });
 
-/** 学习任务只有到里程碑轮次才收里程碑权重。 */
-const allowed = (kind: ArtifactKind, lease: LeaseRef) =>
-  KINDS[kind].role === lease.role && ((kind !== "milestone" && kind !== "meta") || lease.milestone !== null);
-
 export async function requestUpload(
   env: Env,
   origin: string,
@@ -55,16 +47,17 @@ export async function requestUpload(
   body: { node_id?: unknown; kind?: unknown; size_bytes?: unknown; sha256?: unknown },
 ): Promise<Response> {
   const lease = await env.DB.prepare(
-    `SELECT id, run_id, role, model_round, milestone, status, json_extract(payload_json, '$.kind') AS task_kind FROM task_leases
+    `SELECT id, run_id, role, model_round, milestone, status, json_extract(payload_json, '$.kind') AS task_kind, json_extract(payload_json, '$.upload_resume') AS upload_resume FROM task_leases
      WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, String(body.node_id ?? ""), identity.id)
-    .first<LeaseRef & { status: string; task_kind: string }>();
+    .first<LeaseRef & { status: string; task_kind: string; upload_resume: number | null }>();
   if (!lease) return fail(404, "lease_not_found");
   if (lease.status !== "leased") return fail(409, `lease_not_active_${lease.status}`);
 
   const kind = body.kind as ArtifactKind;
-  if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || !allowed(kind, lease) || lease.task_kind === "verify_eval") {
+  if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || KINDS[kind].role !== lease.role || lease.task_kind === "verify_eval" ||
+      (kind === "resume" && !lease.upload_resume)) {
     return fail(400, "artifact_kind_not_expected");
   }
   const size = body.size_bytes;
@@ -74,49 +67,40 @@ export async function requestUpload(
   const sha256 = String(body.sha256 ?? "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(sha256)) return fail(400, "invalid_sha256");
 
-  const now = Date.now();
-  const used = await env.DB.prepare(
-    `SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM uploads
-     WHERE user_id = ? AND created_at > ? AND NOT (lease_id = ? AND kind = ?)`,
-  )
-    .bind(identity.id, new Date(now - 24 * HOUR).toISOString(), lease.id, kind)
-    .first<{ bytes: number }>();
+  const now = new Date().toISOString();
+  const db = env.DB;
   const learner = identity.profile.role === "admin" || identity.profile.can_learn === 1;
   const quota = learner ? DAILY_BYTES.learner : DAILY_BYTES.contributor;
-  if ((used?.bytes ?? 0) + size > quota) return fail(429, "daily_upload_quota_exceeded", { quota_bytes: quota });
-
   const round = lease.milestone ?? lease.model_round ?? 0;
-  const key = `runs/${lease.run_id}/${dir}/r${round}_${lease.id}.${ext}`;
-  const old = await env.DB.prepare(`SELECT sha256, size_bytes FROM uploads WHERE lease_id = ? AND kind = ?`)
-    .bind(lease.id, kind)
-    .first<{ sha256: string; size_bytes: number }>();
-  // 链接只允许写入不存在的文件；内容变了就先删掉上一次传的
-  if (old && (old.sha256 !== sha256 || old.size_bytes !== size)) {
-    if (kind === "report") return fail(409, "report_already_registered");
-    await env.ARTIFACT_BUCKET.delete(key);
+  const uploadId = `up_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const key = `runs/${lease.run_id}/${dir}/r${round}_${lease.id}_${sha256.slice(0, 16)}_${uploadId}.${ext}`;
+  let objectKey: string;
+  try {
+    const [, registered] = await db.batch<{ object_key: string }>([
+      db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status = 'issued'")
+        .bind(lease.id, kind, sha256),
+      db.prepare(
+        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, object_key, sha256, size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (lease_id, kind, sha256) DO UPDATE SET status = 'issued'
+         RETURNING object_key`,
+      ).bind(uploadId, lease.id, lease.run_id, identity.id, kind, round, key, sha256, size, now),
+      db.prepare(
+        `INSERT INTO upload_grants (upload_id, user_id, size_bytes, created_at)
+         SELECT id, user_id, size_bytes, ?1 FROM uploads WHERE lease_id = ?2 AND kind = ?3 AND status = 'issued'`,
+      ).bind(now, lease.id, kind),
+    ]);
+    objectKey = registered.results[0].object_key;
+  } catch (err) {
+    const message = String(err);
+    if (message.includes("daily_upload_quota_exceeded")) return fail(429, "daily_upload_quota_exceeded", { quota_bytes: quota });
+    if (message.includes("too_many_upload_versions")) return fail(429, "too_many_upload_versions");
+    for (const conflict of ["conflicting_upload_size", "lease_not_active"]) {
+      if (message.includes(conflict)) return fail(409, conflict);
+    }
+    throw err;
   }
-  const grant = await env.DB.prepare(
-    `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, object_key, sha256, size_bytes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (lease_id, kind) DO UPDATE SET sha256 = excluded.sha256, size_bytes = excluded.size_bytes
-       WHERE uploads.status = 'issued' AND (uploads.kind <> 'report' OR
-         (uploads.sha256 = excluded.sha256 AND uploads.size_bytes = excluded.size_bytes))`,
-  )
-    .bind(
-      `up_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
-      lease.id,
-      lease.run_id,
-      identity.id,
-      kind,
-      round,
-      key,
-      sha256,
-      size,
-      new Date(now).toISOString(),
-    )
-    .run();
-  if (!grant.meta.changes) return fail(409, "artifact_already_registered");
-  return Response.json(await issueBlobUpload(env, origin, { key, size, sha256 }), { status: 201 });
+  return Response.json(await issueBlobUpload(env, origin, { key: objectKey, size, sha256 }), { status: 201 });
 }
 
 /**
@@ -145,33 +129,69 @@ export async function checkUploads(
   }
   return {
     files,
-    commit: env.DB.prepare(`UPDATE uploads SET status = 'committed' WHERE lease_id = ? AND status = 'issued'`).bind(
-      lease.id,
-    ),
+    commit: env.DB.prepare("UPDATE uploads SET status = 'committed' WHERE id IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(results.map((r) => r.id))),
   };
 }
 
-/** 定时清理：没交成的文件、用过的棋谱、旧的存档和对弈权重。每次处理一批，剩下的下一小时继续。 */
+/** Claim objects in D1 before removing them from R2. A retry finishes any interrupted deletion. */
 export async function sweepArtifacts(env: Env, now = Date.now()): Promise<number> {
   const before = (ms: number) => new Date(now - ms).toISOString();
-  const { results } = await env.DB.prepare(
-    `SELECT u.id, u.object_key FROM uploads u
-     JOIN training_runs r ON r.id = u.run_id
-     LEFT JOIN task_leases l ON l.id = u.lease_id
-     LEFT JOIN selfplay_shards s ON s.object_key = u.object_key
-     WHERE (u.status = 'issued' AND u.created_at < ?1 AND COALESCE(l.status, '') <> 'leased')
-        OR (u.status = 'committed' AND u.kind = 'shard' AND u.created_at < ?2 AND s.status IN ('consumed', 'quarantined'))
-        OR (u.status = 'committed' AND u.kind IN ('resume', 'actor_model') AND u.created_at < ?1
-            AND u.round <= r.current_round - ?3
-            AND (u.kind = 'resume' OR u.round < r.current_round - r.max_model_lag_rounds)
-            AND u.object_key IS NOT r.latest_resume_key AND u.object_key IS NOT r.latest_actor_model_key)
-     LIMIT 500`,
-  )
-    .bind(before(ABANDONED_MS), before(SHARD_KEEP_MS), KEEP_ROUNDS)
-    .all<{ id: string; object_key: string }>();
-  if (!results.length) return 0;
-  await env.ARTIFACT_BUCKET.delete(results.map((u) => u.object_key));
-  const mark = env.DB.prepare(`UPDATE uploads SET status = 'deleted' WHERE id = ?`);
-  await env.DB.batch(results.map((u) => mark.bind(u.id)));
-  return results.length;
+  let removed = 0;
+  for (;;) {
+    const { results } = await env.DB.prepare(
+      `WITH milestones AS (
+        SELECT e.run_id, e.milestone, e.checkpoint_key, e.created_at,
+          row_number() OVER (PARTITION BY e.run_id ORDER BY e.milestone) AS ordinal,
+          max(e.milestone) OVER (PARTITION BY e.run_id) AS latest
+        FROM eval_results e WHERE e.attempt = 1
+      ), rated AS (
+        SELECT e.run_id, e.milestone, row_number() OVER (PARTITION BY e.run_id ORDER BY
+          avg(m.value->>'$.score') DESC, e.milestone DESC) AS rank
+        FROM eval_results e, json_each(e.matches_json) m WHERE e.status = 'completed' AND m.value->>'$.kind' = 'external'
+        GROUP BY e.run_id, e.milestone
+      ), keep_milestones AS (
+        SELECT m.checkpoint_key FROM milestones m LEFT JOIN rated t ON t.run_id = m.run_id AND t.milestone = m.milestone
+        WHERE m.created_at >= ?4 OR m.ordinal % 8 = 0 OR m.milestone = m.latest OR t.rank <= 3
+        UNION ALL SELECT checkpoint_key FROM eval_results WHERE status IN ('pending', 'running', 'awaiting_verification', 'verifying', 'disputed')
+      )
+      UPDATE uploads SET deleting = 1 WHERE id IN (
+        SELECT u.id FROM uploads u JOIN training_runs r ON r.id = u.run_id
+        LEFT JOIN task_leases l ON l.id = u.lease_id LEFT JOIN selfplay_shards s ON s.object_key = u.object_key
+        WHERE u.status <> 'deleted' AND (u.deleting = 1 OR
+          (u.status IN ('issued','superseded') AND u.created_at < ?1 AND COALESCE(l.status, '') <> 'leased'
+             AND NOT EXISTS (SELECT 1 FROM upload_grants g WHERE g.upload_id = u.id AND g.created_at >= ?1)) OR
+          (u.status = 'committed' AND (
+            (u.kind = 'shard' AND s.settled_at < ?2 AND (s.status = 'quarantined' OR
+               (s.status = 'consumed' AND s.consumed_in_round <= r.latest_resume_round))
+               AND NOT EXISTS (SELECT 1 FROM task_leases t, json_each(t.payload_json, '$.shards') j
+                 WHERE t.run_id = r.id AND t.status = 'leased' AND j.value->>'$.shard_id' = s.id))
+            OR (u.kind = 'resume' AND u.retired_at < ?3 AND u.object_key IS NOT r.latest_resume_key
+               AND NOT EXISTS (SELECT 1 FROM task_leases t WHERE t.run_id = r.id AND t.status = 'leased'
+                 AND json_extract(t.payload_json, '$.resume_download.sha256') = u.sha256))
+            OR (u.kind = 'actor_model' AND u.retired_at < ?3 AND u.object_key IS NOT r.latest_actor_model_key
+               AND (u.invalidated OR (u.round <= r.current_round - r.max_model_lag_rounds - 2 AND u.round <> r.latest_resume_round))
+               AND NOT EXISTS (SELECT 1 FROM keep_milestones k WHERE k.checkpoint_key = u.object_key)
+               AND (u.invalidated OR NOT EXISTS (
+                 SELECT 1 FROM selfplay_shards sh, json_each(sh.model_rounds) m WHERE sh.run_id = r.id
+                   AND (sh.status = 'pending' OR (sh.status = 'consumed' AND sh.consumed_in_round > r.latest_resume_round))
+                   AND m.value = u.round))
+               AND NOT EXISTS (SELECT 1 FROM task_leases t WHERE t.run_id = r.id AND t.status = 'leased' AND
+                 (json_extract(t.payload_json, '$.model_download.sha256') = u.sha256 OR EXISTS
+                   (SELECT 1 FROM json_each(t.payload_json, '$.verify_models') m WHERE m.value->>'$.sha256' = u.sha256))))
+          ))) LIMIT 500
+      ) RETURNING id, object_key`,
+    ).bind(before(ABANDONED_MS), before(SHARD_KEEP_MS), before(2 * HOUR), before(30 * 24 * HOUR))
+      .all<{ id: string; object_key: string }>();
+    if (!results.length) return removed;
+    const ids = JSON.stringify(results.map((u) => u.id));
+    await env.DB.prepare(
+      `UPDATE eval_results SET checkpoint_key = NULL WHERE checkpoint_key IN
+       (SELECT object_key FROM uploads WHERE id IN (SELECT value FROM json_each(?)))`,
+    ).bind(ids).run();
+    await env.ARTIFACT_BUCKET.delete(results.map((u) => u.object_key));
+    await env.DB.prepare("UPDATE uploads SET status = 'deleted', deleting = 0 WHERE id IN (SELECT value FROM json_each(?))")
+      .bind(ids).run();
+    removed += results.length;
+  }
 }

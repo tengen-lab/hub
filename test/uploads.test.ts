@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { sweepArtifacts } from "../src/uploads";
-import { createTestEnv, putBlob, requestUpload, type TestNode, upload } from "./helpers";
+import { sha256, putBlob, requestUpload, type TestNode, upload } from "./helpers";
 
 import { setup, lease, complete, verdict, prepareRound, learnRound, playShard, type Ctx } from "./training";
 
@@ -50,17 +50,17 @@ describe("open-ended runs", () => {
     const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?")
       .bind(foreign.lease_id).first<string>("id");
     for (const bad of [[verdict(foreignId!, { outcome: "inconsistent" })], [], [verdict(other!.id), verdict(other!.id)]]) {
-      const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", shard_verdicts: bad });
+      const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", resume_sha256: current.resumeHash, shard_verdicts: bad });
       expect(rejected.status).toBe(400);
     }
     expect((await complete(ctx, learner, current.lease_id, {
-      kind: "learn_done", shard_verdicts: [verdict(other!.id, { outcome: "deferred" })],
+      kind: "learn_done", resume_sha256: current.resumeHash, shard_verdicts: [verdict(other!.id, { outcome: "deferred" })],
     })).status).toBe(200);
     const row = await ctx.env.DB.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(other!.id).first();
     expect(row).toEqual({ status: "pending" });
 
     const late = (await lease(ctx, learner, "learner"))!;
-    for (const kind of ["actor_model", "resume"]) await upload(ctx, learner, late.lease_id, kind, kind);
+    await prepareRound(ctx, learner, late);
     await ctx.env.DB.prepare("UPDATE training_runs SET current_round = 9 WHERE id = ?").bind(run.id).run();
     const res = await complete(ctx, learner, late.lease_id, { kind: "learn_done" });
     expect(res.status).toBe(409);
@@ -100,7 +100,7 @@ describe("artifact uploads", () => {
     expect((await putBlob(ctx, grant, "WEIGHTS")).status).toBe(400);
     expect((await putBlob(ctx, grant, "weights")).status).toBe(200);
     expect((await putBlob(ctx, grant, "weights")).status).toBe(412);
-    // 内容变了要重新领链接，旧文件先删掉
+    // A different digest gets its own object; the original is immutable.
     await upload(ctx, learner, l.lease_id, "actor_model", "weights-v2");
   });
 
@@ -110,7 +110,7 @@ describe("artifact uploads", () => {
     const done = async () => {
       const res = await complete(ctx, learner, l.lease_id, {
         kind: "learn_done",
-        shard_verdicts: [],
+        shard_verdicts: [], resume_sha256: await sha256("resume"),
         actor_model: { object_key: "runs/other/model.pt", sha256: "x", size_bytes: 1 },
       });
       return [res.status, await res.json()];
@@ -129,14 +129,10 @@ describe("artifact uploads", () => {
   it("caps daily upload volume per account", async () => {
     const { ctx, learner } = await setup();
     const l = (await lease(ctx, learner, "learner"))!;
-    await ctx.env.DB.prepare(
-      `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, object_key, sha256, size_bytes, created_at)
-       SELECT 'big', 'old_lease', run_id, user_id, 'resume', 1, 'k', 'x', ?, ? FROM task_leases WHERE id = ?`,
-    )
-      .bind(400 * 1024 ** 3, new Date().toISOString(), l.lease_id)
-      .run();
+    await upload(ctx, learner, l.lease_id, "resume", "seed");
+    await ctx.env.DB.prepare("UPDATE upload_grants SET size_bytes = ?").bind(100 * 1024 ** 3).run();
     expect((await requestUpload(ctx, learner, l.lease_id, "actor_model", "a")).status).toBe(429);
-    await ctx.env.DB.prepare("UPDATE uploads SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = 'big'").run();
+    await ctx.env.DB.prepare("UPDATE upload_grants SET created_at = '2020-01-01T00:00:00.000Z'").run();
     expect((await requestUpload(ctx, learner, l.lease_id, "actor_model", "a")).status).toBe(201);
   });
 
@@ -161,14 +157,13 @@ describe("artifact uploads", () => {
       ).results;
     await sweepArtifacts(ctx.env, Date.now() + 2 * day);
     expect(await rows()).toEqual([
-      { kind: "actor_model", rounds: "2,3,4,5,6" },
-      { kind: "milestone", rounds: "2,4,6" },
-      { kind: "resume", rounds: "4,5,6" },
+      { kind: "actor_model", rounds: "1,2,3,4,5,6" },
+      { kind: "resume", rounds: "2,4,6" },
       { kind: "shard", rounds: "1,2,3,4,5" },
     ]);
     await worker.scheduled({} as ScheduledController, ctx.env);
     await sweepArtifacts(ctx.env, Date.now() + 8 * day);
-    expect((await rows()).map((r) => r.kind)).toEqual(["actor_model", "milestone", "resume"]);
-    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(11);
+    expect((await rows()).map((r) => r.kind)).toEqual(["actor_model", "resume"]);
+    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(9);
   });
 });

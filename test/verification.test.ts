@@ -8,7 +8,7 @@ const overview = async (ctx: Ctx) => await (await ctx.request("/api/v1/dashboard
 const detail = async (ctx: Ctx, run: string) => await (await ctx.request(`/api/v1/runs/${run}`)).json() as any;
 const adminState = async (ctx: Ctx, cookie: string) => await (await ctx.request("/api/v1/admin/state", { cookie })).json() as any;
 const results = (ctx: Ctx, n: TestNode, l: Lease, overrides = {}) => complete(ctx, n, l.lease_id, {
-  kind: "learn_done", shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id, overrides)),
+  kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id, overrides)),
 });
 const verify = (ctx: Ctx, n: TestNode, l: Lease, ok = true) => complete(ctx, n, l.lease_id, {
   kind: "verify_eval_done", ok, milestone: l.payload.milestone, reason: ok ? null : "第 3 盘重放结果不一致", wall_sec: 1,
@@ -46,9 +46,9 @@ describe("verified self-play", () => {
     const a = (await lease(ctx, actor, "actor"))!;
     await upload(ctx, actor, a.lease_id, "shard", "modified shard");
     for (const rounds of [undefined, [3, 2], [2, 2], [-1], [1.5]]) {
-      expect((await complete(ctx, actor, a.lease_id, { kind: "self_play_done", model_rounds: rounds })).status).toBe(400);
+      expect((await complete(ctx, actor, a.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: rounds })).status).toBe(400);
     }
-    const done = () => complete(ctx, actor, a.lease_id, { kind: "self_play_done", model_rounds: [1, 2, 3], evals_spent: 100 });
+    const done = () => complete(ctx, actor, a.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: [1, 2, 3], evals_spent: 100 });
     expect((await Promise.all([done(), done()])).filter((r) => r.ok)).toHaveLength(1);
     await ctx.env.DB.prepare("UPDATE training_runs SET evals_per_shard = 900 WHERE id = ?").bind(run.id).run();
     const l = (await lease(ctx, learner, "learner"))!;
@@ -132,9 +132,9 @@ describe("verified self-play", () => {
         draws: 10, second_wins: sh.node_id === actor.nodeId ? 20 : 60 }] }));
     for (const change of [{ rule: "missing" }, { model_round: 9 }, { draws: 400 }]) {
       const broken = structuredClone(all); Object.assign(broken[0].outcomes[0], change);
-      expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", shard_verdicts: broken })).status).toBe(400);
+      expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: broken })).status).toBe(400);
     }
-    const submit = () => complete(ctx, learner, l.lease_id, { kind: "learn_done", shard_verdicts: all });
+    const submit = () => complete(ctx, learner, l.lease_id, { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: all });
     expect((await Promise.all([submit(), submit()])).filter((r) => r.ok)).toHaveLength(1);
     expect(await ctx.env.DB.prepare("SELECT SUM(first_wins + draws + second_wins) AS games FROM node_outcomes").first("games")).toBe(200);
     await compareNodes(ctx.env.DB);

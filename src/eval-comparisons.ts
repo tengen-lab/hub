@@ -23,8 +23,8 @@ export function compareEvaluations(original: EvalMatch[], repeat: EvalMatch[]) {
 export function scheduleRepeat(db: D1Database, id: number, engine: string, game: string, now: string) {
   return db.prepare(
     `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size,
-       meta_key, meta_sha256, meta_size, attempt, status, created_at)
-     SELECT run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, meta_key, meta_sha256, meta_size, 2, 'pending', ?1
+       attempt, status, created_at)
+     SELECT run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, 2, 'pending', ?1
      FROM eval_results e WHERE e.id = ?2 AND EXISTS (
        SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id, service_settings s
        WHERE n.id <> e.node_id AND n.status IN ('online', 'idle') AND n.last_seen_at >= ?3

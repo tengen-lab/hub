@@ -130,9 +130,13 @@ export async function issueBlobDownloadUrl(env: Env, origin: string, objectKey: 
   return `${origin}/api/v1/blobs/${encodePathSegments(objectKey)}?op=get&exp=${exp}&sig=${sig}`;
 }
 
+function checksumHeader(hex: string) {
+  return btoa(String.fromCharCode(...(hex.match(/../g) ?? []).map((pair) => parseInt(pair, 16))));
+}
+
 /** 上传链接。客户端要原样带上 headers；已经有这个文件时返回 412，说明上一次其实传成了。 */
 export async function issueBlobUpload(env: Env, origin: string, { key, size, sha256 }: BlobUpload) {
-  const headers = { "content-length": String(size), "if-none-match": "*" };
+  const headers = { "content-length": String(size), "if-none-match": "*", "x-amz-checksum-sha256": checksumHeader(sha256) };
   if (hasDirectR2Presign(env)) {
     return { url: await presignR2S3Url(env, "PUT", key, UPLOAD_TTL_SEC, headers), headers, expires_in: UPLOAD_TTL_SEC };
   }
@@ -160,6 +164,9 @@ export async function handleBlob(env: Env, request: Request): Promise<Response> 
   if (request.method === "PUT" && q("op") === "put") {
     if (!(await valid(["put", q("exp"), q("size"), q("sha256")]))) {
       return Response.json({ error: "Invalid or expired upload signature" }, { status: 403 });
+    }
+    if (request.headers.get("x-amz-checksum-sha256") !== checksumHeader(q("sha256")) || request.headers.get("if-none-match") !== "*") {
+      return Response.json({ error: "Upload headers do not match the signature" }, { status: 403 });
     }
     if (request.headers.get("content-length") !== q("size") || !request.body) {
       return Response.json({ error: "Content-Length does not match the signed size" }, { status: 403 });
