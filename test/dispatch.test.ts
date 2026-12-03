@@ -5,6 +5,57 @@ import { upload, type TestNode } from "./helpers";
 const take = async (ctx: Ctx, node: TestNode, roles = ["learner","evaluator","actor"]) =>
   (await (await ctx.request("/api/v1/tasks/lease", { key: node.key, body: { node_id: node.nodeId, roles, live_sessions: node.sessions ?? [], games: ["go9"], driver: "pytorch" } })).json()) as any;
 
+it("skips excluded runs for this poll only after an unsupported network failure", async () => {
+  const { ctx, learner, admin, run } = await setup({ priority: 100 });
+  const created = await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { game: "go9", arm: "mini", priority: 1 } });
+  const other = (await created.json() as any).run.id;
+  const poll = async (exclude_runs: string[], run_id?: string) => {
+    const res = await ctx.request("/api/v1/tasks/lease", { key: learner.key, body: {
+      node_id: learner.nodeId, roles: ["learner"], games: [], live_sessions: [], exclude_runs, run_id,
+    } });
+    expect(res.status).toBe(200);
+    return await res.json() as any;
+  };
+  const first = (await poll([])).lease;
+  expect(first.run_id).toBe(run.id);
+  const reason = "unsupported_network: example network";
+  const failed = await ctx.request(`/api/v1/tasks/${first.lease_id}/fail`, {
+    key: learner.key, body: { node_id: learner.nodeId, error: reason },
+  });
+  expect(failed.ok).toBe(true);
+  expect(await ctx.env.DB.prepare("SELECT status,error_text FROM task_leases WHERE id=?").bind(first.lease_id).first())
+    .toEqual({ status: "failed", error_text: reason });
+  expect((await poll([run.id, ...Array(99).fill("unknown")])).lease.run_id).toBe(other);
+  expect(await poll([run.id], run.id)).toMatchObject({ lease: null, reason: "waiting_for_work" });
+  expect(await poll([run.id, other])).toMatchObject({ lease: null, reason: "waiting_for_work" });
+  const node = await ctx.env.DB.prepare("SELECT verification_reason,self_check_failure,dispatch_json FROM worker_nodes WHERE id=?")
+    .bind(learner.nodeId).first<{verification_reason:string|null; self_check_failure:string|null; dispatch_json:string}>();
+  expect(node).toMatchObject({ verification_reason: null, self_check_failure: null });
+  expect(JSON.parse(node!.dispatch_json)).not.toHaveProperty("exclude_runs");
+  expect((await take(ctx, learner, ["learner"])).lease.run_id).toBe(run.id);
+});
+
+it("validates exclusions before reclaiming a lease or completing its work", async () => {
+  const { ctx, learner, run } = await setup();
+  const job = (await take(ctx, learner, ["learner"])).lease;
+  await prepareRound(ctx, learner, job);
+  const next = { node_id: learner.nodeId, roles: ["actor"], games: [] };
+  const report = { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: job.sessionId, shard_verdicts: [] };
+  const submit = (exclude_runs: unknown) => ctx.request(`/api/v1/tasks/${job.lease_id}/complete`, {
+    key: learner.key, body: { node_id: learner.nodeId, report, next: { ...next, exclude_runs } },
+  });
+  for (const excluded of [null, run.id, {}, [run.id, 5], Array(101).fill(run.id)]) {
+    expect((await ctx.request("/api/v1/tasks/lease", { key: learner.key, body: { ...next, exclude_runs: excluded } })).status).toBe(400);
+    expect((await submit(excluded)).status).toBe(400);
+  }
+  expect(await ctx.env.DB.prepare("SELECT status FROM task_leases WHERE id=?").bind(job.lease_id).first("status")).toBe("leased");
+  const result = await submit(Array(100).fill(run.id));
+  expect(result.status).toBe(200);
+  const { next: idle } = await result.json() as any;
+  expect(idle).toMatchObject({ lease: null, reason: "waiting_for_work", retry_after_sec: expect.any(Number) });
+  expect(await (await submit([])).json()).toMatchObject({ ok: true, next: idle });
+});
+
 it("lets one node play, learn from memory, and evaluate without choosing a role", async () => {
   const { ctx, node } = await setup({ milestone_interval: 3, target_rounds: 3 });
   const solo = await node("solo", ["actor","evaluator","learner"], ["katago"]);

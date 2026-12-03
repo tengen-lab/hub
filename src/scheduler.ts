@@ -152,6 +152,7 @@ export interface LeaseRequest {
   roles: WorkerRole[];
   games: string[];
   run_id?: string | null;
+  exclude_runs?: string[];
   driver?: string;
   live_sessions?: LiveSession[];
 }
@@ -329,6 +330,7 @@ export async function leaseNextTask(
 
   const wantedGames = new Set(body.games.filter(Boolean));
   const wantedRoles = new Set(body.roles);
+  const excludedRuns = new Set(body.exclude_runs);
   const smoke = body.driver === SMOKE_DRIVER;
   const driver = smoke ? SMOKE_DRIVER : "pytorch";
   const engines = capabilities.external_engines;
@@ -340,7 +342,7 @@ export async function leaseNextTask(
 
   const candidates = [];
   for (let run of runs) {
-    if ((body.run_id && run.id !== body.run_id) || (wantedGames.size && !wantedGames.has(run.game)) ||
+    if (excludedRuns.has(run.id) || (body.run_id && run.id !== body.run_id) || (wantedGames.size && !wantedGames.has(run.game)) ||
         (Array.isArray(capabilities.supported_games) && capabilities.supported_games.length && !capabilities.supported_games.includes(run.game)) ||
         (smoke && run.arm !== SMOKE_ARM) || (run.worker_driver && run.worker_driver !== driver)) continue;
     const hasLocal = run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
@@ -698,7 +700,7 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
   response: Record<string, unknown>, timings: string | null, selfCheck: number | null, next?: LeaseRequest | null, error?: string) {
   // A retry may arrive after completion commits but before its requested next task is dispatched.
   const receipt = next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
-    driver: next.driver, run_id: next.run_id, live_sessions: next.live_sessions } } : {};
+    driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions } } : {};
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([

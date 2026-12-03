@@ -135,6 +135,31 @@ it("finishes an interrupted handoff once and ignores old completion retries afte
   expect(await ctx.env.DB.prepare("SELECT id FROM task_leases WHERE status='leased'").all()).toMatchObject({results:[{id:replacement.lease_id}]});
 });
 
+it("restores the original run exclusions when a completion is retried before next was dispatched", async () => {
+  const { ctx, learner, run, admin } = await setup({ priority: 100 });
+  const bootstrap = (await lease(ctx, learner, "learner"))!;
+  await prepareRound(ctx, learner, bootstrap);
+  const created = await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { game: "go9", arm: "mini", priority: 200 } });
+  const excluded = (await created.json() as any).run.id;
+  const body = {
+    node_id: learner.nodeId, report: learnReport(bootstrap),
+    next: { node_id: learner.nodeId, roles: ["learner" as const, "actor" as const], games: [], live_sessions: learner.sessions, exclude_runs: [excluded] },
+  };
+  const identity = await authenticate(new Request(ORIGIN, { headers: { authorization: `Bearer ${learner.key}` } }),
+    ctx.env, await createAuth(ctx.env));
+  expect((await completeLease(ctx.env, identity!, bootstrap.lease_id, body)).status).toBe(200);
+  const retry = async (exclude_runs: string[]) => {
+    const result = await ctx.request(`/api/v1/tasks/${bootstrap.lease_id}/complete`, {
+      key: learner.key, body: { ...body, next: { ...body.next, exclude_runs } },
+    });
+    expect(result.status).toBe(200);
+    return (await result.json() as any).next;
+  };
+  const resumed = await retry([run.id]);
+  expect(resumed.lease).toMatchObject({ run_id: run.id, payload: { kind: "self_play_batch" } });
+  expect(await retry([])).toEqual(resumed);
+});
+
 it.each(["poll", "complete with next"])("reclaims all grants left by an older worker on %s", async mode => {
   const { ctx, learner, actor } = await setup({ samples_per_round:65536 });
   await learnRound(ctx, learner);

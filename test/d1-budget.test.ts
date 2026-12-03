@@ -43,13 +43,18 @@ it.each([2, 32])("bounds learning dispatch with a milestone every %i rounds", as
 });
 
 it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggybacked next lease",async(count)=>{
-  const {ctx,learner,actor}=await setup({samples_per_round:65536,milestone_interval:1000});
+  const {ctx,learner,actor,run}=await setup({samples_per_round:65536,milestone_interval:1000});
   const raw=ctx.env.DB, m=meter(raw);ctx.env.DB=m.db;
   await learnRound(ctx,learner);
   await lease(ctx,learner,"learner");
   const idle=await m.measure("idle",()=>lease(ctx,learner,"learner"));
   expect(idle.written).toBe(0);
   expect(idle.read).toBeLessThanOrEqual(26);
+  const excluded = await m.measure("idle with excluded run", () => ctx.request("/api/v1/tasks/lease", {
+    key: learner.key, body: {node_id: learner.nodeId, roles:["learner"], games:[], live_sessions:learner.sessions, exclude_runs:[run.id]},
+  }));
+  expect(await excluded.result.json()).toMatchObject({lease:null, reason:"waiting_for_work"});
+  expect(excluded.written).toBe(0);
   await raw.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01' WHERE id=?").bind(learner.nodeId).run();
   const touch=await m.measure("idle contact",()=>lease(ctx,learner,"learner"));expect(touch.written).toBe(1);
   expect(touch.read).toBeLessThanOrEqual(26);
@@ -65,7 +70,7 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
     await upload(ctx,actor,l,"shard","moves");
     const r=await ctx.request(`/api/v1/tasks/${l}/complete`,{key:actor.key,body:{node_id:actor.nodeId,timings:{total:90,run:84,upload:1,wait_before:2,gpu_util_pct:90},report:{
       kind:"self_play_done",rows_count:rows,epoch:0,model_rounds:[1],games_count:2,evals_spent:rows*32,wall_sec:10},
-      next:{node_id:actor.nodeId,roles:["actor"],games:[],live_sessions:[]}}});
+      next:{node_id:actor.nodeId,roles:["actor"],games:[],live_sessions:[],exclude_runs:["another-run"]}}});
     expect(r.status).toBe(200);return (await r.json() as any).next.lease;
   }
   const shard=await m.measure("shard (2 control requests)",()=>play(first.lease_id));

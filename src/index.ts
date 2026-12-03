@@ -304,9 +304,14 @@ app.post("/api/v1/tasks/import",async c=>{
   return Response.json(result.body,{status:result.status});
 });
 
+function validExcludedRuns(value: unknown) {
+  return value === undefined || (Array.isArray(value) && value.length <= 100 && value.every(id => typeof id === "string"));
+}
+
 app.post("/api/v1/tasks/lease", async (c) => {
   const body = await readJson<LeaseRequest>(c.req.raw);
   if (!body?.node_id || !Array.isArray(body.roles) || !Array.isArray(body.games)) return c.json({ error: "Invalid lease request" }, 400);
+  if (!validExcludedRuns(body.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;
   const res = await leaseNextTask(c.env, origin, c.get("identity"), body, null, c.get("leaseReceivedAt"));
   const lease=res.body.lease as {lease_id?:string}|null;
@@ -341,6 +346,7 @@ app.post("/api/v1/tasks/:id/complete", async (c) => {
   if (body.next && (body.next.node_id !== body.node_id || !Array.isArray(body.next.roles) || !Array.isArray(body.next.games))) {
     return c.json({ error: "invalid_next_request" }, 400);
   }
+  if (!validExcludedRuns(body.next?.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
   const identity = c.get("identity");
   const res = await completeLease(c.env, identity, c.req.param("id"), body);
   let requested = body.next;
