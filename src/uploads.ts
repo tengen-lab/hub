@@ -15,7 +15,7 @@ const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: str
 };
 /** 每个账号 24 小时内最多能领多少上传额度。学习节点每轮要传完整存档，给得多。 */
 const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 100 * 1024 * MB };
-export const MAX_ACTIVE_LEASES_PER_USER = 32;
+export const MAX_ACTIVE_LEASES_PER_USER = 1024;
 
 const HOUR = 3600_000;
 const ABANDONED_MS = 24 * HOUR;
