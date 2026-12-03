@@ -585,6 +585,34 @@ const LEASE_END: Record<string, string> = {
   leased: "进行中",
 };
 
+const roundStages = [
+  ["wait","等棋谱","s1"],["verify","校验","s2"],["train","学习","train"],["transfer","压缩传输","transfer"],["other","其他","other"],
+] as const;
+function RoundTiming({metrics}:{metrics:RoundMetric[]}) {
+  const points=metrics.filter(m=>m.telemetry?.phases);
+  const machines=new Map<string,NonNullable<RoundMetric["telemetry"]>["machines"][number]>();
+  for(const m of metrics) for(const n of m.telemetry?.machines??[]) machines.set(n.node_id+n.role,n);
+  const waits:Record<string,string>={waiting_for_work:"等待任务",enough_workers:"算力已够",no_active_runs:"没有训练线",too_many_active_leases:"租约已满"};
+  if(!points.length && !machines.size)return null;
+  const bases=points.map(()=>0);
+  return <>
+    {points.length>0 && <Panel id="round-timings" title="每轮用时" spec={{
+      label:"每轮用时",empty:"暂无用时记录",xFmt:int,yFmt:v=>duration(v),xInt:true,yMin:0,
+      series:roundStages.map(([k,,cls])=>({cls,bars:true,points:points.map((m,i)=>{
+        const value=m.telemetry!.phases![k],base=bases[i];bases[i]+=value??0;
+        return {x:m.round,base,y:value===null?null:bases[i]};
+      })})),tipTitle:x=>`第 ${x} 轮`,tip:x=>roundStages.map(([k,name,cls])=>{
+        const v=points.find(m=>m.round===x)!.telemetry!.phases![k];return {cls,name,value:v===null?"—":duration(v)};
+      }),
+    }}/>}
+    {machines.size>0 && <Table head={["节点","任务","最近速度","忙碌比例","上次等待"]}>
+      {[...machines.values()].map(n=><tr key={n.node_id+n.role}><td>{n.node_id}</td><td>{n.role==="actor"?"对弈":"学习"}</td>
+        <td>{n.rate===null?"—":`${Number(n.rate.toPrecision(3))} ${n.role==="actor"?"评估":"步"}/秒`}</td>
+        <td>{n.busy_pct===null?"—":`${n.busy_pct.toFixed(1)}%`}</td><td>{waits[n.wait_reason??""]??"—"}</td></tr>)}
+    </Table>}
+  </>;
+}
+
 function Usage({ d }: { d: RunDetail }) {
   const { run: r, usage: u } = d;
   const wasted = u.breakdown.filter((b) => b.status === "failed" || b.status === "expired");
@@ -616,6 +644,7 @@ function Usage({ d }: { d: RunDetail }) {
           ["档案编号", r.id],
         ]}
       />
+      <RoundTiming metrics={d.metrics} />
       <div className="two">
         <div>
           <h4>按任务类型</h4>

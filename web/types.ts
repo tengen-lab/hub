@@ -136,6 +136,7 @@ export interface Overview {
 }
 
 export interface RoundMetric {
+  telemetry?: ReturnType<typeof import("../src/telemetry").overviewTelemetry>;
   round: number;
   evals_added: number;
   total_evals: number;

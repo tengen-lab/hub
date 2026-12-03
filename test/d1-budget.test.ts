@@ -45,7 +45,7 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   const rows = Math.ceil(16384 / count);
   async function play(l:string) {
     await upload(ctx,actor,l,"shard","moves");
-    const r=await ctx.request(`/api/v1/tasks/${l}/complete`,{key:actor.key,body:{node_id:actor.nodeId,report:{
+    const r=await ctx.request(`/api/v1/tasks/${l}/complete`,{key:actor.key,body:{node_id:actor.nodeId,timings:{total:90,run:84,upload:1,wait_before:2,gpu_util_pct:90},report:{
       kind:"self_play_done",rows_count:rows,epoch:0,model_rounds:[1],games_count:2,evals_spent:rows*32,wall_sec:10},
       next:{node_id:actor.nodeId,roles:["actor"],games:[],live_sessions:[]}}});
     expect(r.status).toBe(200);return (await r.json() as any).next.lease;
@@ -59,6 +59,7 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   const trained=await m.measure(`learn ${count} shards (2 control requests)`,async()=>{
     await prepareRound(ctx,learner,learn);
     const r=await ctx.request(`/api/v1/tasks/${learn.lease_id}/complete`,{key:learner.key,body:{node_id:learner.nodeId,
+      timings:{total:58.6,train:49,verify:{replay:1,recompute:4},self_check:.3,compress:.5,wait_before:2},
       report:{kind:"learn_done",rows_added:rows*count,samples_trained:65536,session_id:learn.sessionId,shard_verdicts:learn.payload.shards.map((s:any)=>verdict(s.shard_id)),wall_sec:58.6},
       next:{node_id:learner.nodeId,roles:["learner"],games:[],live_sessions:learner.sessions}}});
     expect((await r.json() as any).next.lease.payload.kind).toBe("learn_round");

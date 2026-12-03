@@ -1,0 +1,315 @@
+import { expect, it, vi } from "vitest";
+import {
+  setup,
+  lease,
+  prepareRound,
+  learnReport,
+  learnRound,
+  verdict,
+} from "./training";
+import { upload } from "./helpers";
+import { cleanTimings, timingFields } from "../src/telemetry";
+
+it("normalizes optional observations without accepting unbounded data or counting retry and wait twice", () => {
+  const clean = cleanTimings({
+    unknown: "x".repeat(64000),
+    gpu_model: "x".repeat(1000),
+    gpu_util_pct: 102,
+    rows: 0.5,
+    compile: Infinity,
+    upload: -1,
+    wait_before: 50,
+    total: 10,
+    run: 9,
+    download: 2,
+    deliver_retries: { count: 2, seconds: 8 },
+  });
+  expect(timingFields(clean)).toMatchObject({
+    gpu_model: null,
+    gpu_util_pct: null,
+    rows: null,
+    compile: null,
+    upload: null,
+    other: 0,
+    other_raw: -1,
+    deliver_retries: { count: 2, seconds: 8 },
+  });
+  expect(cleanTimings(["old"])).toBeNull();
+});
+
+it("exports per-round and per-task observations and keeps private fields off the public run", async () => {
+  const { ctx, run, learner, actor, admin } = await setup({
+    milestone_interval: 16,
+  });
+  const db = ctx.env.DB;
+  await ctx.request("/api/v1/nodes/register", {
+    key: actor.key,
+    body: {
+      node_name: "actor",
+      machine_fingerprint: "actor",
+      roles: ["actor"],
+      capabilities: {
+        client_version: 3,
+        engine_commit: "a".repeat(40),
+        engine_dirty: true,
+        driver_version: "570.23",
+        torch_version: "2.9.1",
+      },
+    },
+  });
+  await learnRound(ctx, learner);
+  const actors = [];
+  for (let i = 0; i < 2; i++) {
+    const l = (await lease(ctx, actor, "actor"))!;
+    actors.push(l);
+    await upload(ctx, actor, l.lease_id, "shard", "moves" + i);
+    expect(
+      (
+        await ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, {
+          key: actor.key,
+          body: {
+            node_id: actor.nodeId,
+            report: {
+              kind: "self_play_done",
+              epoch: 0,
+              model_rounds: [1],
+              rows_count: 1024,
+              evals_spent: 32000,
+            },
+            timings: {
+              run: 8,
+              wait_before: 2,
+              download: 1,
+              upload: 1,
+              total: 10,
+              gpu_util_pct: 80,
+              upload_bytes: 4,
+              gpu_model: "private-device",
+              unexpected: "10.0.0.1",
+            },
+          },
+        })
+      ).status,
+    ).toBe(200);
+  }
+  const l = (await lease(ctx, learner, "learner"))!;
+  await prepareRound(ctx, learner, l);
+  const timings = {
+    wait_before: 2,
+    total: 20,
+    verify: { replay: 1, recompute: 1, research: 1 },
+    train: 12,
+    self_check: 1,
+    compress: 1,
+    upload: 2,
+    steps: 4,
+    lr: 0.01,
+    grad_norm: 0.4,
+    gpu_model: "private-device",
+  };
+  const done = () =>
+    ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, {
+      key: learner.key,
+      body: { node_id: learner.nodeId, report: learnReport(l), timings },
+    });
+  expect((await Promise.all([done(), done()])).every((r) => r.ok)).toBe(true);
+  const get = (p: string) => ctx.request(p, { cookie: admin.cookie });
+  const base = `/api/v1/admin/runs/${run.id}/telemetry`;
+  expect((await ctx.request(base, { key: actor.key })).status).toBe(403);
+  const { rounds } = (await (await get(base + "?from=2&to=2")).json()) as any;
+  expect(rounds).toHaveLength(1);
+  expect(rounds[0]).toMatchObject({
+    learner: {
+      node_id: learner.nodeId,
+      timings: { other: 1, other_raw: 1, train: 12, gpu_util_pct: null },
+    },
+    phases: { train: 12, verify: 4, transfer: 3, other: 1 },
+    actors: [
+      {
+        node_id: actor.nodeId,
+        shards: 2,
+        evals: 120,
+        rows: 2048,
+        seconds: { run: 16, wait_before: 4 },
+        avg_age: 0,
+        gpu_util_pct: 80,
+        bytes: { upload_bytes: 8 },
+        versions: { engine_dirty: true, engine_commit: "a".repeat(40) },
+      },
+    ],
+  });
+  expect(
+    (await (await get(base + "?format=csv")).text()).split("\r\n"),
+  ).toHaveLength(4);
+  const pub = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
+  for (const privateText of [
+    "private-device",
+    "10.0.0.1",
+    "a".repeat(40),
+    "telemetry_json",
+    "error_text",
+  ])
+    expect(pub).not.toContain(privateText);
+  const failed = (await lease(ctx, actor, "actor"))!;
+  expect(
+    (
+      await ctx.request(`/api/v1/tasks/${failed.lease_id}/fail`, {
+        key: actor.key,
+        body: {
+          node_id: actor.nodeId,
+          error: "disk https://host/?sig=secret",
+          timings: { total: 3, bad: 5 },
+        },
+      })
+    ).ok,
+  ).toBe(true);
+  const { tasks } = (await (
+    await get(
+      `/api/v1/admin/telemetry/tasks?run=${run.id}&kind=self_play_batch&node=${actor.nodeId}`,
+    )
+  ).json()) as any;
+  expect(tasks).toHaveLength(3);
+  expect(tasks.find((r: any) => r.status === "failed")).toMatchObject({
+    error_text: "disk [url]",
+    timings: { total: 3, other: 3, run: null },
+  });
+  expect(
+    await db.prepare("SELECT COUNT(*) n FROM round_metrics").first("n"),
+  ).toBe(2);
+});
+
+it("logs one structured request with real per-request D1 counts and a route without query values", async () => {
+  const { ctx, actor, learner } = await setup();
+  await learnRound(ctx, learner);
+  const log = vi.spyOn(console, "log");
+  try {
+    await ctx.request("/api/v1/tasks/lease?sig=do-not-log", {
+      key: actor.key,
+      body: { node_id: actor.nodeId, roles: ["actor"], games: [] },
+    });
+    const calls = log.mock.calls
+      .map((args) => args[0])
+      .filter((x) => x?.route === "/api/v1/tasks/lease");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      status: 200,
+      node_id: actor.nodeId,
+      lease_id: expect.stringMatching(/^lease_/),
+      rows_read: expect.any(Number),
+      rows_written: expect.any(Number),
+    });
+    expect(calls[0].rows_read).toBeGreaterThan(0);
+    expect(calls[0].rows_written).toBeGreaterThan(0);
+    expect(JSON.stringify(calls)).not.toContain("do-not-log");
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it("keeps evaluator and verifier observations for the same milestone without publishing their raw data", async () => {
+  const { ctx, learner, node, run, admin } = await setup({ target_rounds: 1 });
+  await learnRound(ctx, learner);
+  const e = await node("katago", ["evaluator"], ["katago"]);
+  const task = (await lease(ctx, e, "evaluator"))!;
+  const games = [{ moves: [1], result: "win" }];
+  await upload(
+    ctx,
+    e,
+    task.lease_id,
+    "report",
+    JSON.stringify({
+      game: "go9",
+      milestone: 1,
+      games_played: 1,
+      wins: 1,
+      losses: 0,
+      draws: 0,
+      win_rate: 1,
+      elo_estimate: null,
+      games,
+      sample_games: [],
+    }),
+  );
+  const submit = async (
+    n: typeof e,
+    id: string,
+    report: Record<string, unknown>,
+    timings: unknown,
+  ) =>
+    ctx.request(`/api/v1/tasks/${id}/complete`, {
+      key: n.key,
+      body: { node_id: n.nodeId, report, timings },
+    });
+  expect(
+    (
+      await submit(
+        e,
+        task.lease_id,
+        { kind: "eval_done", milestone: 1, wall_sec: 4 },
+        { run: 3, total: 4, gpu_model: "private-evaluator" },
+      )
+    ).status,
+  ).toBe(200);
+  const v = (await lease(ctx, learner, "learner"))!;
+  expect(
+    (
+      await submit(
+        learner,
+        v.lease_id,
+        {
+          kind: "verify_eval_done",
+          milestone: 1,
+          outcome: "accepted",
+          log_e: null,
+          reason: null,
+          wall_sec: 2,
+        },
+        {
+          verify: { replay: 0.5, recompute: 1 },
+          total: 2,
+          gpu_model: "private-verifier",
+        },
+      )
+    ).status,
+  ).toBe(200);
+  const detail = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
+  expect(detail).not.toMatch(
+    /private-(evaluator|verifier)|verify_telemetry|eval_telemetry/,
+  );
+  const res = await ctx.request(`/api/v1/admin/runs/${run.id}/telemetry`, {
+    cookie: admin.cookie,
+  });
+  const { rounds } = (await res.json()) as any;
+  expect(rounds[0].evaluations[0]).toMatchObject({
+    evaluator: { node_id: e.nodeId, timings: { run: 3, other: 1 } },
+    verifier: {
+      node_id: learner.nodeId,
+      timings: { verify: { replay: 0.5, recompute: 1 }, other: 0.5 },
+    },
+  });
+});
+
+it("exports a bounded page and a continuation in both formats", async () => {
+  const { ctx, learner, run, admin } = await setup();
+  await learnRound(ctx, learner);
+  await ctx.env.DB.prepare(
+    `WITH RECURSIVE i(n) AS(SELECT 2 UNION ALL SELECT n+1 FROM i WHERE n<105)
+    INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,flops_added,total_flops,loss_total,loss_policy,loss_value,wall_sec,created_at)
+    SELECT ?,n,0,n,0,0,0,0,1,.7,.3,0,'2026-12-03T00:00:00Z' FROM i`,
+  )
+    .bind(run.id)
+    .run();
+  const get = (q: string) =>
+    ctx.request(`/api/v1/admin/runs/${run.id}/telemetry${q}`, {
+      cookie: admin.cookie,
+    });
+  const first = (await (await get("")).json()) as any;
+  expect(first.next_from).toBe(101);
+  expect(first.rounds).toHaveLength(100);
+  expect((await get("?format=csv")).headers.get("x-next-from")).toBe("101");
+  expect(
+    ((await (await get("?from=101")).json()) as any).rounds.map(
+      (r: any) => r.round,
+    ),
+  ).toEqual([101, 102, 103, 104, 105]);
+});

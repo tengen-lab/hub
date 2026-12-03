@@ -40,6 +40,7 @@ ALTER TABLE training_runs ADD COLUMN total_samples_trained INTEGER NOT NULL DEFA
 ALTER TABLE training_runs ADD COLUMN rows_per_round REAL;
 ALTER TABLE round_metrics ADD COLUMN sample_credit INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE round_metrics ADD COLUMN samples_trained INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE round_metrics ADD COLUMN telemetry_json TEXT;
 ALTER TABLE worker_nodes ADD COLUMN dispatch_json TEXT;
 ALTER TABLE worker_nodes ADD COLUMN wait_reason TEXT;
 ALTER TABLE worker_nodes ADD COLUMN current_lease_id TEXT;
@@ -82,7 +83,11 @@ CREATE TABLE task_leases (
   error_text TEXT,
   driver TEXT,
   evaluation_id INTEGER,
-  self_check_sec REAL
+  self_check_sec REAL,
+  task_kind TEXT,
+  wait_reason TEXT,
+  versions_json TEXT,
+  timings_json TEXT
 ) WITHOUT ROWID;
 
 CREATE TABLE selfplay_shards (
@@ -114,7 +119,8 @@ CREATE TABLE selfplay_shards (
   settled_at TEXT,
   reason_code TEXT,
   games_skipped INTEGER NOT NULL DEFAULT 0,
-  producer_epoch INTEGER NOT NULL DEFAULT 0
+  producer_epoch INTEGER NOT NULL DEFAULT 0,
+  telemetry_json TEXT
 ) WITHOUT ROWID;
 DROP TABLE shards_0003;
 DROP TABLE leases_0003;
@@ -150,6 +156,8 @@ CREATE TABLE eval_results (
   rejections INTEGER NOT NULL DEFAULT 0,
   last_rejected_node TEXT,
   rejection_reason TEXT,
+  eval_telemetry TEXT,
+  verify_telemetry TEXT,
   UNIQUE (run_id, milestone, attempt)
 );
 DROP TABLE eval_results_0003;
@@ -358,7 +366,7 @@ END;
 CREATE TRIGGER old_epoch_shard AFTER INSERT ON selfplay_shards
 WHEN NEW.epoch <> (SELECT epoch FROM training_runs WHERE id = NEW.run_id)
 BEGIN
-  UPDATE selfplay_shards SET status = 'quarantined', verdict = 'rejected', reason_code = 'stale', quarantine_reason = '旧训练批次'
+  UPDATE selfplay_shards SET status = 'quarantined', verdict = 'rejected', reason_code = 'stale', quarantine_reason = '权重已回退'
     WHERE id = NEW.id;
 END;
 

@@ -5,6 +5,7 @@ import { cnText } from "../format";
 export interface ChartPoint {
   x: number;
   y: number | null;
+  base?: number;
   lo?: number | null;
   hi?: number | null;
   /** 空心：读数不可信 */
@@ -146,7 +147,7 @@ function Series({ s, g, w }: { s: ChartSeries; g: Layout; w: number }) {
           x={X(p.x) - bw / 2}
           width={bw}
           y={Y(p.y)}
-          height={bottom - Y(p.y)}
+          height={(p.base===undefined?bottom:Y(p.base)) - Y(p.y)}
         />
       ) : null,
     );

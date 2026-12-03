@@ -2414,3 +2414,11 @@ input[type="radio"] {
     forced-color-adjust: none;
   }
 }
+
+.c-bar.s2 { fill: var(--s2); }
+.c-bar.train { fill: var(--ink); }
+.c-bar.transfer { fill: var(--celadon); }
+.c-bar.other { fill: var(--rule-2); }
+.c-tip-row i.train { background: var(--ink); }
+.c-tip-row i.transfer { background: var(--celadon); }
+.c-tip-row i.other { background: var(--rule-2); }

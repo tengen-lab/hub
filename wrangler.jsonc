@@ -6,7 +6,8 @@
   "compatibility_flags": ["nodejs_compat"],
   "upload_source_maps": true,
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": { "invocation_logs": false }
   },
   // /assets/ 下的构建产物由 Cloudflare 直接分发，不经过 Worker。
   // 其余请求先进 Worker：页面要在这里把 http 跳到 https；/api/* 里的 OAuth 回调和邮件验证链接

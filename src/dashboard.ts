@@ -1,3 +1,4 @@
+import {overviewTelemetry} from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
@@ -173,7 +174,7 @@ export async function getRunDetail(env: Env, runId: string) {
       .all(),
     env.DB.prepare(
       `SELECT s.id, s.model_round, s.evals_spent, s.games_count, s.rows_count,
-              s.status, s.verdict, s.reason_code, s.games_skipped, s.reason_code AS quarantine_reason, s.consumed_in_round, s.created_at,
+              s.status, s.verdict, s.reason_code, s.games_skipped, CASE WHEN s.quarantine_reason='权重已回退' THEN s.quarantine_reason ELSE s.reason_code END AS quarantine_reason, s.consumed_in_round, s.created_at,
               n.node_name
        FROM selfplay_shards s
        LEFT JOIN worker_nodes n ON n.id = s.node_id
@@ -220,8 +221,8 @@ export async function getRunDetail(env: Env, runId: string) {
   const { session_id: _session, ...publicRun } = run;
   return {
     run: publicRun,
-    metrics: metricsRes,
-    evals: evalsRes.results.map((e) => e.status === "completed"
+    metrics: metricsRes.map(({telemetry_json,...m})=>({...m,telemetry:overviewTelemetry(telemetry_json as string|null)})),
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,...e}) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],

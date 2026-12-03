@@ -1,3 +1,4 @@
+import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import { learnerCanPlay, retryDelay } from "./dispatch";
@@ -307,8 +308,8 @@ export async function leaseNextTask(
       const db = env.DB;
       const stmts = [db.prepare(
         `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
-            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver)
-         SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10
+            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver,task_kind,wait_reason,versions_json)
+         SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10, ?12, n.wait_reason, ?17
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
          WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
            AND p.verification_reason IS NULL
@@ -330,7 +331,7 @@ export async function leaseNextTask(
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round')))`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities))), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -627,12 +628,12 @@ async function unavailableArtifact(db: D1Database, leaseId: string, error: Recor
 }
 
 async function finishLease(db: D1Database, leaseId: string, now: string, effects: D1PreparedStatement[],
-  response: Record<string, unknown>, error?: string) {
+  response: Record<string, unknown>, timings: string | null, selfCheck: number | null, error?: string) {
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([
-      db.prepare("UPDATE task_leases SET status = ?, payload_json='{}', completed_at = ?, error_text = ? WHERE id = ?")
-        .bind(error === undefined ? "completed" : "failed", now, error ?? null, leaseId),
+      db.prepare("UPDATE task_leases SET status = ?, payload_json='{}', completed_at = ?, error_text = ?, timings_json=?,self_check_sec=? WHERE id = ?")
+        .bind(error === undefined ? "completed" : "failed", now, error ?? null,timings,selfCheck, leaseId),
       ...effects,
     ]);
   } catch (err) {
@@ -653,13 +654,13 @@ export async function completeLease(
   env: Env,
   identity: Identity,
   leaseId: string,
-  body: { node_id: string; report: Record<string, unknown> },
+  body: { node_id: string; report: Record<string, unknown>; timings?:unknown },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const lease = await env.DB.prepare(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; driver: string; leased_at: string }>();
+    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; driver: string; leased_at: string; versions_json:string|null; wait_reason:string|null }>();
 
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
@@ -685,8 +686,11 @@ export async function completeLease(
   if (selfCheckSec !== undefined && (typeof selfCheckSec !== "number" || !Number.isFinite(selfCheckSec) || selfCheckSec < 0)) {
     return { status: 400, body: { error: "invalid_self_check_sec" } };
   }
-  const timing = selfCheckSec === undefined ? [] :
-    [db.prepare("UPDATE task_leases SET self_check_sec = ? WHERE id = ?").bind(selfCheckSec, lease.id)];
+  const timings=cleanTimings(body.timings);
+  const timingsJson=timings?JSON.stringify(timings):null;
+  const telemetry:TaskTelemetry={node_id:lease.node_id,versions:JSON.parse(lease.versions_json??"{}"),wait_reason:lease.wait_reason,timings};
+  const taskJson=JSON.stringify(telemetry);
+  const selfCheck=typeof selfCheckSec==="number"?selfCheckSec:null;
   if (lease.expires_at <= nowIso) return { status: 409, body: { error: "lease_not_active" } };
 
   if (kind === "self_play_done" && lease.role === "actor") {
@@ -717,8 +721,8 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, target_evals, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -735,14 +739,13 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null, taskJson,
       ),
       up.commit,
-      ...timing,
 
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?")
         .bind(wallSec, nowIso, identity.id),
-    ], { ok: true });
+    ], { ok: true },timingsJson,selfCheck);
     if (completion.status !== 200) return completion;
     const state = await db.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(shardId).first<string>("status");
     return { status: 200, body: { ok: true, quarantined_shards: state === "quarantined" ? [shardId] : [] } };
@@ -771,15 +774,15 @@ export async function completeLease(
     let invalid: string | null = null;
     let code = "corrupt";
     let measured: number | null = null;
-    const stmts = [...timing, db.prepare(
+    const stmts = [db.prepare(
       "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
     ).bind(rep.wall_sec, nowIso, identity.id)];
     const reportHead = !verify ? await env.ARTIFACT_BUCKET.head(submission.object_key) : null;
     if (!verify) {
       // 评测报告也受 commit_current_upload 的版本检查保护，见 docs/d1-triggers.md。
       stmts.push(db.prepare("UPDATE uploads SET status='committed', stored_bytes=?, observed_at=? WHERE id=?").bind(reportHead?.size??null,nowIso,submission.id),
-        db.prepare("UPDATE eval_results SET report_key = ?, wall_sec = ? WHERE id = ?")
-          .bind(submission.object_key, rep.wall_sec, evalId));
+        db.prepare("UPDATE eval_results SET report_key = ?, wall_sec = ?,eval_telemetry=?,verify_telemetry=NULL WHERE id = ?")
+          .bind(submission.object_key, rep.wall_sec,taskJson, evalId));
     }
     if (external && !verify) {
       if (!reportHead || reportHead.size !== submission.size_bytes) invalid = "评测报告缺失或大小不符";
@@ -798,10 +801,10 @@ export async function completeLease(
         if (verify) stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));
         stmts.push(db.prepare(
           `UPDATE eval_results SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL, status = ?, fixed_score=?, elo_estimate = ?, win_rate = ?, games_played = ?,
-             summary_json = ?, sample_games_json = ?, matches_json = ?, completed_at = ?
+             summary_json = ?, sample_games_json = ?, matches_json = ?, completed_at = ?,verify_telemetry=CASE WHEN ? THEN ? ELSE verify_telemetry END
            WHERE id = ?`,
         ).bind(submission.attempt === 1 ? "completed" : "reviewed", fixedScore(result.matches), result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
-          JSON.stringify(result.matches), nowIso, evalId), db.prepare(
+          JSON.stringify(result.matches), nowIso,Number(verify),taskJson,evalId), db.prepare(
           "UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed + ? WHERE user_id = ?",
         ).bind(result.played, submission.user_id));
         if (submission.attempt === 2) {
@@ -822,10 +825,10 @@ export async function completeLease(
         db.prepare("UPDATE uploads SET status = 'issued' WHERE id = ?").bind(submission.id),
         db.prepare(
           `UPDATE eval_results SET status = 'pending', report_key = NULL, node_id = NULL, user_id = NULL,
-             wall_sec = 0, rejections = rejections + 1, last_rejected_node = ?, rejection_reason = ? WHERE id = ?`,
-        ).bind(submission.node_id, invalid, evalId));
+             wall_sec = 0, rejections = rejections + 1, last_rejected_node = ?, rejection_reason = ?,verify_telemetry=CASE WHEN ? THEN ? ELSE verify_telemetry END WHERE id = ?`,
+        ).bind(submission.node_id, invalid,Number(verify),taskJson,evalId));
     }
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] });
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] },timingsJson,selfCheck);
   }
 
   if (kind === "learn_done" && payload.kind === "learn_round") {
@@ -875,9 +878,14 @@ export async function completeLease(
     const newTotalFlops = run.total_flops + flopsAdded;
     const nextRunStatus = run.target_rounds > 0 && newRound >= run.target_rounds ? "completed" : run.status;
 
-    const credited = await db.prepare("SELECT id FROM selfplay_shards WHERE credited = 1 AND id IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(offered.map((s) => s.shard_id))).all<{ id: string }>();
-    const stmts = [up.commit, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(credited.results.map((r) => r.id))),
+    const observations = await db.prepare(`SELECT id,credited,node_id,rows_count,model_round,telemetry_json FROM selfplay_shards
+      WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(offered.map(s=>s.shard_id)))
+      .all<{id:string;credited:number;node_id:string;rows_count:number;model_round:number;telemetry_json:string|null}>();
+    const byId = new Map(observations.results.map(s=>[s.id,s]));
+    const actors = summarizeActors(ingested.map(v=>({...byId.get(v.shard_id)!,evals_verified:v.evals_verified,games_verified:v.games_verified})),run.current_round);
+    const roundTelemetry=JSON.stringify({learner:telemetry,actors,before_learning:run.learned_at
+      ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null});
+    const stmts = [up.commit, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(observations.results.filter(s=>s.credited).map(s=>s.id))),
       recordLearnerSpeed(db, run.id, lease.node_id, elapsed),
     ];
     stmts.push(
@@ -914,8 +922,8 @@ export async function completeLease(
         `INSERT OR REPLACE INTO round_metrics (
            run_id, round, evals_added, total_evals, games_added, rows_added,
            flops_added, total_flops, loss_total, loss_policy, loss_value,
-           wall_sec, shards_ingested, samples_trained, sample_credit, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           wall_sec, shards_ingested, samples_trained, sample_credit, telemetry_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         run.id,
         newRound,
@@ -929,7 +937,7 @@ export async function completeLease(
         lossPolicy,
         lossValue,
         wallSec,
-        ingested.length, samplesTrained, credit,
+        ingested.length, samplesTrained, credit,roundTelemetry,
         nowIso,
       ),
       env.DB.prepare(
@@ -948,7 +956,7 @@ export async function completeLease(
       AND round=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
     if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
       AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) });
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) },timingsJson,selfCheck);
   }
 
   return { status: 400, body: { error: `Mismatched completion kind=${kind} for role=${lease.role}` } };
@@ -958,7 +966,7 @@ export async function failLease(
   env: Env,
   identity: Identity,
   leaseId: string,
-  body: { node_id: string; error: string },
+  body: { node_id: string; error: string;timings?:unknown },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const lease = await env.DB.prepare(
     `SELECT id, run_id, role, milestone, status, evaluation_id, json_extract(payload_json, '$.kind') AS kind FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
@@ -976,5 +984,6 @@ export async function failLease(
   if (!lease) return { status: 404, body: { error: "lease_not_found" } };
 
   const nowIso = new Date().toISOString();
-  return finishLease(env.DB, lease.id, nowIso, [], { ok: true }, String(body.error ?? "").slice(0, 2000));
+  const timings=cleanTimings(body.timings);
+  return finishLease(env.DB, lease.id, nowIso, [], { ok: true },timings?JSON.stringify(timings):null,null, diagnostic(String(body.error ?? "")));
 }

@@ -1,0 +1,298 @@
+const seconds = [
+  "download",
+  "decompress",
+  "load_model",
+  "compile",
+  "run",
+  "train",
+  "self_check",
+  "publish",
+  "compress",
+  "upload_grant",
+  "upload",
+] as const;
+const values = [
+  ...seconds,
+  "wait_before",
+  "total",
+  "avg_game_length",
+  "avg_batch_size",
+  "gpu_util_pct",
+  "gpu_power_w",
+  "lr",
+  "loss_total",
+  "loss_policy",
+  "loss_value",
+  "grad_norm",
+  "weight_norm",
+  "max_deviation_ratio",
+] as const;
+const counts = [
+  "evals",
+  "rows",
+  "games",
+  "download_bytes",
+  "download_raw_bytes",
+  "upload_bytes",
+  "upload_raw_bytes",
+  "gpu_peak_bytes",
+  "rss_peak_bytes",
+  "steps",
+  "replay_window",
+  "buffer_rows",
+  "shards_accepted",
+  "shards_rejected",
+  "spotcheck_moves",
+] as const;
+const verification = ["replay", "recompute", "research"] as const;
+type NumericKey = (typeof values)[number] | (typeof counts)[number];
+export type Timings = Partial<Record<NumericKey, number>> & {
+  gpu_model?: string;
+  verify?: Partial<Record<(typeof verification)[number], number>>;
+  deliver_retries?: { count?: number; seconds?: number };
+};
+const object = (x: unknown): x is Record<string, unknown> =>
+  x !== null && typeof x === "object" && !Array.isArray(x);
+const number = (v: unknown): v is number =>
+  typeof v === "number" &&
+  Number.isFinite(v) &&
+  v >= 0 &&
+  v <= Number.MAX_SAFE_INTEGER;
+
+// Only copy bounded, recognized primitive fields. Never serialize an untrusted telemetry subtree.
+export function cleanTimings(input: unknown): Timings | null {
+  if (!object(input)) return null;
+  const t: Timings = {};
+  for (const k of values) {
+    const v = input[k];
+    if (number(v) && (k !== "gpu_util_pct" || v <= 100)) t[k] = v;
+  }
+  for (const k of counts) {
+    const v = input[k];
+    if (number(v) && Number.isInteger(v)) t[k] = v;
+  }
+  if (
+    typeof input.gpu_model === "string" &&
+    input.gpu_model.length <= 96 &&
+    /^[\p{L}\d ._()+/-]+$/u.test(input.gpu_model)
+  )
+    t.gpu_model = input.gpu_model;
+  if (object(input.verify))
+    for (const k of verification) {
+      const v = input.verify[k];
+      if (number(v)) (t.verify ??= {})[k] = v;
+    }
+  if (object(input.deliver_retries)) {
+    const { count, seconds } = input.deliver_retries;
+    if (number(count) && Number.isInteger(count))
+      (t.deliver_retries ??= {}).count = count;
+    if (number(seconds)) (t.deliver_retries ??= {}).seconds = seconds;
+  }
+  return Object.keys(t).length ? t : null;
+}
+
+export function timingFields(t: Timings | null) {
+  const measured =
+    seconds.reduce((s, k) => s + (t?.[k] ?? 0), 0) +
+    verification.reduce((s, k) => s + (t?.verify?.[k] ?? 0), 0);
+  const residual = t?.total === undefined ? null : t.total - measured;
+  return {
+    ...Object.fromEntries(
+      [...values, ...counts].map((k) => [k, t?.[k] ?? null]),
+    ),
+    gpu_model: t?.gpu_model ?? null,
+    verify: Object.fromEntries(
+      verification.map((k) => [k, t?.verify?.[k] ?? null]),
+    ),
+    deliver_retries: {
+      count: t?.deliver_retries?.count ?? null,
+      seconds: t?.deliver_retries?.seconds ?? null,
+    },
+    other: residual === null ? null : Math.max(0, residual),
+    other_raw: residual,
+  };
+}
+
+export function versions(c: Record<string, unknown>) {
+  const v: Record<string, unknown> = {};
+  if (number(c.client_version)) v.client_version = c.client_version;
+  if (typeof c.engine_dirty === "boolean") v.engine_dirty = c.engine_dirty;
+  if (
+    typeof c.engine_commit === "string" &&
+    /^[a-f\d]{7,64}$/i.test(c.engine_commit)
+  )
+    v.engine_commit = c.engine_commit;
+  for (const k of ["torch_version", "driver_version"])
+    if (typeof c[k] === "string" && /^[a-z\d.+_-]{1,64}$/i.test(c[k]))
+      v[k] = c[k];
+  return v;
+}
+
+export interface TaskTelemetry {
+  node_id: string;
+  versions: Record<string, unknown>;
+  wait_reason: string | null;
+  timings: Timings | null;
+}
+export interface RoundTelemetry {
+  learner: TaskTelemetry;
+  actors: ActorSummary[];
+  before_learning: number | null;
+}
+interface ShardObservation {
+  node_id: string;
+  rows_count: number;
+  model_round: number;
+  telemetry_json: string | null;
+  evals_verified: number;
+  games_verified: number;
+}
+export interface ActorSummary {
+  node_id: string;
+  shards: number;
+  evals: number;
+  rows: number;
+  games: number;
+  avg_age: number;
+  evals_per_sec: number | null;
+  seconds: Record<string, number>;
+  gpu_util_pct: number | null;
+  busy_pct: number | null;
+  bytes: Record<string, number>;
+  versions: Record<string, unknown>;
+  wait_reason: string | null;
+}
+export function summarizeActors(
+  shards: ShardObservation[],
+  modelRound: number,
+): ActorSummary[] {
+  const grouped = new Map<string, ShardObservation[]>();
+  for (const s of shards) {
+    const group = grouped.get(s.node_id) ?? [];
+    group.push(s);
+    grouped.set(s.node_id, group);
+  }
+  return [...grouped].map(([node_id, group]) => {
+    const times: Record<string, number> = {},
+      bytes: Record<string, number> = {};
+    let evals = 0,
+      rows = 0,
+      games = 0,
+      age = 0,
+      measuredEvals = 0,
+      gpuTime = 0,
+      gpuWeight = 0,
+      occupied = 0,
+      observed = 0,
+      reason: string | null = null,
+      version = {};
+    for (const s of group) {
+      rows += s.rows_count;
+      evals += s.evals_verified;
+      games += s.games_verified;
+      age += modelRound - s.model_round;
+      const meta: TaskTelemetry | null = JSON.parse(s.telemetry_json ?? "null");
+      if (!meta) continue;
+      version = meta.versions;
+      reason = meta.wait_reason ?? reason;
+      const t = meta.timings;
+      if (!t) continue;
+      if (t.run) measuredEvals += s.evals_verified;
+      for (const k of [...seconds, "wait_before", "total"] as const)
+        if (t[k] !== undefined) times[k] = (times[k] ?? 0) + t[k];
+      for (const k of [
+        "download_bytes",
+        "upload_bytes",
+        "download_raw_bytes",
+        "upload_raw_bytes",
+      ] as const)
+        if (t[k] !== undefined) bytes[k] = (bytes[k] ?? 0) + t[k];
+      if (t.gpu_util_pct !== undefined && t.total) {
+        gpuTime += t.gpu_util_pct * t.total;
+        gpuWeight += t.total;
+      }
+      if (t.total !== undefined && t.wait_before !== undefined) {
+        occupied += t.total;
+        observed += t.total + t.wait_before;
+      }
+    }
+    return {
+      node_id,
+      shards: group.length,
+      evals,
+      rows,
+      games,
+      avg_age: age / group.length,
+      evals_per_sec: times.run ? measuredEvals / times.run : null,
+      seconds: times,
+      bytes,
+      gpu_util_pct: gpuWeight ? gpuTime / gpuWeight : null,
+      busy_pct: observed ? (100 * occupied) / observed : null,
+      versions: version,
+      wait_reason: reason,
+    };
+  });
+}
+export function overviewTelemetry(raw: string | null) {
+  if (!raw) return null;
+  const { learner, actors, before_learning }: RoundTelemetry = JSON.parse(raw);
+  const t = learner.timings;
+  const verify = t && [t.self_check, ...verification.map((k) => t.verify?.[k])];
+  const transfer = t && [
+    t.download,
+    t.decompress,
+    t.compress,
+    t.upload_grant,
+    t.upload,
+  ];
+  const sum = (xs: (number | undefined)[] | null) =>
+    !xs?.some((v) => v !== undefined)
+      ? null
+      : xs.reduce<number>((n, v) => n + (v ?? 0), 0);
+  const v = sum(verify),
+    x = sum(transfer);
+  const phases =
+    t?.total === undefined
+      ? null
+      : {
+          wait: before_learning,
+          verify: v,
+          train: t.train ?? null,
+          transfer: x,
+          other: Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0)),
+        };
+  return {
+    phases,
+    machines: [
+      {
+        node_id: learner.node_id,
+        role: "learner",
+        rate: t?.train && t.steps !== undefined ? t.steps / t.train : null,
+        busy_pct:
+          t?.total !== undefined &&
+          t.wait_before !== undefined &&
+          t.total + t.wait_before > 0
+            ? (100 * t.total) / (t.total + t.wait_before)
+            : null,
+        wait_reason: learner.wait_reason,
+      },
+      ...actors.map((a) => ({
+        node_id: a.node_id,
+        role: "actor",
+        rate: a.evals_per_sec,
+        busy_pct: a.busy_pct,
+        wait_reason: a.wait_reason,
+      })),
+    ],
+  };
+}
+
+export function diagnostic(text: string) {
+  return text
+    .replace(/https?:\/\/[^\s]+/gi, "[url]")
+    .replace(
+      /Bearer\s+\S+|tengen_[a-zA-Z0-9_-]+|(?:X-Amz-Signature|sig|token|secret|password)=[^\s&]+/gi,
+      "[redacted]",
+    )
+    .slice(0, 2000);
+}

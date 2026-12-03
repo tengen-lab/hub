@@ -1,3 +1,6 @@
+import { routePath } from "hono/route";
+import { requestLog, newUsage, measuredDatabase, identify, safeError } from "./request-log";
+import {exportTasks,exportRounds} from "./telemetry-export";
 import { cleanupStorage, getStorage, reconcileStorage } from "./storage-admin";
 import { cachedPublic, invalidateRatings } from "./public-cache";
 import { onlineSince } from "./timing";
@@ -42,7 +45,9 @@ type HubEnv = { Bindings: Env; Variables: { auth: Auth; identity: Identity } };
 
 async function readJson<T = Record<string, unknown>>(request: Request): Promise<T | null> {
   try {
-    return (await request.json()) as T;
+    const body=await request.json() as T;
+    identify((body as {node_id?:unknown}|null)?.node_id);
+    return body;
   } catch {
     return null;
   }
@@ -51,8 +56,21 @@ async function readJson<T = Record<string, unknown>>(request: Request): Promise<
 const app = new Hono<HubEnv>();
 
 app.onError((err, c) => {
-  console.error(err);
   return c.json({ error: "internal_error" }, 500);
+});
+
+app.use(async(c,next)=>{
+  const start=performance.now();
+  await next();
+  const stats=requestLog.getStore()!;
+  const route=routePath(c);
+  const lease=c.req.path.match(/^\/api\/v1\/tasks\/(lease_[a-f0-9]{14})\//)?.[1];
+  identify(null,lease);
+  if(c.res.status<300 && (stats.quiet||route==="/api/v1/tasks/:id/heartbeat") && Math.random()>=0.1)return;
+  const {quiet,...usage}=stats;
+  const entry={method:c.req.method,route,status:c.res.status,duration_ms:Math.round(performance.now()-start),...usage};
+  if(c.res.status>=500)console.error({...entry,error:safeError(c.error)});
+  else console.log(entry);
 });
 
 // 正式网址是 https 时，http 请求一律跳转；本地开发的正式网址是 http，不受影响。308 保留请求方法和正文。
@@ -263,6 +281,7 @@ app.post("/api/v1/nodes/register", async (c) => {
     return c.json({ error: "node_name and machine_fingerprint required" }, 400);
   }
   const registered = await registerNode(c.env, c.get("identity"), body);
+  if ("node_id" in registered) identify(registered.node_id);
   return "error" in registered ? c.json(registered, 426) : c.json(registered);
 });
 
@@ -278,6 +297,9 @@ app.post("/api/v1/tasks/lease", async (c) => {
   if (!body?.node_id || !Array.isArray(body?.roles)) return c.json({ error: "Invalid lease request" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;
   const res = await leaseNextTask(c.env, origin, c.get("identity"), body);
+  const lease=res.body.lease as {lease_id?:string}|null;
+  identify(body.node_id,lease?.lease_id);
+  if(res.status===200 && lease===null) requestLog.getStore()!.quiet=true;
   return Response.json(res.body, { status: res.status });
 });
 
@@ -337,6 +359,9 @@ const adminOnly = createMiddleware<HubEnv>(async (c, next) => {
 });
 
 app.use("/api/v1/admin/*", adminOnly);
+
+app.get("/api/v1/admin/runs/:id/telemetry",c=>exportRounds(c.env.DB,c.req.param("id"),new URL(c.req.url).searchParams));
+app.get("/api/v1/admin/telemetry/tasks",c=>exportTasks(c.env.DB,new URL(c.req.url).searchParams));
 
 app.get("/api/v1/admin/storage", async (c) => c.json(await getStorage(c.env)));
 app.post("/api/v1/admin/storage/cleanup", async (c) => cleanupStorage(c.env,c.get("identity"),(await readJson(c.req.raw))??{}));
@@ -401,7 +426,9 @@ app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
 app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 
 export default {
-  fetch: app.fetch,
+  fetch(request:Request,env:Env,ctx?:ExecutionContext) {
+    return requestLog.run(newUsage(),()=>app.fetch(request,{...env,DB:measuredDatabase(env.DB)},ctx));
+  },
   async scheduled(_event, env) {
     const now=_event.scheduledTime || Date.now();
     await reconcileStorage(env,now,new Date(now).getUTCHours()===0);

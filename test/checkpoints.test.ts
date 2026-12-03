@@ -199,8 +199,8 @@ describe("resident learning and artifact retention", () => {
     const [restart, submitted] = await Promise.all([lease(ctx, replacement, "learner"), complete(ctx, actor, actorJob.lease_id,
       { kind: "self_play_done", rows_count: 1024, epoch: 0, model_rounds: [2] })]);
     expect(submitted.status).toBe(200);
-    expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE id=?").bind(actorJob.lease_id).first())
-      .toEqual({ status: "quarantined", verdict: "rejected" });
+    expect(await ctx.env.DB.prepare("SELECT status, verdict,quarantine_reason FROM selfplay_shards WHERE id=?").bind(actorJob.lease_id).first())
+      .toEqual({ status: "quarantined", verdict: "rejected",quarantine_reason:"权重已回退" });
     expect(restart!.payload.run.epoch).toBe(1);
     await prepareRound(ctx, replacement, restart!);
     expect((await complete(ctx, replacement, restart!.lease_id, learned(restart!))).status).toBe(200);

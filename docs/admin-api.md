@@ -57,7 +57,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 校验结果 | 数据处理 | 对提交者的处理 |
 |---|---|---|
 | 已吸收，部分棋局重复 | 重复棋局计入 `games_skipped`，其余按确认数记贡献 | 只累积实际检验得到的 `log_e` |
-| 留到下一轮、损坏或过期 | 延后或剔除该分片；旧训练批次按过期处理 | 不计证据 |
+| 留到下一轮、损坏或过期 | 延后或剔除该分片；回退前的迟交分片记为“权重已回退” | 不计证据 |
 | 数值偏差 | 拒收并记录原因 | 累积 `log_e` |
 | 违反规则或算术 | 拒收并记录原因 | 达到立即停用条件 |
 | 校验方对照失败 | 学习任务失败，分片保持待吸收 | 本次不计证据 |
@@ -117,3 +117,14 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 归档线允许清理所有文件。删除最新可恢复的存档或它同轮的对弈权重，必须另传 `allow_unrecoverable: true`。缺少确认时，只跳过这些文件。删除后恢复接口返回 409 `archived_run_unrecoverable`。其他训练线始终保留这两类文件。已公布的战绩和样局随训练线继续显示。
 
 每日盘点只统计未登记文件。删除预览中列于 `unregistered_files` 的文件须另传 `allow_unregistered: true`。仅传 `allow_unrecoverable` 时仍保留。Hub 执行时再次核对文件已上传满一天、尚未登记，并把此次确认记入操作记录。
+
+## 运行数据
+
+- `GET /api/v1/admin/runs/:id/telemetry?from=2&to=100&format=json` 按轮升序返回 `rounds`。两端轮次都包含在内，每页最多 100 轮。下页从 `next_from` 继续。CSV 使用 `format=csv`，下页起点在 `X-Next-From` 响应头，复杂字段保留为 JSON 单元格。
+- `GET /api/v1/admin/telemetry/tasks?run=<id>&kind=self_play_batch&node=<节点>&since=2026-12-03T00:00:00Z` 返回租约保留期内已结束的任务，包括失败、取消和过期任务。过滤项均可省略，每页最多 100 项，按结束时间倒序。将返回的 `next.before`、`next.before_id` 原样放入下次查询。
+- 客户端交任务或报失败时可传顶层 `timings`。耗时单位为秒，内存与传输量为字节，GPU 利用率为百分数。Hub 只保留协议中的数值和最多 96 个字符的 GPU 型号。缺失的观测在明细中显示为 null。节点的协议、engine 提交号与工作区状态、torch 和驱动版本取自领任务时的注册信息。
+- `learner` 是本轮学习节点的观测，`actors` 按提交节点汇总实际吸收的分片。评估数、盘数使用校验结果，局面数是这些分片登记的根局面数。平均旧几轮按分片数取平均，基准是学习前的权重轮次。GPU 利用率按有采样任务的时长加权。忙碌比例只用同时记录了 total 和 wait_before 的任务，算作 total ÷ (total + wait_before)。
+- 每个任务的 `total` 从收到租约算到首次发出交单请求。空闲等待 `wait_before` 单列。`run` 用于对弈与评测，学习净计算用 `train`。校验细分为 `verify.replay`、`verify.recompute`、`verify.research`。重试耗时不再加进总和。`other_raw` 是 total 减去已记录的互斥环节，`other` 把负差额按零显示。
+- 按轮的 `phases.wait` 从上轮发布算到本轮学习领单，含等棋谱和停机时间。比如 wait 为 10 秒，学习任务 total 为 50 秒，其中校验 5 秒、训练 35 秒、压缩传输 8 秒、其余 2 秒，则该轮校验占 5 ÷ 60 = 8.3%，训练占 35 ÷ 60 = 58.3%。下棋节点彼此并行，下棋用时不能叠加进这 60 秒。
+
+Worker 每次请求记录一条结构化摘要，成功心跳和空闲领单按 10% 抽样，错误全量记录。只记匹配到的路由、状态、耗时、节点和租约编号及 D1 读写行数。关闭重复的自动调用日志。Cloudflare 按摄入的未压缩字节和保留量计费，付费套餐的共享额度为每账期 50 GB 摄入和 10 GB-month 存储，超出部分分别为每 GB 0.25 美元和每 GB-month 0.10 美元。[Cloudflare Observability 定价](https://developers.cloudflare.com/observability/pricing/)
