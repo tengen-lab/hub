@@ -30,8 +30,8 @@ function meter(db: D1Database) {
   }};
 }
 
-it("measures control-plane writes with a real upload and piggybacked next lease",async()=>{
-  const {ctx,learner,actor}=await setup({shards_per_round:2,milestone_interval:1000});
+it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggybacked next lease",async(count)=>{
+  const {ctx,learner,actor}=await setup({samples_per_round:65536,milestone_interval:1000});
   const raw=ctx.env.DB, m=meter(raw);ctx.env.DB=m.db;
   await learnRound(ctx,learner);
   await lease(ctx,learner,"learner");
@@ -42,27 +42,29 @@ it("measures control-plane writes with a real upload and piggybacked next lease"
   const first=(await lease(ctx,actor,"actor"))!;
   const heartbeat=await m.measure("heartbeat",()=>ctx.request(`/api/v1/tasks/${first.lease_id}/heartbeat`,{key:actor.key,
     body:{node_id:actor.nodeId,evals_done:1,games_done:1,sps:1}}));expect(heartbeat.written).toBeLessThanOrEqual(2);
+  const rows = Math.ceil(16384 / count);
   async function play(l:string) {
     await upload(ctx,actor,l,"shard","moves");
     const r=await ctx.request(`/api/v1/tasks/${l}/complete`,{key:actor.key,body:{node_id:actor.nodeId,report:{
-      kind:"self_play_done",epoch:0,model_rounds:[1],games_count:1,evals_spent:64,wall_sec:10},
+      kind:"self_play_done",rows_count:rows,epoch:0,model_rounds:[1],games_count:2,evals_spent:rows*32,wall_sec:10},
       next:{node_id:actor.nodeId,roles:["actor"],games:[],live_sessions:[]}}});
     expect(r.status).toBe(200);return (await r.json() as any).next.lease;
   }
   const shard=await m.measure("shard (2 control requests)",()=>play(first.lease_id));
-  const other=await play(shard.result.lease_id);
+  let nextActor = shard.result;
+  for(let i=1;i<count;i++) nextActor=await play(nextActor.lease_id);
   const learn=(await lease(ctx,learner,"learner"))!;
-  expect(learn.payload.shards).toHaveLength(2);
-  const another=await play(other.lease_id);await play(another.lease_id);
-  const trained=await m.measure("learn (2 control requests)",async()=>{
+  expect(learn.payload.shards).toHaveLength(count);
+  for(let i=0;i<count;i++) nextActor=await play(nextActor.lease_id);
+  const trained=await m.measure(`learn ${count} shards (2 control requests)`,async()=>{
     await prepareRound(ctx,learner,learn);
     const r=await ctx.request(`/api/v1/tasks/${learn.lease_id}/complete`,{key:learner.key,body:{node_id:learner.nodeId,
-      report:{kind:"learn_done",session_id:learn.sessionId,shard_verdicts:learn.payload.shards.map((s:any)=>verdict(s.shard_id)),wall_sec:58.6},
+      report:{kind:"learn_done",rows_added:rows*count,samples_trained:65536,session_id:learn.sessionId,shard_verdicts:learn.payload.shards.map((s:any)=>verdict(s.shard_id)),wall_sec:58.6},
       next:{node_id:learner.nodeId,roles:["learner"],games:[],live_sessions:learner.sessions}}});
     expect((await r.json() as any).next.lease.payload.kind).toBe("learn_round");
   });
   expect.soft(shard.written).toBeLessThanOrEqual(20);
-  expect.soft(trained.written).toBeLessThanOrEqual(35);
+  expect.soft(trained.written).toBeLessThanOrEqual(35 + 2*(count-2));
 });
 
 it("bounds cold public, admin and hourly reads against 300,000 historical business rows",async()=>{

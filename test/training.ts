@@ -23,7 +23,7 @@ export async function setup(run: Record<string, unknown> = {}) {
   };
   const created = await ctx.request("/api/v1/admin/runs", {
     cookie: admin.cookie,
-    body: { title: "t", game: "go9", arm: "b3c128", shards_per_round: 1, milestone_interval: 2, ...run },
+    body: { title: "t", game: "go9", arm: "b3c128", samples_per_round: 4096, milestone_interval: 2, ...run },
   });
   const runRow = ((await created.json()) as { run: { id: string; target_rounds: number } }).run;
   return { ctx, node, admin, run: runRow, learner: await node("learner", ["learner"]), actor: await node("actor", ["actor", "evaluator"]) };
@@ -52,17 +52,24 @@ export async function prepareRound(ctx: Ctx, n: TestNode, l: Lease) {
   }
 }
 
+export function learnReport(l: Lease, verdicts = l.payload.shards.map((s: any) => verdict(s.shard_id))) {
+  const accepted = new Set(verdicts.filter((v: any) => v.outcome === "ingested").map((v: any) => v.shard_id));
+  const rows = l.payload.shards.reduce((n:number,s:any) => n + (accepted.has(s.shard_id) ? s.rows_count : 0), 0);
+  return {kind:"learn_done", session_id:l.sessionId, shard_verdicts:verdicts, rows_added:rows,
+    samples_trained:Math.min(l.payload.run.samples_per_round,l.payload.run.sample_credit + rows*l.payload.run.reuse)};
+}
+
 export async function learnRound(ctx: Ctx, n: TestNode) {
   const l = (await lease(ctx, n, "learner"))!;
   await prepareRound(ctx, n, l);
-  const res = await complete(ctx, n, l.lease_id, { kind: "learn_done", session_id: l.sessionId, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)) });
+  const res = await complete(ctx, n, l.lease_id, learnReport(l));
   expect(res.status).toBe(200);
   return l;
 }
 
-export async function playShard(ctx: Ctx, n: TestNode) {
+export async function playShard(ctx: Ctx, n: TestNode, rows = 1024) {
   const l = (await lease(ctx, n, "actor"))!;
   await upload(ctx, n, l.lease_id, "shard", `shard_${l.lease_id}`);
-  expect((await complete(ctx, n, l.lease_id, { kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: 64 })).status).toBe(200);
+  expect((await complete(ctx, n, l.lease_id, { kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: l.payload.target_evals, rows_count: rows })).status).toBe(200);
   return l;
 }

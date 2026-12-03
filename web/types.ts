@@ -49,8 +49,9 @@ export type Run = Pick<
   | "status"
   | "current_round"
   | "target_rounds"
-  | "evals_per_round"
-  | "shards_per_round"
+  | "samples_per_round"
+  | "reuse"
+  | "total_samples_trained"
   | "milestone_interval"
   | "max_model_lag_rounds"
   | "total_evals"
@@ -140,6 +141,7 @@ export interface RoundMetric {
   total_evals: number;
   games_added: number;
   rows_added: number;
+  samples_trained: number;
   flops_added: number;
   total_flops: number;
   loss_total: number;

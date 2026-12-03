@@ -1,66 +1,187 @@
-// One tick is one simulated second. Task times, arrivals and departures are deterministic.
-import { learnerCanPlay, nextBatchEta, supplyLimit, retryDelay } from "../src/dispatch.ts";
+// One tick is one second. Actor speed is evaluations/second; a completed shard contains whole games.
+import {
+  actorBudget,
+  learnerCanPlay,
+  neededRows,
+  nextBatchEta,
+  shardFitsLag,
+  retryDelay,
+  supplyLimit,
+} from "../src/dispatch.ts";
 
-export function simulate(n, adaptive, churn = false) {
-  const horizon = 7200, batch = 2, lag = 2;
-  const nodes = Array.from({ length: n }, (_, i) => ({ id: i, job: null, until: 0, poll: 0, model: 0, epoch: 0,
-    actorSec: [16, 19, 24, 10, 31, 14][i % 6], learnSec: 59 + i % 4 * 6, measured: null }));
-  let holder = 0, round = 1, checkpoint = 1, lastLearn = 0, learnedSec = null, done = 0, age = 0, stale = 0, busy = 0, rollbacks = 0;
-  let pending = [], learning = [], sinceCheckpoint = [], epoch = 0, rewound = 0;
-  let seed=20261203;
-  const jitter=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return 0.8+0.4*seed/2**32;};
-  const present = (i, t) => !churn || (i === 0 ? t < 3610 : !(i % 3 === 0 && (t < 1700 || t >= 5400)));
+function simulate(count, horizon, churn = false) {
+  const samples = 65536,
+    reuse = 4,
+    lag = 2,
+    perRow = 32,
+    step = 512;
+  const nodes = Array.from({ length: count }, (_, id) => ({
+    id,
+    speed: [2000, 1900, 2500, 1500, 3000, 1700][id % 6],
+    learnSec: 59 + 6 * (id % 4),
+    measured: null,
+    job: null,
+    end: 0,
+    poll: 0,
+    epoch: 0,
+    model: 0,
+    estimate: 0,
+    target: 0,
+  }));
+  let seed = 20261203;
+  const jitter = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return 0.8 + (0.4 * seed) / 2 ** 32;
+  };
+  const present = (n, t) =>
+    !churn ||
+    (n.id === 0 ? t < 3610 : !(n.id % 3 === 0 && (t < 1700 || t >= 5400)));
+  let owner = 0,
+    epoch = 0,
+    round = 1,
+    credit = 0,
+    trained = 0,
+    newRows = 0,
+    busy = 0,
+    stale = 0,
+    rollbacks = 0,
+    rewound = 0;
+  let checkpoint = { round, credit, trained, newRows },
+    since = [],
+    pending = [],
+    learning = [],
+    avgRows = null,
+    roundTime = null;
+  let learnRounds = 0,
+    played = 0;
   for (let t = 1; t <= horizon; t++) {
-    if (holder !== null && !present(holder, t) && t === 4210) {
-      rollbacks++; nodes[holder].job=null; holder=null; epoch++; round=checkpoint;
-      const replay=[...pending,...learning,...sinceCheckpoint];
-      pending=replay.filter(r=>r<=round);
-      rewound+=replay.length-pending.length;
-      sinceCheckpoint=[];
+    const live = nodes.filter((n) => present(n, t));
+    if (churn && t === 4210) {
+      const replay = [...pending, ...learning, ...since];
+      pending = replay.filter((s) => s.model <= checkpoint.round);
+      rewound += replay.length - pending.length;
+      ({ round, credit, trained, newRows } = checkpoint);
+      epoch++;
+      rollbacks++;
       learning = [];
+      since = [];
+      nodes[owner].job = null;
+      owner = null;
     }
-    for (const node of nodes) {
-      if (!present(node.id, t)) continue;
-      if (node.job === "learn") busy++;
-      if (!node.job || node.until !== t) continue;
-      if (node.job === "learn") {
-        for (const r of learning) { age += round - r; done++; }
-        sinceCheckpoint.push(...learning); round++; if (round % 16 === 0) {checkpoint = round;sinceCheckpoint=[];}
-        learning = []; lastLearn = t; learnedSec = node.learnSec;
+    if (owner === null)
+      owner =
+        live.filter((n) => !n.job).sort((a, b) => a.learnSec - b.learnSec)[0]
+          ?.id ?? null;
+    for (const n of live) {
+      if (n.job === "learn") busy++;
+      if (!n.job || n.end !== t) continue;
+      if (n.job === "play") {
+        const actualRows = Math.ceil(n.target / perRow / 32) * 32;
+        const measured = (actualRows * perRow) / (n.end - n.start);
+        n.measured =
+          n.measured === null ? measured : 0.75 * n.measured + 0.25 * measured;
+        played++;
+        if (n.epoch !== epoch) rewound++;
+        else pending.push({ model: n.model, rows: actualRows });
       } else {
-        node.measured = node.actorSec;
-        if (node.epoch !== epoch) rewound++; else if (round - node.model > lag) stale++; else pending.push(node.model);
+        const accepted = learning.reduce((sum, s) => sum + s.rows, 0);
+        const balance = credit + accepted * reuse,
+          spent = Math.floor(Math.min(samples, balance) / step) * step;
+        trained += spent;
+        newRows += accepted;
+        credit = Math.min(samples, balance - spent);
+        avgRows =
+          avgRows === null ? accepted : 0.75 * avgRows + 0.25 * accepted;
+        roundTime = n.learnSec;
+        round++;
+        learnRounds++;
+        since.push(...learning);
+        learning = [];
+        if (round % 16 === 0) {
+          checkpoint = { round, credit, trained, newRows };
+          since = [];
+        }
       }
-      node.job = null; node.poll = t;
+      n.job = null;
+      n.poll = t;
     }
-    const live = nodes.filter((x) => present(x.id,t));
-    const expired = pending.filter((r) => round - r > lag);
-    stale += expired.length; pending = pending.filter((r) => round - r <= lag).sort((a,b)=>a-b);
-    if (holder === null) holder = live.filter((x)=>!x.job).sort((a,b)=>a.learnSec-b.learnSec)[0]?.id ?? null;
-    for (const node of live) {
-      if (node.job || node.poll > t) continue;
-      if (node.id === holder && pending.length >= batch) {
-        node.job = "learn"; node.until = t + node.learnSec; learning = pending.splice(0,batch); continue;
+    const valid = pending.filter((s) => round - s.model <= lag);
+    stale += pending.length - valid.length;
+    pending = valid;
+    for (const n of live) {
+      if (n.job || n.poll > t) continue;
+      const rows = pending.reduce((s, q) => s + q.rows, 0);
+      const need = neededRows(samples, reuse, credit);
+      if (n.id === owner && rows >= need) {
+        n.job = "learn";
+        n.end = t + n.learnSec;
+        learning = pending;
+        pending = [];
+        continue;
       }
-      const actors = live.filter((x)=>x.job==="play");
-      const known = live.filter((x)=>x.measured !== null);
-      const avg = known.length ? known.reduce((s,x)=>s+x.measured,0)/known.length : null;
-      const service = actors.length && avg ? actors.reduce((s,x)=>s+(x.measured??avg),0)/actors.length : avg;
-      const eta = nextBatchEta(batch-pending.length, actors.map((x)=>Math.max(1,t < x.until ? (x.measured??avg??60)-(t-(x.until-x.actorSec)) : 1)));
-      const cap = adaptive ? supplyLimit(batch,lag,learnedSec,batch,service,pending.length<batch ? t-lastLearn : 0,learning.length>0) : 12;
-      if (actors.length + pending.length < cap && (node.id !== holder || learnerCanPlay(eta,node.measured??avg))) {
-        node.job="play"; node.until=t+node.actorSec; node.model=round;node.epoch=epoch;
+      const actors = live.filter((a) => a.job === "play");
+      const arrivals = actors.map((a) => ({
+        rows: a.estimate,
+        seconds: Math.max(
+          1,
+          (a.measured ? a.target / a.measured : 90) - (t - a.start),
+        ),
+      }));
+      const eta = nextBatchEta(need - rows, arrivals);
+      const target = actorBudget(samples, reuse, perRow, n.measured);
+      const learner = live.find((a) => a.job === "learn");
+      const cap = supplyLimit(samples, reuse, lag, avgRows, Boolean(learner));
+      const fits = shardFitsLag(
+        lag,
+        roundTime ?? 60,
+        learner ? learner.end - t : null,
+        n.measured ? target / n.measured : 90,
+      );
+      if (
+        fits &&
+        rows + actors.reduce((s, a) => s + a.estimate, 0) < cap &&
+        (n.id !== owner ||
+          learnerCanPlay(eta, n.measured ? target / n.measured : null))
+      ) {
+        n.job = "play";
+        n.start = t;
+        n.end =
+          t +
+          Math.ceil((Math.ceil(target / perRow / 32) * 32 * perRow) / n.speed);
+        n.target = target;
+        n.estimate = Math.max(1, Math.round(target / perRow));
+        n.model = round;
+        n.epoch = epoch;
       } else {
-        const learnJob=nodes.find((x)=>x.job==="learn" && present(x.id,t));
-        const next=learnJob ? Math.max(1,learnJob.until-t) : (Number.isFinite(eta)?eta:0)+(learnedSec??60);
-        node.poll=t+Math.round(jitter()*retryDelay(node.id===holder && eta>0 ? Math.min(eta,next) : next));
+        const slot = learner
+          ? Math.max(1, learner.end - t)
+          : (Number.isFinite(eta) ? eta : 0) + (roundTime ?? 60);
+        n.poll =
+          t +
+          Math.round(
+            jitter() *
+              retryDelay(
+                n.id === owner && eta > 0 ? Math.min(slot, eta) : slot,
+              ),
+          );
       }
     }
   }
-  return { busy: +(100*busy/horizon).toFixed(1), age: +(age/done).toFixed(3), stale, done, rollbacks, rewound };
+  return {
+    nodes: count,
+    hours: horizon / 3600,
+    churn,
+    seconds_per_round: +(horizon / learnRounds).toFixed(2),
+    learner_busy_pct: +((100 * busy) / horizon).toFixed(2),
+    actual_reuse: +(trained / newRows).toFixed(3),
+    rounds: learnRounds,
+    shards: played,
+    stale,
+    rollbacks,
+    rewound,
+  };
 }
-{
-  for (const n of [1,2,3,6,24,200]) {
-    for (const churn of n===6 ? [false,true] : [false]) console.log(JSON.stringify({ n, churn, adaptive:simulate(n,true,churn), fixed12:simulate(n,false,churn) }));
-  }
-}
+for (const n of [1, 2, 3, 6, 24, 200])
+  console.log(JSON.stringify(simulate(n, 7200)));
+console.log(JSON.stringify(simulate(6, 7200, true)));
+console.log(JSON.stringify(simulate(1, 7 * 86400)));

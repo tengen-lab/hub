@@ -30,7 +30,16 @@ ALTER TABLE training_runs ADD COLUMN session_node TEXT REFERENCES worker_nodes(i
 ALTER TABLE training_runs ADD COLUMN session_id TEXT;
 ALTER TABLE training_runs ADD COLUMN learned_at TEXT;
 ALTER TABLE training_runs ADD COLUMN round_seconds REAL;
-ALTER TABLE training_runs ADD COLUMN absorbed_per_round REAL;
+ALTER TABLE training_runs DROP COLUMN evals_per_round;
+ALTER TABLE training_runs DROP COLUMN evals_per_shard;
+ALTER TABLE training_runs DROP COLUMN shards_per_round;
+ALTER TABLE training_runs ADD COLUMN samples_per_round INTEGER NOT NULL DEFAULT 65536 CHECK (samples_per_round > 0);
+ALTER TABLE training_runs ADD COLUMN reuse INTEGER NOT NULL DEFAULT 4 CHECK (reuse >= 1);
+ALTER TABLE training_runs ADD COLUMN sample_credit INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE training_runs ADD COLUMN total_samples_trained INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE training_runs ADD COLUMN rows_per_round REAL;
+ALTER TABLE round_metrics ADD COLUMN sample_credit INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE round_metrics ADD COLUMN samples_trained INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE worker_nodes ADD COLUMN dispatch_json TEXT;
 ALTER TABLE worker_nodes ADD COLUMN wait_reason TEXT;
 ALTER TABLE worker_nodes ADD COLUMN current_lease_id TEXT;
@@ -176,6 +185,8 @@ CREATE TABLE node_run_speeds (
   run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
   node_id TEXT NOT NULL,
   actor_seconds REAL,
+  actor_evals REAL,
+  actor_rows REAL,
   learner_seconds REAL,
   unit TEXT,
   last_data_at TEXT,
@@ -338,7 +349,7 @@ BEGIN
 END;
 
 CREATE TRIGGER shard_settled AFTER UPDATE OF status ON selfplay_shards
-WHEN OLD.status <> NEW.status
+WHEN OLD.status <> NEW.status AND NEW.settled_at IS OLD.settled_at
 BEGIN
   UPDATE selfplay_shards SET settled_at = CASE WHEN NEW.status <> 'pending' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
     WHERE id = NEW.id;
@@ -381,15 +392,23 @@ END;
 
 -- 提交计数、停用与人工解除。
 CREATE TRIGGER note_data_submitter AFTER UPDATE OF status ON task_leases
-WHEN NEW.status = 'completed' AND NEW.role IN ('actor','evaluator')
+WHEN NEW.status = 'completed' AND NEW.role='evaluator'
 BEGIN
-  INSERT INTO node_run_speeds(run_id,node_id,unit,last_data_at,actor_seconds)
-    SELECT NEW.run_id,NEW.node_id,unit,NEW.completed_at,CASE WHEN NEW.role='actor' THEN
-      MAX(0.001,(julianday(NEW.completed_at)-julianday(NEW.leased_at))*86400) END
-    FROM verification_units WHERE node_id=NEW.node_id
+  INSERT INTO node_run_speeds(run_id,node_id,unit,last_data_at)
+    SELECT NEW.run_id,NEW.node_id,unit,NEW.completed_at FROM verification_units WHERE node_id=NEW.node_id
+    ON CONFLICT(run_id,node_id) DO UPDATE SET last_data_at=excluded.last_data_at,unit=excluded.unit;
+END;
+
+CREATE TRIGGER measure_shard AFTER INSERT ON selfplay_shards
+BEGIN
+  INSERT INTO node_run_speeds(run_id,node_id,unit,last_data_at,actor_seconds,actor_evals,actor_rows)
+    SELECT NEW.run_id,NEW.node_id,v.unit,NEW.created_at,
+      MAX(0.001,(julianday(NEW.created_at)-julianday(l.leased_at))*86400),NEW.evals_spent,NEW.rows_count
+    FROM verification_units v JOIN task_leases l ON l.id=NEW.id WHERE v.node_id=NEW.node_id
     ON CONFLICT(run_id,node_id) DO UPDATE SET last_data_at=excluded.last_data_at,unit=excluded.unit,
-      actor_seconds=CASE WHEN excluded.actor_seconds IS NULL THEN actor_seconds
-        ELSE COALESCE(actor_seconds*0.75+excluded.actor_seconds*0.25,excluded.actor_seconds) END;
+      actor_seconds=COALESCE(actor_seconds*0.75+excluded.actor_seconds*0.25,excluded.actor_seconds),
+      actor_evals=COALESCE(actor_evals*0.75+excluded.actor_evals*0.25,excluded.actor_evals),
+      actor_rows=COALESCE(actor_rows*0.75+excluded.actor_rows*0.25,excluded.actor_rows);
 END;
 
 CREATE TRIGGER open_verification_gate AFTER UPDATE OF opened_at ON verification_gate

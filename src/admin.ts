@@ -187,9 +187,6 @@ const RUN_NUMBER_FIELDS = [
   "seed",
   "priority",
   "target_rounds",
-  "evals_per_round",
-  "evals_per_shard",
-  "shards_per_round",
   "milestone_interval",
   "max_model_lag_rounds",
 ];
@@ -199,6 +196,9 @@ export async function handleAdminCreateRun(
   admin: Identity,
   body: Record<string, unknown>,
 ) {
+  const fields = ["game","arm","title","config_overrides","samples_per_round","reuse",...RUN_NUMBER_FIELDS];
+  const unknown = Object.keys(body).find(k => !fields.includes(k));
+  if (unknown) return Response.json({error: `Unknown run parameter: ${unknown}`}, {status:400});
   const game = String(body.game ?? "").trim();
   const arm = String(body.arm ?? "").trim();
   const title = String(body.title ?? `${game} ${arm}`).trim();
@@ -221,9 +221,12 @@ export async function handleAdminCreateRun(
   const seed = Math.floor(Number(body.seed ?? 17));
   const priority = Math.floor(Number(body.priority ?? 10));
   const targetRounds = Math.max(0, Math.floor(Number(body.target_rounds ?? 0)));
-  const evalsPerRound = Math.max(64, Math.floor(Number(body.evals_per_round ?? 32000)));
-  const evalsPerShard = Math.max(64, Math.floor(Number(body.evals_per_shard ?? 16000)));
-  const shardsPerRound = Math.max(1, Math.floor(Number(body.shards_per_round ?? 2)));
+  const samples = body.samples_per_round === undefined ? 65536 : body.samples_per_round;
+  const reuse = body.reuse === undefined ? 4 : body.reuse;
+  if (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 1 ||
+      typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1) {
+    return Response.json({ error: "samples_per_round and reuse must be positive integers" }, { status: 400 });
+  }
   const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 32)));
   const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 32)));
   const overrides =
@@ -234,10 +237,9 @@ export async function handleAdminCreateRun(
   await env.DB.prepare(
     `INSERT INTO training_runs (
        id, title, game, arm, seed, status, priority,
-       current_round, target_rounds, evals_per_round, evals_per_shard,
-       shards_per_round, milestone_interval, max_model_lag_rounds,
+       current_round, target_rounds, samples_per_round, reuse, milestone_interval, max_model_lag_rounds,
        config_overrides_json, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       runId,
@@ -247,9 +249,8 @@ export async function handleAdminCreateRun(
       seed,
       priority,
       targetRounds,
-      evalsPerRound,
-      evalsPerShard,
-      shardsPerRound,
+      samples,
+      reuse,
       milestoneInterval,
       maxLag,
       overrides,

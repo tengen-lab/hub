@@ -29,14 +29,14 @@ it("keeps the offered download references and signs only the worker response", a
   const played = await playShard(ctx, actor);
   const l = (await lease(ctx, learner, "learner"))!;
   const learnProof = await stored(l.lease_id);
-  expect(learnProof.shards).toEqual([{ shard_id: played.lease_id, node_id: actor.nodeId, model_rounds: [1] }]);
+  expect(learnProof.shards).toEqual([{ shard_id: played.lease_id, node_id: actor.nodeId, model_rounds: [1], rows_count: 1024 }]);
   expect(learnProof.files).toHaveLength(2);
   expect(await fetchFile(l.payload.shards[0].url)).toBe(`shard_${played.lease_id}`);
   expect(await fetchFile(l.payload.verify_models[0].url)).toBe("actor_model_1");
 });
 
 it("expires replay receipts after a day and keeps pending shards usable after their producer lease is gone", async () => {
-  const { ctx, actor, learner, run } = await setup({ evals_per_shard: 1234 });
+  const { ctx, actor, learner, run } = await setup();
   const db = ctx.env.DB;
   await learnRound(ctx, learner);
   const played = await playShard(ctx, actor);
@@ -44,14 +44,14 @@ it("expires replay receipts after a day and keeps pending shards usable after th
   const retry = () => complete(ctx, actor, played.lease_id, { kind: "self_play_done" });
   await pruneTrainingHistory(db, last + DAY - 1);
   expect(await (await retry()).json()).toEqual({ ok: true, next: null });
-  await db.prepare("UPDATE training_runs SET evals_per_shard=2000 WHERE id=?").bind(run.id).run();
+  await db.prepare("UPDATE node_run_speeds SET actor_evals=2000 WHERE run_id=?").bind(run.id).run();
   await pruneTrainingHistory(db, last + 4 * DAY);
   expect((await retry()).status).toBe(404);
   const l = (await lease(ctx, learner, "learner"))!;
-  expect(l.payload.shards[0]).toMatchObject({ shard_id: played.lease_id, target_evals: 1234 });
+  expect(l.payload.shards[0]).toMatchObject({ shard_id: played.lease_id, target_evals: played.payload.target_evals });
   await pruneTrainingHistory(db, last + 5 * DAY);
   await prepareRound(ctx, learner, l);
-  expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", session_id: l.sessionId, shard_verdicts: [verdict(played.lease_id)] })).status).toBe(200);
+  expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: l.sessionId, shard_verdicts: [verdict(played.lease_id)] })).status).toBe(200);
 });
 
 it("collects covered shards and deleted uploads while preserving totals, quota, diagnostics, scores and audit", async () => {
@@ -95,9 +95,9 @@ it("collects covered shards and deleted uploads while preserving totals, quota, 
   learner.sessions = [];
   const recovered = (await lease(ctx, learner, "learner"))!;
   expect(recovered.payload.run).toMatchObject({ id: run.id, epoch: 1, current_round: 2 });
-  expect(recovered.payload.shards[0]).toMatchObject({ shard_id: replay.lease_id, target_evals: 16000 });
+  expect(recovered.payload.shards[0]).toMatchObject({ shard_id: replay.lease_id, target_evals: replay.payload.target_evals });
   await prepareRound(ctx, learner, recovered);
-  expect((await complete(ctx, learner, recovered.lease_id, { kind: "learn_done", session_id: recovered.sessionId, shard_verdicts: [verdict(replay.lease_id)] })).status).toBe(200);
+  expect((await complete(ctx, learner, recovered.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: recovered.sessionId, shard_verdicts: [verdict(replay.lease_id)] })).status).toBe(200);
   expect((await persistent())[1]).toEqual(before[1]);
 });
 

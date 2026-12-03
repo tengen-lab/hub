@@ -70,9 +70,10 @@ export interface TrainingRunRow {
   priority: number;
   current_round: number;
   target_rounds: number;
-  evals_per_round: number;
-  evals_per_shard: number;
-  shards_per_round: number;
+  samples_per_round: number;
+  reuse: number;
+  sample_credit: number;
+  total_samples_trained: number;
   milestone_interval: number;
   max_model_lag_rounds: number;
   total_evals: number;
@@ -90,7 +91,7 @@ export interface TrainingRunRow {
   session_id: string | null;
   learned_at: string | null;
   round_seconds: number | null;
-  absorbed_per_round: number | null;
+  rows_per_round: number | null;
   latest_resume_round: number;
   config_overrides_json: string;
   created_by: string | null;

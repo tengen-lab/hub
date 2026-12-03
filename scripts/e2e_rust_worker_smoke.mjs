@@ -198,9 +198,8 @@ async function main() {
         game: "go9",
         arm: "mini",
         target_rounds: 2,
-        evals_per_round: 256,
-        evals_per_shard: 128,
-        shards_per_round: 2,
+        samples_per_round: 512,
+        reuse: 4,
         milestone_interval: 2,
       },
     });
@@ -235,13 +234,21 @@ async function main() {
       "join", "--roles", "learner", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
     ]);
 
-    // 3. Two Self-Play shards on contributor Rust Actor
-    for (let i = 0; i < 2; i++) {
+    // A shard finishes whole games, so the number needed for this round can vary.
+    let rows = 0, shardCount = 0;
+    while (rows < 128 && shardCount < 128) {
       await runCmd(BIN, [
         "--config", workerCfgBob,
         "join", "--roles", "actor", "--run", runId, "--games", "go9", "--driver", "rust-rollout", "--once",
       ]);
+      const result = await runCmd("npx", ["wrangler","d1","execute","tengen-hub","--local","--persist-to",persistDir,
+        "--json","--command",`SELECT COUNT(*) AS shards, COALESCE(SUM(rows_count),0) AS rows FROM selfplay_shards WHERE run_id='${runId}' AND status='pending'`], { cwd:HUB_DIR });
+      const progress = JSON.parse(result.out)[0].results[0];
+      assert.ok(progress.shards > shardCount, "actor did not submit a shard");
+      shardCount = progress.shards;
+      rows = progress.rows;
     }
+    assert.ok(rows >= 128, "actor did not supply enough root positions");
 
     const beforeLearning = await jsonReq("/api/v1/dashboard/overview");
     assert.equal(beforeLearning.data.leaderboard.find((u) => u.user_id === bob.user.id).evals_contributed, 0);
@@ -270,7 +277,7 @@ async function main() {
     assert.match(runDetail.data.run.latest_resume_sha256, /^[0-9a-f]{64}$/);
     assert.equal(runDetail.data.evals[0].checkpoint_key, runDetail.data.run.latest_actor_model_key);
     assert.ok(runDetail.data.evals[0].games_played > 0);
-    assert.equal(runDetail.data.recent_shards.filter((s) => s.status === "consumed").length, 2);
+    assert.equal(runDetail.data.recent_shards.filter((s) => s.status === "consumed").length, Math.min(40, shardCount));
 
     const overview = await jsonReq("/api/v1/dashboard/overview");
     assert.equal(overview.status, 200);

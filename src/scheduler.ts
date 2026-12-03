@@ -115,9 +115,9 @@ function toRunSummary(run: TrainingRunRow) {
     current_round: run.current_round,
     epoch: run.epoch,
     target_rounds: run.target_rounds,
-    evals_per_round: run.evals_per_round,
-    evals_per_shard: run.evals_per_shard,
-    shards_per_round: run.shards_per_round,
+    samples_per_round: run.samples_per_round,
+    reuse: run.reuse,
+    sample_credit: run.sample_credit,
     milestone_interval: run.milestone_interval,
     max_model_lag_rounds: run.max_model_lag_rounds,
     total_evals: run.total_evals,
@@ -277,7 +277,7 @@ export async function leaseNextTask(
   const ownerEta = Math.min(...owned.map((c) => c.eta));
   const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
   let waitingEta = holding && ownerEta > 0 ? ownerEta : Infinity;
-  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds } of phase==="learn"?warmFirst:candidates) {
+  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const files = new Set<string>();
@@ -288,7 +288,7 @@ export async function leaseNextTask(
     const grant = async (payload: {
       kind: string;
       target_evals?: number;
-      shards?: { shard_id: string; node_id: string | null; model_rounds: number[] }[];
+      shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number }[];
       session_id?: string | null;
       upload_resume?: boolean;
       is_milestone?: boolean;
@@ -299,8 +299,8 @@ export async function leaseNextTask(
       const kind = payload.kind;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
       const stored = {
-        kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals,
-        shards: payload.shards?.map(({ shard_id, node_id, model_rounds }) => ({ shard_id, node_id, model_rounds })),
+        kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? estimatedRows : undefined,
+        shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
         session_id: payload.session_id, upload_resume: payload.upload_resume, is_milestone: payload.is_milestone,
         report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
       };
@@ -318,17 +318,19 @@ export async function leaseNextTask(
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
            AND (?2 <> 'actor' OR (r.current_round = ?3 AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
              (${pendingSupply("r.id","?6")}) +
-             (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < ?14))
+             (SELECT COALESCE(SUM(t.payload_json->>'$.estimated_rows'),0) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased' AND t.expires_at>?6) < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
              AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
-           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS
+           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS (
+             SELECT 1 FROM json_each(?5,'$.shards') j LEFT JOIN selfplay_shards s ON s.id=j.value->>'$.shard_id'
+             WHERE s.id IS NULL OR s.status<>'pending') AND NOT EXISTS
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round')))`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit, run.session_node, run.session_id), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -460,17 +462,11 @@ export async function leaseNextTask(
             signature_json: string;
           }>();
 
-        const totalPendingEvals = pendingShards.reduce((s, x) => s + x.evals_spent, 0);
+        const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
         const isBootstrap = run.current_round === 0 && !run.latest_actor_model_key;
-        const shardsReady =
-          pendingShards.length >= run.shards_per_round ||
-          (pendingShards.length >= 1 && totalPendingEvals >= run.evals_per_round);
-
-        if (isBootstrap || shardsReady) {
+        if (isBootstrap || pendingRows >= supply.needed_rows) {
           const targetRound = run.current_round + 1;
-          const selectedShards = isBootstrap
-            ? []
-            : pendingShards.slice(0, Math.max(run.shards_per_round * 2, 1));
+          const selectedShards = isBootstrap ? [] : pendingShards;
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
@@ -538,12 +534,12 @@ export async function leaseNextTask(
         waitingEta = Math.min(waitingEta, ownerEta);
         continue;
       }
-      if (supply.pending + supply.in_flight < supply.limit) {
+      if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
           model_round: run.current_round,
-          target_evals: run.evals_per_shard,
+          target_evals: targetEvals,
           model_download: {
             url: await download(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
@@ -560,7 +556,7 @@ export async function leaseNextTask(
   }
 
   const playable = candidates.filter((c) => c.run.status === "active" && c.run.latest_actor_model_key && hasMoreRounds(c.run));
-  const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending + supply.in_flight >= supply.limit);
+  const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending_rows + supply.in_flight_rows >= supply.limit_rows);
   const reason = enough ? "enough_workers" : runs.length ? "waiting_for_work" : "no_active_runs";
   await idle(reason);
 
@@ -705,7 +701,10 @@ export async function completeLease(
     const modelRound = lease.model_round ?? 0;
     const evalsSpent = Math.max(0, Math.floor(Number(rep.evals_spent ?? 0)));
     const gamesCount = Math.max(0, Math.floor(Number(rep.games_count ?? 0)));
-    const rowsCount = Math.max(0, Math.floor(Number(rep.rows_count ?? 0)));
+    const rowsCount = rep.rows_count;
+    if (typeof rowsCount !== "number" || !Number.isSafeInteger(rowsCount) || rowsCount < 0) {
+      return { status: 400, body: { error: "invalid_rows_count" } };
+    }
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const isStale = rep.epoch !== payload.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = lease.id;
@@ -847,7 +846,8 @@ export async function completeLease(
 
     const evalsAdded = Math.max(0, Math.floor(Number(rep.evals_added ?? 0)));
     const gamesAdded = Math.max(0, Math.floor(Number(rep.games_added ?? 0)));
-    const rowsAdded = Math.max(0, Math.floor(Number(rep.rows_added ?? 0)));
+    const rowsAdded = rep.rows_added;
+    const samplesTrained = rep.samples_trained;
     const flopsAdded = Math.max(0, Number(rep.flops_added ?? 0));
     const lossTotal = Number(rep.loss_total ?? 0);
     const lossPolicy = Number(rep.loss_policy ?? 0);
@@ -859,6 +859,15 @@ export async function completeLease(
     if (!verdicts) return { status: 400, body: { error: "invalid_shard_verdicts" } };
     const ingested = verdicts.filter((v) => v.outcome === "ingested");
     const quarantined = verdicts.filter((v) => v.outcome !== "deferred" && v.outcome !== "ingested");
+
+    const offeredRows = offered.reduce((sum, shard, i) => sum + (verdicts[i].outcome === "ingested" ? shard.rows_count : 0), 0);
+    if (typeof rowsAdded !== "number" || !Number.isSafeInteger(rowsAdded) || rowsAdded < 0 || rowsAdded > offeredRows ||
+        typeof samplesTrained !== "number" || !Number.isSafeInteger(samplesTrained) || samplesTrained < 0) {
+      return { status: 400, body: { error: "invalid_training_counts" } };
+    }
+    const balance = run.sample_credit + rowsAdded * run.reuse;
+    if (samplesTrained > Math.min(run.samples_per_round, balance)) return { status: 400, body: { error: "training_credit_exceeded" } };
+    const credit = Math.min(run.samples_per_round, balance - samplesTrained);
 
     const newTotalEvals = run.total_evals + evalsAdded;
     const newTotalGames = run.total_games + gamesAdded;
@@ -875,11 +884,11 @@ export async function completeLease(
       env.DB.prepare(
         `UPDATE training_runs
          SET current_round = ?, status = CASE WHEN verification_pause_reason IS NOT NULL THEN 'paused' ELSE ? END, worker_driver = COALESCE(worker_driver, ?),
-             total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?,
+             total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?, total_samples_trained = total_samples_trained + ?, sample_credit = ?,
              latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
              session_id=?, session_node=?, learned_at=?,
              round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + ? * 0.25, ?) END,
-             absorbed_per_round=CASE WHEN ?=1 THEN absorbed_per_round ELSE COALESCE(absorbed_per_round * 0.75 + ? * 0.25, ?) END,
+             rows_per_round=CASE WHEN ?=1 THEN rows_per_round ELSE COALESCE(rows_per_round * 0.75 + ? * 0.25, ?) END,
              latest_resume_key = COALESCE(?, latest_resume_key),
              latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
              latest_resume_round = COALESCE(?, latest_resume_round),
@@ -892,11 +901,11 @@ export async function completeLease(
         newTotalEvals,
         newTotalGames,
         newTotalRows,
-        newTotalFlops,
+        newTotalFlops, samplesTrained, credit,
         actorArt.object_key,
         actorArt.sha256,
         actorArt.size_bytes,
-        sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, ingested.length, ingested.length, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
+        sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
         nowIso,
         run.id,
@@ -905,8 +914,8 @@ export async function completeLease(
         `INSERT OR REPLACE INTO round_metrics (
            run_id, round, evals_added, total_evals, games_added, rows_added,
            flops_added, total_flops, loss_total, loss_policy, loss_value,
-           wall_sec, shards_ingested, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           wall_sec, shards_ingested, samples_trained, sample_credit, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         run.id,
         newRound,
@@ -920,7 +929,7 @@ export async function completeLease(
         lossPolicy,
         lossValue,
         wallSec,
-        ingested.length,
+        ingested.length, samplesTrained, credit,
         nowIso,
       ),
       env.DB.prepare(

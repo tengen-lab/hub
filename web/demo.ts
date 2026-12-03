@@ -113,7 +113,7 @@ export function demoData(): DemoData {
         c.policy[1] + (c.policy[0] - c.policy[1]) * Math.exp(-4.2 * t) + bump * 0.7 + gauss(r) * 0.022;
       const value =
         c.value[1] + (c.value[0] - c.value[1]) * Math.exp(-3.1 * t) + bump * 0.3 + gauss(r) * 0.012;
-      const add = Math.round(c.evalsPerRound * (0.97 + r() * 0.06));
+      const add = i === 1 ? 0 : Math.round(c.evalsPerRound * (0.97 + r() * 0.06));
       const g = Math.round(add / c.evalsPerGame);
       evals += add;
       games += g;
@@ -126,6 +126,7 @@ export function demoData(): DemoData {
         total_evals: evals,
         games_added: g,
         rows_added: g * c.rowsPerGame,
+        samples_trained: Math.min(65536, 4 * g * c.rowsPerGame),
         flops_added: add * c.flopsPerEval,
         total_flops: flops,
         loss_total: policy + value,
@@ -189,8 +190,8 @@ export function demoData(): DemoData {
       status: c.status,
       current_round: c.round,
       target_rounds: c.target,
-      evals_per_round: c.evalsPerRound,
-      shards_per_round: c.shards,
+      samples_per_round: 65536, reuse: 4,
+      total_samples_trained: metrics.reduce((n,m) => n + m.samples_trained, 0),
       milestone_interval: c.milestone,
       max_model_lag_rounds: 4,
       total_evals: evals,

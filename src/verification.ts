@@ -19,6 +19,7 @@ export interface OfferedShard {
   shard_id: string;
   node_id: string;
   model_rounds: number[];
+  rows_count: number;
 }
 
 interface Verdict {
@@ -86,42 +87,42 @@ export function assessEvidence(db: D1Database, node: string, run: string, source
 }
 
 export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string, credited: Set<string>) {
-  const stmts: D1PreparedStatement[] = [];
-  const evidence: D1PreparedStatement[] = [];
-  for (const [i, v] of verdicts.entries()) {
-    const node = offered[i].node_id;
-    const ingested = v.outcome === "ingested";
-    const status = ingested ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined";
-    // 分片触发器复核吸收资格并同步清理计时，见 docs/d1-triggers.md。
-    stmts.push(db.prepare(
-      `UPDATE selfplay_shards SET status = ?, consumed_in_round = ?, quarantine_reason = ?,
-         credited = MAX(credited, ?), verdict = ?, verdict_reason = ?, reason_code = ?, games_skipped = ?, log_e = ?, evals_verified = ?, games_verified = ?
-       WHERE id = ? AND (status = 'pending' OR ? = 'consumed')`,
-    ).bind(status, ingested ? round : null, status === "quarantined" ? v.reason ?? v.outcome : null,
-      Number(ingested), v.outcome, v.reason, v.reason_code ?? null, v.games_skipped ?? 0, v.log_e, v.evals_verified, v.games_verified, v.shard_id, status));
-    if (ingested && !credited.has(v.shard_id)) {
-      stmts.push(db.prepare(
-        `UPDATE worker_nodes SET evals_contributed = evals_contributed + ?, games_contributed = games_contributed + ?
-         WHERE id = ?`,
-      ).bind(v.evals_verified, v.games_verified, node), db.prepare(
-        `UPDATE user_profiles SET evals_contributed = evals_contributed + ?, games_contributed = games_contributed + ?
-         WHERE user_id = (SELECT user_id FROM selfplay_shards WHERE id = ?)`,
-      ).bind(v.evals_verified, v.games_verified, v.shard_id));
-      if (v.outcomes.length) stmts.push(db.prepare(
-        `INSERT INTO node_outcomes (run_id, node_id, model_round, rule, first_wins, draws, second_wins)
-         SELECT ?1, ?2, value->>'$.model_round', value->>'$.rule', value->>'$.first_wins', value->>'$.draws', value->>'$.second_wins'
-         FROM json_each(?3) WHERE true ON CONFLICT(run_id, model_round, rule, node_id) DO UPDATE SET
-           first_wins = first_wins + excluded.first_wins, draws = draws + excluded.draws, second_wins = second_wins + excluded.second_wins`,
-      ).bind(runId, node, JSON.stringify(v.outcomes)));
-    }
-    if (v.outcome !== "deferred") {
-      // Replaying a shard after rollback must not count its statistical evidence twice.
-      const logE = credited.has(v.shard_id) ? null : v.log_e;
-      evidence.push(...assessEvidence(db, node, runId, `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`, v.reason_code, logE));
-    }
+  if (!verdicts.length) return [];
+  const data = verdicts.map((v,i) => ({
+    ...v, node_id: offered[i].node_id, credit: v.outcome === "ingested" && !credited.has(v.shard_id),
+    status: v.outcome === "ingested" ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined",
+  }));
+  const json = JSON.stringify(data);
+  // ingest_pending_shard rejects a concurrent quarantine and rolls back the entire round (docs/d1-triggers.md).
+  const stmts = [db.prepare(`UPDATE selfplay_shards AS s SET status=v.value->>'$.status',
+    consumed_in_round=CASE WHEN v.value->>'$.outcome'='ingested' THEN ?2 END,
+    quarantine_reason=CASE WHEN v.value->>'$.status'='quarantined' THEN COALESCE(v.value->>'$.reason',v.value->>'$.outcome') END,
+    settled_at=CASE WHEN v.value->>'$.status'<>'pending' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
+    credited=MAX(s.credited,v.value->>'$.outcome'='ingested'),verdict=v.value->>'$.outcome',verdict_reason=v.value->>'$.reason',
+    reason_code=v.value->>'$.reason_code',games_skipped=COALESCE(v.value->>'$.games_skipped',0),log_e=v.value->>'$.log_e',
+    evals_verified=v.value->>'$.evals_verified',games_verified=v.value->>'$.games_verified'
+    FROM json_each(?1) v WHERE s.id=v.value->>'$.shard_id' AND (s.status='pending' OR v.value->>'$.outcome'='ingested')`).bind(json,round)];
+  if (data.some(v => v.credit)) {
+    stmts.push(db.prepare(`WITH totals AS (SELECT value->>'$.node_id' AS node,SUM(value->>'$.evals_verified') AS evals,
+      SUM(value->>'$.games_verified') AS games FROM json_each(?) WHERE value->>'$.credit' GROUP BY node)
+      UPDATE worker_nodes SET evals_contributed=evals_contributed+t.evals,games_contributed=games_contributed+t.games
+      FROM totals t WHERE id=t.node`).bind(json),
+    db.prepare(`WITH totals AS (SELECT s.user_id,SUM(v.value->>'$.evals_verified') AS evals,SUM(v.value->>'$.games_verified') AS games
+      FROM json_each(?) v JOIN selfplay_shards s ON s.id=v.value->>'$.shard_id' WHERE v.value->>'$.credit' GROUP BY s.user_id)
+      UPDATE user_profiles AS p SET evals_contributed=evals_contributed+t.evals,games_contributed=games_contributed+t.games
+      FROM totals t WHERE p.user_id=t.user_id`).bind(json));
+    if (data.some(v => v.credit && v.outcomes.length)) stmts.push(db.prepare(
+      `INSERT INTO node_outcomes(run_id,node_id,model_round,rule,first_wins,draws,second_wins)
+      SELECT ?1,v.value->>'$.node_id',o.value->>'$.model_round',o.value->>'$.rule',
+        SUM(o.value->>'$.first_wins'),SUM(o.value->>'$.draws'),SUM(o.value->>'$.second_wins')
+      FROM json_each(?2) v,json_each(v.value,'$.outcomes') o WHERE v.value->>'$.credit' GROUP BY 2,3,4
+      ON CONFLICT(run_id,model_round,rule,node_id) DO UPDATE SET first_wins=first_wins+excluded.first_wins,
+        draws=draws+excluded.draws,second_wins=second_wins+excluded.second_wins`).bind(runId,json));
   }
-  // All shards included in this checkpoint are consumed before quarantining the remaining backlog.
-  return [...stmts, ...evidence];
+  // Apply evidence in shard order, after every accepted shard has been settled.
+  for (const v of data) if (v.outcome !== "deferred") stmts.push(...assessEvidence(db,v.node_id,runId,
+    `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`,v.reason_code,credited.has(v.shard_id) ? null : v.log_e));
+  return stmts;
 }
 
 export async function readEvalReport(env: Env, upload: UploadRow, game: string, milestone: number, requireGames: boolean) {

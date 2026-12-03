@@ -593,10 +593,10 @@ function Usage({ d }: { d: RunDetail }) {
       <Facts
         items={[
           ...(d.supply ? [
-            ["棋谱供给", `待吸收 ${d.supply.pending} 份，在途 ${d.supply.in_flight} 份，上限 ${d.supply.limit} 份`],
+            ["棋谱供给", `待吸收 ${int(d.supply.pending_rows)} 个局面，在途约 ${int(d.supply.in_flight_rows)} 个，上限 ${int(d.supply.limit_rows)} 个`],
             ...(d.supply.round_seconds ? [["学习用时", `约 ${Math.round(d.supply.round_seconds)} 秒一轮`]] : []),
             ...(d.supply.shard_seconds ? [["对弈用时", `约 ${Math.round(d.supply.shard_seconds)} 秒一份`]] : []),
-            ...(d.supply.pending + d.supply.in_flight >= d.supply.limit ? [["供给状态", "算力已够，等待中"]] : []),
+            ...(d.supply.pending_rows + d.supply.in_flight_rows >= d.supply.limit_rows ? [["供给状态", "算力已够，等待中"]] : []),
           ] as [string,string][] : []),
           ["任务占用时长", `${hours(u.lease_seconds)} 小时`],
           ["估算花费", u.cost.estimated === null ? "未设单价" : money(u.cost.estimated, u.cost.currency)],
@@ -608,8 +608,9 @@ function Usage({ d }: { d: RunDetail }) {
           ["自对弈棋局", `${cnText(r.total_games)} 盘`],
           ["训练局面", `${cnText(r.total_rows)} 个`],
           ["累计计算量", `${fmtP(r.total_flops / 1e15)} PFLOPs`],
-          ["每轮评估次数", cnText(r.evals_per_round)],
-          ["每轮分片数", r.shards_per_round],
+          ["每轮学习条数", int(r.samples_per_round)],
+          ["每个新局面的学习额度", `${r.reuse} 条`],
+          ["每个新局面平均学了几遍", r.total_rows ? `${(r.total_samples_trained / r.total_rows).toFixed(2)} 遍` : "—"],
           ["允许权重落后", `${r.max_model_lag_rounds} 轮`],
           ["当前权重校验", (r.latest_actor_model_sha256 || "—").slice(0, 12)],
           ["档案编号", r.id],

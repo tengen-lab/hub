@@ -50,11 +50,11 @@ describe("open-ended runs", () => {
     const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE id = ?")
       .bind(foreign.lease_id).first<string>("id");
     for (const bad of [[verdict(foreignId!, { outcome: "rejected", reason_code: "violation" })], [], [verdict(other!.id), verdict(other!.id)]]) {
-      const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", session_id: current.sessionId, shard_verdicts: bad });
+      const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: current.sessionId, shard_verdicts: bad });
       expect(rejected.status).toBe(400);
     }
     expect((await complete(ctx, learner, current.lease_id, {
-      kind: "learn_done", session_id: current.sessionId, shard_verdicts: [verdict(other!.id, { outcome: "deferred" })],
+      kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: current.sessionId, shard_verdicts: [verdict(other!.id, { outcome: "deferred" })],
     })).status).toBe(200);
     const row = await ctx.env.DB.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(other!.id).first();
     expect(row).toEqual({ status: "pending" });
@@ -109,7 +109,7 @@ describe("artifact uploads", () => {
     const l = (await lease(ctx, learner, "learner"))!;
     const done = async () => {
       const res = await complete(ctx, learner, l.lease_id, {
-        kind: "learn_done",
+        kind: "learn_done", rows_added: 0, samples_trained: 0,
         shard_verdicts: [], session_id: "test-session",
         actor_model: { object_key: "runs/other/model.pt", sha256: "x", size_bytes: 1 },
       });

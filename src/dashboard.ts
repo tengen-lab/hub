@@ -36,7 +36,7 @@ export async function getDashboardOverview(env: Env) {
          (SELECT loss_total FROM round_metrics m WHERE m.run_id = r.id ORDER BY round DESC LIMIT 1) AS latest_loss,
          (SELECT elo_estimate FROM eval_results e WHERE e.run_id = r.id AND e.status = 'completed' ORDER BY milestone DESC LIMIT 1) AS latest_elo,
          (SELECT win_rate FROM eval_results e WHERE e.run_id = r.id AND e.status = 'completed' ORDER BY milestone DESC LIMIT 1) AS latest_win_rate,
-         (SELECT COUNT(*) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') AS pending_shards
+         (SELECT COALESCE(SUM(s.rows_count),0) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') AS pending_rows
        FROM training_runs r
        ORDER BY CASE WHEN r.status = 'active' THEN 0 WHEN r.status = 'paused' THEN 1 ELSE 2 END, r.priority DESC, r.updated_at DESC`,
       ).all(),

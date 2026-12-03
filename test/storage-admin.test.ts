@@ -212,7 +212,7 @@ it("rechecks a new shard reference after preview and keeps the file on the sched
   expect(
     (
       await complete(ctx, actor, l.lease_id, {
-        kind: "self_play_done",
+        kind: "self_play_done", rows_count: 1024,
         epoch: 0,
         model_rounds: [1, 4],
       })

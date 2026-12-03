@@ -13,12 +13,12 @@ it("lets one node play, learn from memory, and evaluate without choosing a role"
       const { lease: a } = await take(ctx,solo);
       expect(a.payload.kind).toBe("self_play_batch");
       await upload(ctx,solo,a.lease_id,"shard","moves");
-      expect((await complete(ctx,solo,a.lease_id,{kind:"self_play_done",epoch:0,model_rounds:[round-1]})).status).toBe(200);
+      expect((await complete(ctx,solo,a.lease_id,{kind:"self_play_done",rows_count:1024,epoch:0,model_rounds:[round-1]})).status).toBe(200);
     }
     const { lease: l } = await take(ctx,solo);
     expect(l.payload).toMatchObject({kind:"learn_round",session_id:round===1?null:solo.sessions![0].session_id,resume_download:null});
     await prepareRound(ctx,solo,l);
-    expect((await complete(ctx,solo,l.lease_id,{kind:"learn_done",session_id:l.sessionId,shard_verdicts:l.payload.shards.map((s:any)=>verdict(s.shard_id))})).status).toBe(200);
+    expect((await complete(ctx,solo,l.lease_id,{kind:"learn_done",rows_added:0,samples_trained:0,session_id:l.sessionId,shard_verdicts:l.payload.shards.map((s:any)=>verdict(s.shard_id))})).status).toBe(200);
   }
   expect((await take(ctx,solo)).lease.payload.kind).toBe("eval_milestone");
 });
@@ -29,12 +29,12 @@ it("keeps a live learning session on its owner and leaves long evaluations to an
   const peer=await node("peer", ["learner","actor","evaluator"],["katago"]);
   const l=(await take(ctx,owner)).lease;
   await prepareRound(ctx,owner,l);
-  await complete(ctx,owner,l.lease_id,{kind:"learn_done",session_id:l.sessionId,shard_verdicts:[]});
+  await complete(ctx,owner,l.lease_id,{kind:"learn_done",rows_added:0,samples_trained:0,session_id:l.sessionId,shard_verdicts:[]});
   const protectedOwner=await take(ctx,owner);
   expect(protectedOwner.lease.payload.kind).toBe("self_play_batch");
   expect((await take(ctx,peer)).lease.payload.kind).toBe("eval_milestone");
   const info=await (await ctx.request(`/api/v1/runs/${run.id}`)).json() as any;
-  expect(info.supply).toMatchObject({limit:2,in_flight:1});
+  expect(info.supply).toMatchObject({limit_rows:4096,in_flight_rows:2000});
 });
 
 it("prefers the faster available learner for a cold session", async () => {
@@ -52,7 +52,7 @@ it("replays completion without a second grant and never renews an expired lease"
   expect(l.heartbeat_interval_sec).toBe(120);
   expect(Math.abs(Date.parse(l.expires_at)-Date.now()-600000)).toBeLessThan(2000);
   await prepareRound(ctx,learner,l);
-  const body={node_id:learner.nodeId,report:{kind:"learn_done",session_id:l.sessionId,shard_verdicts:[]},
+  const body={node_id:learner.nodeId,report:{kind:"learn_done",rows_added:0,samples_trained:0,session_id:l.sessionId,shard_verdicts:[]},
     next:{node_id:learner.nodeId,roles:["actor"],games:[],live_sessions:learner.sessions}};
   const submit=()=>ctx.request(`/api/v1/tasks/${l.lease_id}/complete`,{key:learner.key,body});
   const r=await Promise.all([submit(),submit()]); expect(r.every(x=>x.ok)).toBe(true);
@@ -81,10 +81,10 @@ it("continues a ready resident session before cold-starting a higher-priority li
   const {ctx,learner,actor,admin,run}=await setup();
   const first=(await take(ctx,learner,["learner"])).lease;
   await prepareRound(ctx,learner,first);
-  await complete(ctx,learner,first.lease_id,{kind:"learn_done",session_id:first.sessionId,shard_verdicts:[]});
+  await complete(ctx,learner,first.lease_id,{kind:"learn_done",rows_added:0,samples_trained:0,session_id:first.sessionId,shard_verdicts:[]});
   const play=(await take(ctx,actor,["actor"])).lease;
   await upload(ctx,actor,play.lease_id,"shard","ready");
-  await complete(ctx,actor,play.lease_id,{kind:"self_play_done",epoch:0,model_rounds:[1]});
+  await complete(ctx,actor,play.lease_id,{kind:"self_play_done",rows_count:1024,epoch:0,model_rounds:[1]});
   await ctx.request("/api/v1/admin/runs",{cookie:admin.cookie,body:{game:"go9",arm:"mini",priority:200}});
   const warm=(await take(ctx,learner)).lease;
   expect(warm.payload).toMatchObject({kind:"learn_round",run:{id:run.id},target_round:2,session_id:first.sessionId});

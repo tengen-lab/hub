@@ -10,8 +10,8 @@ const remaining = async (ctx: Ctx, kind: string) => (await ctx.env.DB.prepare(
   "SELECT round FROM uploads WHERE kind = ? AND status = 'committed' ORDER BY round",
 ).bind(kind).all<{ round: number }>()).results.map((r) => r.round);
 function learned(l: Lease) {
-  return { kind: "learn_done", session_id: l.sessionId, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)),
-    evals_added: 60, games_added: 2, rows_added: 30, flops_added: 100 };
+  return { kind: "learn_done", samples_trained: l.payload.shards.length ? 120 : 0, session_id: l.sessionId, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)),
+    evals_added: 60, games_added: 2, rows_added: l.payload.shards.length ? 30 : 0, flops_added: 100 };
 }
 
 describe("resident learning and artifact retention", () => {
@@ -113,7 +113,7 @@ describe("resident learning and artifact retention", () => {
     });
     expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='system.run.rollback'").first("n")).toBe(1);
     expect((await complete(ctx, learner, staleLearn.lease_id, learned(staleLearn))).status).toBe(409);
-    const late = await complete(ctx, actor, outstanding.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: [5] });
+    const late = await complete(ctx, actor, outstanding.lease_id, { kind: "self_play_done", rows_count: 1024, epoch: 0, model_rounds: [5] });
     expect(late.status).toBe(200);
     expect((await late.json() as any).quarantined_shards).toHaveLength(1);
     expect(await ctx.env.DB.prepare("SELECT verification_reason FROM worker_nodes WHERE id = ?").bind(actor.nodeId).first("verification_reason")).toBeNull();
@@ -134,7 +134,7 @@ describe("resident learning and artifact retention", () => {
     expect(actorLease.payload.run.epoch).toBe(1);
     expect(new URL(actorLease.payload.model_download.url).pathname).toContain(active.latest_actor_model_key);
     await upload(ctx, actor, actorLease.lease_id, "shard", "new branch");
-    expect((await complete(ctx, actor, actorLease.lease_id, { kind: "self_play_done", epoch: 1, model_rounds: [4] })).status).toBe(200);
+    expect((await complete(ctx, actor, actorLease.lease_id, { kind: "self_play_done", rows_count: 1024, epoch: 1, model_rounds: [4] })).status).toBe(200);
     const next = (await lease(ctx, peer, "learner"))!;
     expect(next.payload.shards).toMatchObject([{ producer_epoch: 1, model_round: 4 }]);
   });
@@ -197,7 +197,7 @@ describe("resident learning and artifact retention", () => {
     const replacement = await node("replacement", ["learner"]);
     await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = '2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
     const [restart, submitted] = await Promise.all([lease(ctx, replacement, "learner"), complete(ctx, actor, actorJob.lease_id,
-      { kind: "self_play_done", epoch: 0, model_rounds: [2] })]);
+      { kind: "self_play_done", rows_count: 1024, epoch: 0, model_rounds: [2] })]);
     expect(submitted.status).toBe(200);
     expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE id=?").bind(actorJob.lease_id).first())
       .toEqual({ status: "quarantined", verdict: "rejected" });
@@ -216,7 +216,7 @@ describe("resident learning and artifact retention", () => {
     expect(replay.payload.shards[0].producer_epoch).toBe(0);
     expect(replay.payload.run.epoch).toBe(1);
     await prepareRound(ctx, peer, replay);
-    expect((await complete(ctx, peer, replay.lease_id, { ...learned(replay), shard_verdicts: [
+    expect((await complete(ctx, peer, replay.lease_id, { ...learned(replay), rows_added: 0, samples_trained: 0, shard_verdicts: [
       verdict(replay.payload.shards[0].shard_id, { outcome: "rejected", reason_code: "violation", reason: "终局后仍有着法",
         evals_verified: 0, games_verified: 0, log_e: 2 }),
     ] })).status).toBe(200);

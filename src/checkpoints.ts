@@ -11,8 +11,9 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
        (latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size) =
          (SELECT object_key, sha256, size_bytes FROM uploads WHERE run_id = r.id AND round = r.latest_resume_round
           AND kind = 'actor_model' AND status = 'committed' AND invalidated = 0 AND deleting = 0),
-       (total_evals, total_games, total_rows, total_flops) =
-         (SELECT SUM(evals_added), SUM(games_added), SUM(rows_added), SUM(flops_added)
+       sample_credit = (SELECT sample_credit FROM round_metrics WHERE run_id=r.id AND round=r.latest_resume_round),
+       (total_evals, total_games, total_rows, total_flops, total_samples_trained) =
+         (SELECT SUM(evals_added), SUM(games_added), SUM(rows_added), SUM(flops_added), SUM(samples_trained)
           FROM round_metrics WHERE run_id = r.id AND round <= r.latest_resume_round)
      WHERE r.id = ?2 AND status = 'active' AND epoch = ?3 AND current_round = ?4 AND latest_resume_round < current_round
        AND NOT EXISTS (

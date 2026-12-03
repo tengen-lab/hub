@@ -87,9 +87,8 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `seed` | 17 | 随机种子 |
 | `priority` | 10 | 派任务的优先级，大的先派 |
 | `target_rounds` | 0 | 训到第几轮停；0 表示一直训，直到暂停或归档 |
-| `evals_per_round` | 32000 | 每轮评估次数 |
-| `evals_per_shard` | 16000 | 每个分片的评估次数 |
-| `shards_per_round` | 2 | 每轮吸收几个分片 |
+| `samples_per_round` | 65536 | 每轮最多学多少条根样本，正整数 |
+| `reuse` | 4 | 每个通过校验的新根局面可学几条，正整数 |
 | `milestone_interval` | 32 | 每几轮评测一次。一次评测要和外部引擎下 120 到 360 盘 |
 | `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
 | `config_overrides` | `{}` | 原样传给 engine 的配置覆盖 |

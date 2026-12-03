@@ -1,16 +1,56 @@
-// Supply includes work in flight and shards waiting for the learner.
-export function supplyLimit(batch: number, lag: number, roundSec: number | null, absorbed: number | null,
-  shardSec: number | null, waitingSec: number, learning = false) {
-  const measured = roundSec !== null && absorbed !== null && absorbed > 0 && shardSec !== null;
-  const target = measured ? batch + Math.ceil(1.25 * (absorbed / roundSec) * shardSec) : 2 * batch;
-  const extra = Math.min(batch, Math.floor(waitingSec / (shardSec ?? roundSec ?? 60)));
-  const usable = (learning ? 0 : batch) + Math.floor(lag * (absorbed || batch));
-  return Math.min(usable, Math.max(batch, target + extra));
+export function neededRows(samples: number, reuse: number, credit: number) {
+  return Math.max(0, Math.ceil((samples - credit) / reuse));
 }
 
-export function nextBatchEta(missing: number, arrivals: number[]) {
-  if (missing <= 0) return 0;
-  return arrivals.length >= missing ? [...arrivals].sort((a, b) => a - b)[missing - 1] : Infinity;
+// A round can absorb extra positions while retaining at most one round's training credit.
+export function supplyLimit(
+  samples: number,
+  reuse: number,
+  lag: number,
+  absorbed: number | null,
+  learning: boolean,
+) {
+  const perRound = Math.max(
+    Math.ceil(samples / reuse),
+    Math.ceil(absorbed ?? 0),
+  );
+  return Math.min(samples, perRound * (lag + (learning ? 0 : 1)));
+}
+
+export function actorBudget(
+  samples: number,
+  reuse: number,
+  evalsPerRow: number,
+  evalsPerSec: number | null,
+) {
+  if (evalsPerSec === null) return 64000;
+  const halfRound = Math.floor(((samples / reuse) * evalsPerRow) / 2);
+  return Math.max(32000, Math.min(halfRound, Math.round(90 * evalsPerSec)));
+}
+
+// An actor using the current model must finish before the learner passes its last usable round.
+export function shardFitsLag(
+  lag: number,
+  roundSeconds: number,
+  remaining: number | null,
+  actorSeconds: number,
+) {
+  return (
+    remaining === null ||
+    (lag > 0 && actorSeconds <= remaining + (lag - 1) * roundSeconds)
+  );
+}
+
+export function nextBatchEta(
+  missingRows: number,
+  arrivals: { seconds: number; rows: number }[],
+) {
+  if (missingRows <= 0) return 0;
+  for (const a of [...arrivals].sort((a, b) => a.seconds - b.seconds)) {
+    missingRows -= a.rows;
+    if (missingRows <= 0) return a.seconds;
+  }
+  return Infinity;
 }
 
 export function learnerCanPlay(eta: number, ownSeconds: number | null) {
@@ -18,11 +58,17 @@ export function learnerCanPlay(eta: number, ownSeconds: number | null) {
 }
 
 export interface Supply {
-  round_seconds: number | null; shard_seconds: number | null; absorbed_per_round: number | null;
-  pending: number; in_flight: number; limit: number;
+  round_seconds: number | null;
+  shard_seconds: number | null;
+  pending_rows: number;
+  in_flight_rows: number;
+  limit_rows: number;
+  needed_rows: number;
 }
 
-// The client jitters waits by up to 20%. Aim for the early edge of the predicted arrival.
 export function retryDelay(seconds: number) {
-  return Math.max(15,Math.min(120,Number.isFinite(seconds) ? Math.floor(seconds / 1.2) : 120));
+  return Math.max(
+    15,
+    Math.min(120, Number.isFinite(seconds) ? Math.floor(seconds / 1.2) : 120),
+  );
 }
