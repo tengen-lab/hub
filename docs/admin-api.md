@@ -51,7 +51,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 ```bash
 curl -sS -X POST $HUB/api/v1/admin/runs \
   -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
-  -d '{"title":"围棋 9 路 b3c128","game":"go9","arm":"b3c128","target_rounds":64}'
+  -d '{"title":"围棋 9 路 b3c128","game":"go9","arm":"b3c128"}'
 ```
 
 `game` 和 `arm` 必填。棋种和常用的 `arm` 用 `GET /api/v1/games` 查；`arm` 不在服务端校验，填了 engine 不认识的规格，节点领到任务后会失败。
@@ -61,16 +61,18 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `title` | 棋种加规格 | 公开显示的标题 |
 | `seed` | 17 | 随机种子 |
 | `priority` | 10 | 派任务的优先级，大的先派 |
-| `target_rounds` | 64 | 总轮数 |
-| `evals_per_round` | 32768 | 每轮评估次数 |
-| `evals_per_shard` | 16384 | 每个分片的评估次数 |
+| `target_rounds` | 0 | 训到第几轮停；0 表示一直训，直到暂停或归档 |
+| `evals_per_round` | 32000 | 每轮评估次数 |
+| `evals_per_shard` | 16000 | 每个分片的评估次数 |
 | `shards_per_round` | 2 | 每轮吸收几个分片 |
-| `milestone_interval` | 8 | 每几轮评测一次 |
-| `max_model_lag_rounds` | 4 | 棋谱所用权重最多允许落后几轮 |
+| `milestone_interval` | 32 | 每几轮评测一次。一次评测要和外部引擎下 120 到 360 盘 |
+| `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
 | `max_pending_shards` | 12 | 最多积压几个没吸收的分片 |
 | `config_overrides` | `{}` | 原样传给 engine 的配置覆盖 |
 
 新训练线建好就是 `active`，有节点在线会立刻开始派任务。
+
+评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。
 
 ## 出错时
 

@@ -11,7 +11,7 @@ const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: str
   report: { role: "evaluator", maxBytes: 20 * MB, dir: "evals", ext: "json" },
   actor_model: { role: "learner", maxBytes: 1024 * MB, dir: "models", ext: "pt" },
   // 单次 PUT 的上限是 5 GiB
-  resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt" },
+  resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.gz" },
   milestone: { role: "learner", maxBytes: 1024 * MB, dir: "milestones", ext: "pt" },
   meta: { role: "learner", maxBytes: 20 * MB, dir: "milestones", ext: "json" },
 };

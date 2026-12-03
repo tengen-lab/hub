@@ -195,11 +195,11 @@ export async function handleAdminCreateRun(
   const seed = Math.floor(Number(body.seed ?? 17));
   const priority = Math.floor(Number(body.priority ?? 10));
   const targetRounds = Math.max(0, Math.floor(Number(body.target_rounds ?? 0)));
-  const evalsPerRound = Math.max(64, Math.floor(Number(body.evals_per_round ?? 32768)));
-  const evalsPerShard = Math.max(64, Math.floor(Number(body.evals_per_shard ?? 16384)));
+  const evalsPerRound = Math.max(64, Math.floor(Number(body.evals_per_round ?? 32000)));
+  const evalsPerShard = Math.max(64, Math.floor(Number(body.evals_per_shard ?? 16000)));
   const shardsPerRound = Math.max(1, Math.floor(Number(body.shards_per_round ?? 2)));
-  const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 8)));
-  const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 4)));
+  const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 32)));
+  const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 32)));
   const maxPending = Math.max(1, Math.floor(Number(body.max_pending_shards ?? 12)));
   const overrides =
     body.config_overrides && typeof body.config_overrides === "object"

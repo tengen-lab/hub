@@ -416,7 +416,7 @@ export async function leaseNextTask(
                   url: await issueBlobDownloadUrl(env, origin, run.latest_resume_key),
                   sha256: run.latest_resume_sha256,
                   size_bytes: run.latest_resume_size,
-                  filename: `round_${run.current_round}_resume.pt`,
+                  filename: `round_${run.current_round}_resume.pt.gz`,
                 }
               : null,
             is_milestone: isMilestone,
