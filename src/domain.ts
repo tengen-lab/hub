@@ -75,7 +75,6 @@ export interface TrainingRunRow {
   shards_per_round: number;
   milestone_interval: number;
   max_model_lag_rounds: number;
-  max_pending_shards: number;
   total_evals: number;
   total_games: number;
   total_rows: number;
@@ -87,7 +86,11 @@ export interface TrainingRunRow {
   latest_resume_sha256: string | null;
   latest_resume_size: number | null;
   epoch: number;
-  current_resume_sha256: string | null;
+  session_node: string | null;
+  session_id: string | null;
+  learned_at: string | null;
+  round_seconds: number | null;
+  absorbed_per_round: number | null;
   latest_resume_round: number;
   config_overrides_json: string;
   created_by: string | null;

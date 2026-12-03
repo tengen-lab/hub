@@ -39,7 +39,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
 | 暂停、恢复、归档、调优先级 | `PATCH /api/v1/admin/runs/:id` | `status`：`active`、`paused`、`completed`、`archived`；`priority` 整数，大的先派 |
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
-| 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 2；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
+| 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
 | 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |
 | 解除自动停用总闸 | `POST /api/v1/admin/verification/release` | 空对象。返回 `pending_review`，管理员逐项裁定，再用训练线接口恢复受影响的线 |
 | 批准评测重新排队 | `POST /api/v1/admin/evaluations/:id/retry` | 空对象。id 取自 `blocked_evaluations` |
@@ -89,7 +89,6 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `shards_per_round` | 2 | 每轮吸收几个分片 |
 | `milestone_interval` | 32 | 每几轮评测一次。一次评测要和外部引擎下 120 到 360 盘 |
 | `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
-| `max_pending_shards` | 12 | 最多积压几个没吸收的分片 |
 | `config_overrides` | `{}` | 原样传给 engine 的配置覆盖 |
 
 新训练线建好就是 `active`，有节点在线会立刻开始派任务。
@@ -104,3 +103,6 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | 401 | 密钥无效、过期或已撤销 |
 | 403 `admin_required` | 用的不是管理密钥，或账号已不是正常状态的管理员 |
 | 404 | 用户、训练线或节点不存在 |
+
+
+管理状态中每条训练线的 `supply` 给出学习每轮用时、每轮吸收份数、对弈每份用时、待吸收与在途份数、当前积压上限。初始目标为两轮棋谱。有实测后采用最近任务的指数平滑值（新样本占四分之一），按吸收速率乘在途时间、加 25% 余量和一轮储备。学习等棋时逐步多留至多一轮，再按权重允许落后的轮数限制总量。

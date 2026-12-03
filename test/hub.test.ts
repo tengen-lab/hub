@@ -43,7 +43,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_name: "bob-4090",
         machine_fingerprint: "fp-bob-1",
         roles: ["actor", "evaluator"],
-        capabilities: { client_version: 2, gpu_name: "RTX 4090", cpu_cores: 16, python_available: true, supported_games: ["go9"] },
+        capabilities: { client_version: 3, gpu_name: "RTX 4090", cpu_cores: 16, python_available: true, supported_games: ["go9"] },
       },
     });
     expect(regBob.status).toBe(200);
@@ -57,7 +57,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Bob trying to lease as learner gets 403
     const forbiddenLease = await ctx.request("/api/v1/tasks/lease", {
       key: bobKey,
-      body: { node_id: bobNode.node_id, roles: ["learner"], local_resumes: [], games: ["go9"] },
+      body: { node_id: bobNode.node_id, roles: ["learner"], live_sessions: [], games: ["go9"] },
     });
     expect(forbiddenLease.status).toBe(403);
 
@@ -174,12 +174,12 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Register Learner + Actor nodes
     const learnerNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
       key: learnKey,
-      body: { node_name: "a100-learner", machine_fingerprint: "fp-l", roles: ["learner"], capabilities: { client_version: 2, gpu_name: "A100", cpu_cores: 16 } },
+      body: { node_name: "a100-learner", machine_fingerprint: "fp-l", roles: ["learner"], capabilities: { client_version: 3, gpu_name: "A100", cpu_cores: 16 } },
     })).json()) as { node_id: string }).node_id;
 
     const actorNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
       key: actorKey,
-      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { client_version: 2, gpu_name: "2080 Ti", cpu_cores: 16, external_engines: ["katago"] } },
+      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { client_version: 3, gpu_name: "2080 Ti", cpu_cores: 16, external_engines: ["katago"] } },
     })).json()) as { node_id: string }).node_id;
 
     // Before r=1 exists, Actor gets null lease
@@ -192,7 +192,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Learner leases bootstrap round 0 -> 1
     const l1Resp = (await (await ctx.request("/api/v1/tasks/lease", {
       key: learnKey,
-      body: { node_id: learnerNodeId, roles: ["learner"], local_resumes: [], games: ["go9"] },
+      body: { node_id: learnerNodeId, roles: ["learner"], live_sessions: [], games: ["go9"] },
     })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
     expect(l1Resp.lease.payload.kind).toBe("learn_round");
     expect(l1Resp.lease.payload.from_round).toBe(0);
@@ -209,7 +209,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_id: learnerNodeId,
         report: {
           kind: "learn_done",
-          resume_sha256: await sha256("resume_r1"),
+          session_id: "session1",
           from_round: 0,
           new_round: 1,
           evals_added: 640,
@@ -260,7 +260,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Learner leases round 1 -> 2 (milestone_interval=2 -> is a milestone)
     const l2Resp = (await (await ctx.request("/api/v1/tasks/lease", {
       key: learnKey,
-      body: { node_id: learnerNodeId, roles: ["learner"], local_resumes: [], games: ["go9"] },
+      body: { node_id: learnerNodeId, roles: ["learner"], live_sessions: [], games: ["go9"] },
     })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
     expect(l2Resp.lease.payload.shards).toHaveLength(2);
     expect(l2Resp.lease.payload.is_milestone).toBe(true);
@@ -275,7 +275,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_id: learnerNodeId,
         report: {
           kind: "learn_done",
-          resume_sha256: await sha256("resume_r2"),
+          session_id: "session2",
           from_round: 1,
           new_round: 2,
           evals_added: 640,
@@ -405,7 +405,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(ttlDays).toBeLessThan(91);
     const workerKey = ((await (await mint(admin.cookie, { name: "gpu" })).json()) as { key: string }).key;
 
-    const node = { node_name: "n", machine_fingerprint: "f", roles: ["actor"], capabilities: { client_version: 2 } };
+    const node = { node_name: "n", machine_fingerprint: "f", roles: ["actor"], capabilities: { client_version: 3 } };
     const nodeId = ((await (await ctx.request("/api/v1/nodes/register", { key: workerKey, body: node })).json()) as { node_id: string })
       .node_id;
 

@@ -11,7 +11,7 @@ SELECT EXISTS (SELECT 1 FROM training_runs)
 DROP TABLE training_migration_guard;
 
 -- 现有表按最终字段顺序调整。
-ALTER TABLE service_settings ADD COLUMN min_client_version INTEGER NOT NULL DEFAULT 2 CHECK (min_client_version >= 0);
+ALTER TABLE service_settings ADD COLUMN min_client_version INTEGER NOT NULL DEFAULT 3 CHECK (min_client_version >= 0);
 
 ALTER TABLE user_profiles ADD COLUMN can_evaluate INTEGER NOT NULL DEFAULT 0 CHECK (can_evaluate IN (0, 1));
 ALTER TABLE user_profiles ADD COLUMN evidence REAL NOT NULL DEFAULT 0;
@@ -25,7 +25,14 @@ ALTER TABLE worker_nodes ADD COLUMN verification_review TEXT;
 
 ALTER TABLE training_runs ADD COLUMN worker_driver TEXT;
 ALTER TABLE training_runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE training_runs ADD COLUMN current_resume_sha256 TEXT;
+ALTER TABLE training_runs DROP COLUMN max_pending_shards;
+ALTER TABLE training_runs ADD COLUMN session_node TEXT REFERENCES worker_nodes(id) ON DELETE SET NULL;
+ALTER TABLE training_runs ADD COLUMN session_id TEXT;
+ALTER TABLE training_runs ADD COLUMN learned_at TEXT;
+ALTER TABLE training_runs ADD COLUMN round_seconds REAL;
+ALTER TABLE training_runs ADD COLUMN absorbed_per_round REAL;
+ALTER TABLE worker_nodes ADD COLUMN dispatch_json TEXT;
+ALTER TABLE worker_nodes ADD COLUMN wait_reason TEXT;
 ALTER TABLE training_runs ADD COLUMN latest_resume_round INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE training_runs DROP COLUMN latest_meta_key;
 ALTER TABLE training_runs DROP COLUMN latest_meta_sha256;
@@ -106,11 +113,12 @@ CREATE TABLE upload_grants (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE node_resumes (
-  node_id TEXT NOT NULL REFERENCES worker_nodes(id) ON DELETE CASCADE,
+CREATE TABLE node_run_speeds (
   run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
-  sha256 TEXT NOT NULL,
-  PRIMARY KEY (run_id, sha256, node_id)
+  node_id TEXT NOT NULL REFERENCES worker_nodes(id) ON DELETE CASCADE,
+  actor_seconds REAL,
+  learner_seconds REAL,
+  PRIMARY KEY(run_id, node_id)
 );
 
 -- 分层比较、提交单位与自动停用总闸。
@@ -152,7 +160,6 @@ CREATE TABLE verification_submitters (unit TEXT PRIMARY KEY, last_data_at TEXT N
 -- 调度、回收和管理查询的索引。
 CREATE INDEX eval_results_run_status_idx ON eval_results (run_id, status, milestone ASC);
 CREATE INDEX eval_results_state ON eval_results(status, run_id, milestone);
-CREATE INDEX node_resumes_by_node ON node_resumes(node_id);
 CREATE INDEX task_leases_evaluation_active ON task_leases(evaluation_id, role)
   WHERE status = 'leased' AND evaluation_id IS NOT NULL;
 CREATE INDEX task_leases_user_active ON task_leases(user_id) WHERE status = 'leased';

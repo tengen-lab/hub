@@ -1,3 +1,5 @@
+import { runSupply } from "./supply";
+import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
 import { GAME_CATALOG } from "./games";
 import { sweepExpiredLeases } from "./scheduler";
@@ -33,7 +35,7 @@ export async function getDashboardOverview(env: Env) {
       ).all(),
       env.DB.prepare(
         `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name,
-              n.roles_json, n.status, n.current_run_id, n.current_role,
+              n.roles_json, n.status, n.wait_reason, n.current_run_id, n.current_role,
               n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at
        FROM worker_nodes n
        JOIN user_profiles p ON p.user_id = n.user_id
@@ -89,7 +91,7 @@ export async function getDashboardOverview(env: Env) {
     });
   }
   const runs: Record<string, unknown>[] = (runsRes.results ?? []).map((r) => ({
-    ...r,
+    ...Object.fromEntries(Object.entries(r).filter(([k]) => k !== "session_id")),
     ratings: ratingsByRun.get(String(r.id)) ?? [],
   }));
   const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
@@ -147,7 +149,7 @@ export async function getDashboardOverview(env: Env) {
 }
 
 export async function getRunDetail(env: Env, runId: string) {
-  const run = await env.DB.prepare(`SELECT * FROM training_runs WHERE id = ?`).bind(runId).first();
+  const run = await env.DB.prepare(`SELECT * FROM training_runs WHERE id = ?`).bind(runId).first<TrainingRunRow>();
   if (!run) return null;
 
   const [settings, metricsRes, evalsRes, shardsRes, leasesRes, noticesRes, usageRes] = await Promise.all([
@@ -209,8 +211,9 @@ export async function getRunDetail(env: Env, runId: string) {
   const usage = usageRes.results ?? [];
   const leaseSeconds = usage.reduce((a, u) => a + Number(u.seconds ?? 0), 0);
 
+  const { session_id: _session, ...publicRun } = run;
   return {
-    run,
+    run: publicRun,
     metrics: metricsRes.results ?? [],
     evals: evalsRes.results.map((e) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
@@ -218,6 +221,7 @@ export async function getRunDetail(env: Env, runId: string) {
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     notices: noticesRes.results ?? [],
+    supply: (await runSupply(env.DB, run, Date.now())).supply,
     usage: { lease_seconds: leaseSeconds, breakdown: usage, cost: estimateCost(settings, leaseSeconds) },
   };
 }

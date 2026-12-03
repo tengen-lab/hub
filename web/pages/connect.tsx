@@ -465,7 +465,7 @@ const MyNodes = ({ me }: { me: Me }) => (
 
 function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
   const roles = me?.user.allowed_roles ?? [];
-  const workRoles = roles.filter((r) => r !== "learner").join(",");
+  const canJoin = roles.length > 0;
   return (
     <>
       <ol className="steps">
@@ -480,21 +480,15 @@ function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
           <p>终端会显示授权码，打开它给的网址，或填在这里：</p>
           <DeviceForm me={me} onDone={onDone} />
         </li>
-        {workRoles && <li>
+        {canJoin && <li>
           <h3>开始领任务</h3>
-          <Command text={`./target/release/tengen join --roles ${workRoles} --driver pytorch --device cuda:0`} />
+          <Command text={`./target/release/tengen join --driver pytorch --device cuda:0`} />
           <p>按 Ctrl-C 随时停止，没做完的任务会自动派给别人。</p>
-          {roles.includes("learner") && (
-            <>
-              <p>你的账号可以运行学习节点：</p>
-              <Command text="./target/release/tengen join --roles learner --driver pytorch --device cuda:0" />
-            </>
-          )}
         </li>}
       </ol>
-      {workRoles && <details className="twin">
+      {canJoin && <details className="twin">
         <summary>没有显卡，先试连通</summary>
-        <Command text="./target/release/tengen join --roles actor --driver rust-rollout --once" />
+        <Command text="./target/release/tengen join --driver rust-rollout --once" />
       </details>}
     </>
   );

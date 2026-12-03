@@ -1,3 +1,5 @@
+import { runSupply } from "./supply";
+import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
@@ -22,7 +24,7 @@ export async function getAdminState(env: Env) {
       ).all(),
       env.DB.prepare(
         `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
-      ).all(),
+      ).all<TrainingRunRow>(),
       env.DB.prepare(
         `SELECT n.*, p.display_name AS owner_name,
            (SELECT l.error_text FROM task_leases l WHERE l.node_id = n.id AND l.status = 'failed'
@@ -49,7 +51,7 @@ export async function getAdminState(env: Env) {
     settings,
     users,
     invites,
-    runs,
+    runs: await Promise.all(runs.map(async (r) => ({ ...r, supply: (await runSupply(env.DB, r, Date.now())).supply }))),
     nodes, comparisons, disputes, gate, blocked_evaluations: blockedEvals,
   };
 }
@@ -191,7 +193,6 @@ const RUN_NUMBER_FIELDS = [
   "shards_per_round",
   "milestone_interval",
   "max_model_lag_rounds",
-  "max_pending_shards",
 ];
 
 export async function handleAdminCreateRun(
@@ -226,7 +227,6 @@ export async function handleAdminCreateRun(
   const shardsPerRound = Math.max(1, Math.floor(Number(body.shards_per_round ?? 2)));
   const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 32)));
   const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 32)));
-  const maxPending = Math.max(1, Math.floor(Number(body.max_pending_shards ?? 12)));
   const overrides =
     body.config_overrides && typeof body.config_overrides === "object"
       ? JSON.stringify(body.config_overrides)
@@ -236,9 +236,9 @@ export async function handleAdminCreateRun(
     `INSERT INTO training_runs (
        id, title, game, arm, seed, status, priority,
        current_round, target_rounds, evals_per_round, evals_per_shard,
-       shards_per_round, milestone_interval, max_model_lag_rounds, max_pending_shards,
+       shards_per_round, milestone_interval, max_model_lag_rounds,
        config_overrides_json, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       runId,
@@ -253,7 +253,6 @@ export async function handleAdminCreateRun(
       shardsPerRound,
       milestoneInterval,
       maxLag,
-      maxPending,
       overrides,
       admin.id,
       nowIso,

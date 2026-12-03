@@ -4,24 +4,26 @@ import { learnRound, setup } from "./training";
 
 it("leases the last account slot atomically, heartbeats and recovers slots at the full limit", async () => {
   const limit = MAX_ACTIVE_LEASES_PER_USER;
-  const { ctx, run, actor, learner, admin } = await setup({ max_pending_shards: limit * 2 });
+  const { ctx, run, actor, learner, admin } = await setup();
   const db = ctx.env.DB;
   await learnRound(ctx, learner);
+  const other = await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { game: "go9", arm: "mini" } });
+  const historyRun = ((await other.json()) as any).run.id;
   const now = new Date().toISOString(), expires = new Date(Date.now() + 600_000).toISOString();
   await db.batch([
     db.prepare(
       `WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i < ?1)
        INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json, status, last_seen_at, created_at)
-       SELECT 'box_'||i, ?2, 'box_'||i, 'fp_'||i, '["actor"]', '{"client_version":2}', 'online', ?3, ?3 FROM slots`,
+       SELECT 'box_'||i, ?2, 'box_'||i, 'fp_'||i, '["actor"]', '{"client_version":3}', 'online', ?3, ?3 FROM slots`,
     ).bind(limit - 1, admin.user.id, now),
     db.prepare(
       `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, payload_json, leased_at, heartbeat_at, expires_at)
        SELECT 'job_'||id, ?1, id, user_id, 'actor', 'leased', 1, '{"kind":"self_play_batch"}', ?2, ?2, ?3
        FROM worker_nodes WHERE machine_fingerprint LIKE 'fp_%'`,
-    ).bind(run.id, now, expires),
+    ).bind(historyRun, now, expires),
   ]);
   const take = async () => (await (await ctx.request("/api/v1/tasks/lease", { key: actor.key,
-    body: { node_id: actor.nodeId, roles: ["actor"], games: [] } })).json()) as any;
+    body: { node_id: actor.nodeId, roles: ["actor"], games: [], run_id: run.id } })).json()) as any;
   const start = Date.now();
   const pair = await Promise.all([take(), take()]);
   expect(pair.filter((r) => r.lease)).toHaveLength(1);

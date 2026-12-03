@@ -1,10 +1,10 @@
 import { expect } from "vitest";
-import { createTestEnv, type TestNode, sha256, upload } from "./helpers";
+import { createTestEnv, type TestNode, upload } from "./helpers";
 
 export type Ctx = ReturnType<typeof createTestEnv>;
 export interface Lease {
   lease_id: string;
-  resumeHash?: string;
+  sessionId?: string;
   payload: Record<string, any>;
 }
 
@@ -17,7 +17,7 @@ export async function setup(run: Record<string, unknown> = {}) {
   const node = async (name: string, roles: string[], external_engines: string[] = [], workerKey = key): Promise<TestNode> => {
     const res = await ctx.request("/api/v1/nodes/register", {
       key: workerKey,
-      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { client_version: 2, external_engines } },
+      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { client_version: 3, external_engines } },
     });
     return { key: workerKey, nodeId: ((await res.json()) as { node_id: string }).node_id };
   };
@@ -32,7 +32,7 @@ export async function setup(run: Record<string, unknown> = {}) {
 export async function lease(ctx: Ctx, n: TestNode, role: string, driver = "pytorch") {
   const res = await ctx.request("/api/v1/tasks/lease", {
     key: n.key,
-    body: { node_id: n.nodeId, roles: [role], games: [], driver, local_resumes: n.resumes ?? [] },
+    body: { node_id: n.nodeId, roles: [role], games: [], driver, live_sessions: n.sessions ?? [] },
   });
   return ((await res.json()) as { lease: Lease | null }).lease;
 }
@@ -45,8 +45,8 @@ export function verdict(shard_id: string, overrides = {}) {
 }
 
 export async function prepareRound(ctx: Ctx, n: TestNode, l: Lease) {
-  l.resumeHash = await sha256(`resume_${l.payload.target_round}`);
-  n.resumes = [{ run_id: l.payload.run.id, sha256: l.resumeHash }];
+  l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+  n.sessions = [{ run_id: l.payload.run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
   for (const kind of ["actor_model", ...(l.payload.upload_resume ? ["resume"] : [])]) {
     await upload(ctx, n, l.lease_id, kind, `${kind}_${l.payload.target_round}`);
   }
@@ -55,7 +55,7 @@ export async function prepareRound(ctx: Ctx, n: TestNode, l: Lease) {
 export async function learnRound(ctx: Ctx, n: TestNode) {
   const l = (await lease(ctx, n, "learner"))!;
   await prepareRound(ctx, n, l);
-  const res = await complete(ctx, n, l.lease_id, { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)) });
+  const res = await complete(ctx, n, l.lease_id, { kind: "learn_done", session_id: l.sessionId, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)) });
   expect(res.status).toBe(200);
   return l;
 }

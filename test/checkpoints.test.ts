@@ -10,7 +10,7 @@ const remaining = async (ctx: Ctx, kind: string) => (await ctx.env.DB.prepare(
   "SELECT round FROM uploads WHERE kind = ? AND status = 'committed' ORDER BY round",
 ).bind(kind).all<{ round: number }>()).results.map((r) => r.round);
 function learned(l: Lease) {
-  return { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)),
+  return { kind: "learn_done", session_id: l.sessionId, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)),
     evals_added: 60, games_added: 2, rows_added: 30, flops_added: 100 };
 }
 
@@ -24,12 +24,12 @@ describe("local checkpoints and artifact retention", () => {
     for (let round = 1; round <= 40; round++) {
       if (round > 1) await playShard(ctx, actor);
       const l = (await lease(ctx, learner, "learner"))!;
-      expect(l.payload).toMatchObject({ target_round: round, resume_sha256: previous, resume_download: null, run: { epoch: 0 } });
+      expect(l.payload).toMatchObject({ target_round: round, session_id: previous, resume_download: null, run: { epoch: 0 } });
       if (l.payload.upload_resume) archives.push(round);
       else expect((await requestUpload(ctx, learner, l.lease_id, "resume", "unneeded")).status).toBe(400);
       await prepareRound(ctx, learner, l);
       expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
-      previous = l.resumeHash!;
+      previous = l.sessionId!;
       if (!l.payload.is_milestone) continue;
       milestones.push(round);
       const ev = (await lease(ctx, evaluator, "evaluator"))!;
@@ -65,7 +65,7 @@ describe("local checkpoints and artifact retention", () => {
   }, 30_000);
 
   it.each(["offline", "quarantined", "lost"])("recovers from an %s checkpoint holder without duplicating credit or affecting the milestone", async (mode) => {
-    const { ctx, run, node, learner, actor, admin } = await setup({ milestone_interval: 3, max_model_lag_rounds: 0 });
+    const { ctx, run, node, learner, actor, admin } = await setup({ milestone_interval: 3, max_model_lag_rounds: 1 });
     const peer = await node("other-learner", ["learner"]);
     await learnRound(ctx, learner);
     for (let round = 2; round <= 3; round++) { await playShard(ctx, actor); await learnRound(ctx, learner); }
@@ -98,13 +98,13 @@ describe("local checkpoints and artifact retention", () => {
     } else {
       await ctx.request(`/api/v1/tasks/${staleLearn.lease_id}/fail`, { key: learner.key,
         body: { node_id: learner.nodeId, error: "local checkpoint unreadable" } });
-      learner.resumes = [];
+      learner.sessions = [];
       await lease(ctx, learner, "learner"); // This worker may claim the recovered checkpoint.
     }
     const leases = await Promise.all([lease(ctx, peer, "learner"), lease(ctx, peer, "learner")]);
     const restored = await state(ctx, run.id);
     expect(restored).toMatchObject({ current_round: 3, epoch: 1, latest_actor_model_key: durable.latest_actor_model_key,
-      current_resume_sha256: durable.current_resume_sha256, total_evals: durable.total_evals, total_games: durable.total_games,
+      latest_resume_sha256: durable.latest_resume_sha256, total_evals: durable.total_evals, total_games: durable.total_games,
       total_rows: durable.total_rows, total_flops: durable.total_flops });
     expect(await ctx.env.DB.prepare("SELECT * FROM eval_results").first()).toEqual(milestone);
     expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM round_metrics").first("n")).toBe(3);
@@ -118,7 +118,7 @@ describe("local checkpoints and artifact retention", () => {
     if (mode === "lost") return;
     expect(leases.filter(Boolean)).toHaveLength(1);
     const restart = leases.find((l) => l)!;
-    expect(restart.payload).toMatchObject({ run: { epoch: 1 }, target_round: 4, resume_download: { sha256: durable.current_resume_sha256 },
+    expect(restart.payload).toMatchObject({ run: { epoch: 1 }, target_round: 4, resume_download: { sha256: durable.latest_resume_sha256 },
       verify_models: [{ round: 3 }], shards: [{ model_round: 3, producer_epoch: 0 }] });
     expect(await ctx.env.DB.prepare("SELECT epoch, producer_epoch FROM selfplay_shards WHERE id=?")
       .bind(restart.payload.shards[0].shard_id).first()).toEqual({ epoch: 1, producer_epoch: 0 });

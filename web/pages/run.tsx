@@ -592,6 +592,12 @@ function Usage({ d }: { d: RunDetail }) {
     <>
       <Facts
         items={[
+          ...(d.supply ? [
+            ["棋谱供给", `待吸收 ${d.supply.pending} 份，在途 ${d.supply.in_flight} 份，上限 ${d.supply.limit} 份`],
+            ...(d.supply.round_seconds ? [["学习用时", `约 ${Math.round(d.supply.round_seconds)} 秒一轮`]] : []),
+            ...(d.supply.shard_seconds ? [["对弈用时", `约 ${Math.round(d.supply.shard_seconds)} 秒一份`]] : []),
+            ...(d.supply.pending + d.supply.in_flight >= d.supply.limit ? [["供给状态", "算力已够，等待中"]] : []),
+          ] as [string,string][] : []),
           ["任务占用时长", `${hours(u.lease_seconds)} 小时`],
           ["估算花费", u.cost.estimated === null ? "未设单价" : money(u.cost.estimated, u.cost.currency)],
           [

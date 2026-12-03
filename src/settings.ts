@@ -27,7 +27,7 @@ export async function getServiceSettings(db: D1Database): Promise<ServiceSetting
     row ?? {
       registration_mode: "approval",
       spot_check_prob: 0.05,
-      min_client_version: 2,
+      min_client_version: 3,
       gpu_hour_rate: null,
       cost_currency: "CNY",
       cost_basis: "",

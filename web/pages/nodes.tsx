@@ -48,7 +48,7 @@ function NodeTable({ ov }: { ov: Overview }) {
               .join("、")}
           </td>
           <td>
-            <Status s={n.status} />
+            <Status s={n.status} label={n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined} />
             {n.status === "online" && n.current_role && <> {ROLE[n.current_role]}</>}
             {n.status === "online" && n.current_run_id && titles.has(n.current_run_id) && (
               <>

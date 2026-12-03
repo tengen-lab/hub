@@ -1,4 +1,6 @@
-import { rollbackIfUnavailable, type LocalResume } from "./checkpoints";
+import { runSupply } from "./supply";
+import { learnerCanPlay } from "./dispatch";
+import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
 import { writeAudit } from "./audit";
@@ -150,11 +152,15 @@ function toRunSummary(run: TrainingRunRow) {
     shards_per_round: run.shards_per_round,
     milestone_interval: run.milestone_interval,
     max_model_lag_rounds: run.max_model_lag_rounds,
-    max_pending_shards: run.max_pending_shards,
     total_evals: run.total_evals,
     total_games: run.total_games,
     total_rows: run.total_rows,
   };
+}
+
+function recordSpeed(db: D1Database, run: string, node: string, field: "actor_seconds" | "learner_seconds", seconds: number) {
+  return db.prepare(`INSERT INTO node_run_speeds (run_id,node_id,${field}) VALUES (?1,?2,?3)
+    ON CONFLICT(run_id,node_id) DO UPDATE SET ${field}=COALESCE(${field}*0.75 + ?3*0.25, ?3)`).bind(run,node,seconds);
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {
@@ -176,7 +182,7 @@ export async function leaseNextTask(
     games: string[];
     run_id?: string | null;
     driver?: string;
-    local_resumes?: LocalResume[];
+    live_sessions?: LiveSession[];
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (identity.profile.approval_status !== "approved") {
@@ -234,19 +240,19 @@ export async function leaseNextTask(
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + LEASE_TTL_SEC * 1000).toISOString();
 
-  const seen = env.DB.prepare("UPDATE worker_nodes SET status = 'online', last_seen_at = ? WHERE id = ? AND status <> 'quarantined'")
-    .bind(nowIso, node.id);
-  const locals = body.local_resumes;
-  if (body.roles.includes("learner")) {
-    if (!Array.isArray(locals) || !locals.every((v) => v && typeof v.run_id === "string" && typeof v.sha256 === "string" && /^[a-f0-9]{64}$/.test(v.sha256))) {
-      return { status: 400, body: { error: "invalid_local_resumes" } };
-    }
-    await env.DB.batch([seen, env.DB.prepare("DELETE FROM node_resumes WHERE node_id = ?").bind(node.id),
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO node_resumes (node_id, run_id, sha256)
-         SELECT ?1, r.id, j.value->>'$.sha256' FROM json_each(?2) j JOIN training_runs r ON r.id = j.value->>'$.run_id'`,
-      ).bind(node.id, JSON.stringify(locals))]);
-  } else await seen.run();
+  const locals = body.live_sessions ?? [];
+  if ((!Array.isArray(body.live_sessions) && body.roles.includes("learner")) ||
+      !Array.isArray(locals) || !locals.every((x) => x && typeof x.run_id === "string" && Number.isSafeInteger(x.epoch) &&
+        Number.isSafeInteger(x.round) && typeof x.session_id === "string" && x.session_id.length)) {
+    return { status: 400, body: { error: "invalid_live_sessions" } };
+  }
+  const requestInfo = JSON.stringify({ roles: body.roles, games: body.games, run_id: body.run_id ?? null, driver: body.driver ?? "pytorch" });
+  await env.DB.batch([env.DB.prepare("UPDATE worker_nodes SET dispatch_json=?, last_seen_at=? WHERE id=?")
+    .bind(requestInfo, nowIso, node.id), env.DB.prepare(
+      `UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE session_node=? AND NOT EXISTS
+       (SELECT 1 FROM json_each(?) j WHERE j.value->>'$.run_id'=training_runs.id AND j.value->>'$.round'=current_round AND
+         j.value->>'$.epoch'=epoch AND j.value->>'$.session_id'=session_id)`,
+    ).bind(node.id, JSON.stringify(locals))]);
 
   const busy = await env.DB.prepare(
     `SELECT COUNT(*) AS cnt FROM task_leases WHERE user_id = ? AND status = 'leased'`,
@@ -277,15 +283,21 @@ export async function leaseNextTask(
     return smoke || !need || (Array.isArray(engines) && engines.includes(need));
   };
 
+  const candidates = [];
   for (let run of runs) {
-    if (body.run_id && run.id !== body.run_id) continue;
-    if (wantedGames.size > 0 && !wantedGames.has(run.game)) continue;
-    if (smoke && run.arm !== SMOKE_ARM) continue;
-    if (run.worker_driver && run.worker_driver !== driver) continue;
-    const hasLocal = locals?.some((x) => x.run_id === run.id && x.sha256 === run.current_resume_sha256) ?? false;
-    if (wantedRoles.has("learner") && !hasLocal && run.status === "active" && run.current_round > run.latest_resume_round) {
+    if ((body.run_id && run.id !== body.run_id) || (wantedGames.size && !wantedGames.has(run.game)) ||
+        (smoke && run.arm !== SMOKE_ARM) || (run.worker_driver && run.worker_driver !== driver)) continue;
+    const hasLocal = run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
+      x.epoch === run.epoch && x.round === run.current_round);
+    if (!hasLocal && wantedRoles.has("learner") && run.status === "active" && run.current_round > run.latest_resume_round)
       run = await rollbackIfUnavailable(env.DB, run, nowIso) ?? run;
-    }
+    candidates.push({ run, hasLocal, ...await runSupply(env.DB, run, now.getTime(), node.id) });
+  }
+  const owned = candidates.filter((c) => c.hasLocal && hasMoreRounds(c.run));
+  const holding = owned.length > 0;
+  const ownerEta = Math.min(...owned.map((c) => c.eta));
+  let waitingEta = Infinity;
+  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, eta, ownSeconds } of candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const grant = async (payload: Record<string, unknown>, role: WorkerRole, modelRound: number | null,
@@ -305,18 +317,18 @@ export async function leaseNextTask(
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
            AND (?2 <> 'actor' OR (r.current_round = ?3 AND
              (SELECT COUNT(*) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') +
-             (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < r.max_pending_shards))
+             (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
              AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.object_key = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
-           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND NOT EXISTS
+           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round')))`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(payload), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId), db.prepare(
-        `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, last_seen_at = ?
+        node.id, driver, evalState, kind, evalId, supply.limit, run.session_node, run.session_id), db.prepare(
+        `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, last_seen_at = ?, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, nowIso, node.id, leaseId)];
       if (evalState) {
@@ -331,14 +343,19 @@ export async function leaseNextTask(
         expires_at: expiresIso, heartbeat_interval_sec: HEARTBEAT_INTERVAL_SEC, payload }, retry_after_sec: 5, reason: null } } : null;
     };
 
-    for (const verify of [true, false]) {
+    if (phase === "verify" || phase === "evaluate") {
+      const verify = phase === "verify";
       if (verify ? !wantedRoles.has("learner") : !(wantedRoles.has("evaluator") && canEvaluate(run))) continue;
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.object_key
          WHERE e.run_id = ?1 AND e.status = ?2 AND e.rejections < 3 AND
-           (?3 OR e.last_rejected_node IS NOT ?4 OR NOT EXISTS (
-              SELECT 1 FROM eligible_evaluators other WHERE other.id <> ?4 AND other.last_seen_at >= ?5
+           (?3 OR (NOT ?8 AND e.last_rejected_node IS NOT ?4) OR NOT EXISTS (
+              SELECT 1 FROM eligible_evaluators other JOIN worker_nodes peer ON peer.id=other.id
+              WHERE other.id <> ?4 AND other.last_seen_at >= ?5
+                AND (peer.dispatch_json IS NULL OR ('evaluator' IN (SELECT value FROM json_each(peer.dispatch_json,'$.roles')) AND
+                  COALESCE(peer.dispatch_json->>'$.run_id', e.run_id)=e.run_id AND peer.dispatch_json->>'$.driver'=?9 AND
+                  (json_array_length(peer.dispatch_json,'$.games')=0 OR ?7 IN (SELECT value FROM json_each(peer.dispatch_json,'$.games')))))
                 AND (?6 IS NULL OR ?6 IN (SELECT value FROM json_each(other.capabilities_json,'$.external_engines')))
                 AND (COALESCE(json_array_length(other.capabilities_json,'$.supported_games'),0) = 0 OR
                      ?7 IN (SELECT value FROM json_each(other.capabilities_json,'$.supported_games')))
@@ -349,7 +366,7 @@ export async function leaseNextTask(
            AND original.attempt = 1 AND original.node_id = ?4))
          ORDER BY e.milestone, e.attempt LIMIT 1`,
       ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id,
-          new Date(now.getTime() - 180_000).toISOString(), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game).first<{
+          new Date(now.getTime() - 180_000).toISOString(), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game, Number(holding), driver).first<{
         id: number;
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
@@ -369,7 +386,25 @@ export async function leaseNextTask(
     }
 
     // 2. Learner round step (strictly single active learner lease per run)
-    if (wantedRoles.has("learner") && hasMoreRounds(run) && (hasLocal || run.current_round === run.latest_resume_round)) {
+    if (phase === "learn" && wantedRoles.has("learner") && run.status === "active" && hasMoreRounds(run) &&
+        (hasLocal || run.current_round === run.latest_resume_round)) {
+      if (!hasLocal) {
+        const better = await env.DB.prepare(
+          `SELECT n.id FROM worker_nodes n JOIN user_profiles p ON p.user_id=n.user_id
+           LEFT JOIN node_run_speeds speed ON speed.node_id=n.id AND speed.run_id=?1
+           WHERE n.id<>?2 AND n.status<>'quarantined' AND n.last_seen_at>=?3 AND p.approval_status='approved'
+             AND (p.role='admin' OR p.can_learn) AND p.verification_reason IS NULL AND
+             (n.id=?4 OR (speed.learner_seconds IS NOT NULL AND n.last_seen_at>=?5 AND
+              speed.learner_seconds < COALESCE((SELECT learner_seconds FROM node_run_speeds WHERE run_id=?1 AND node_id=?2),1e99)
+              AND 'learner' IN (SELECT value FROM json_each(n.dispatch_json,'$.roles'))
+              AND COALESCE(n.dispatch_json->>'$.run_id',?1)=?1 AND n.dispatch_json->>'$.driver'=?6
+              AND (json_array_length(n.dispatch_json,'$.games')=0 OR ?7 IN (SELECT value FROM json_each(n.dispatch_json,'$.games')))
+              AND NOT EXISTS(SELECT 1 FROM task_leases busy WHERE busy.node_id=n.id AND busy.status='leased' AND busy.expires_at>?8)))
+           LIMIT 1`,
+        ).bind(run.id, node.id, new Date(now.getTime()-600_000).toISOString(), run.session_node,
+          new Date(now.getTime()-180_000).toISOString(), driver, run.game, nowIso).first();
+        if (better) continue;
+      }
       const activeLearn = await env.DB.prepare(
         `SELECT COUNT(*) AS cnt FROM task_leases
          WHERE run_id = ? AND role = 'learner' AND status = 'leased' AND json_extract(payload_json, '$.kind') = 'learn_round'`,
@@ -396,7 +431,7 @@ export async function leaseNextTask(
            LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
            JOIN task_leases l ON l.id = s.lease_id
            WHERE s.run_id = ? AND s.epoch = ? AND s.status = 'pending'
-           ORDER BY s.model_round DESC, s.created_at ASC, s.id`,
+           ORDER BY s.model_round ASC, s.created_at ASC, s.id`,
         )
           .bind(run.id, run.epoch)
           .all<{
@@ -468,7 +503,7 @@ export async function leaseNextTask(
               round: m.round, sha256: m.sha256, size_bytes: m.size_bytes, filename: `model_r${m.round}.pt`,
               url: await issueBlobDownloadUrl(env, origin, m.object_key),
             }))),
-            resume_sha256: run.current_resume_sha256,
+            session_id: hasLocal ? run.session_id : null,
             upload_resume: isMilestone || targetRound === 1 || targetRound % 16 === 0,
             resume_download: !hasLocal && run.latest_resume_key
               ? {
@@ -489,20 +524,12 @@ export async function leaseNextTask(
     }
 
     // 3. Actor self-play shard generation (subject to backpressure ceiling)
-    if (
-      wantedRoles.has("actor") &&
-      hasMoreRounds(run) &&
-      run.latest_actor_model_key
-    ) {
-      const counts = await env.DB.prepare(
-        `SELECT
-           (SELECT COUNT(*) FROM selfplay_shards WHERE run_id = ? AND status = 'pending') AS pending_cnt,
-           (SELECT COUNT(*) FROM task_leases WHERE run_id = ? AND role = 'actor' AND status = 'leased') AS active_cnt`,
-      )
-        .bind(run.id, run.id)
-        .first<{ pending_cnt: number; active_cnt: number }>();
-
-      if ((counts?.pending_cnt ?? 0) + (counts?.active_cnt ?? 0) < run.max_pending_shards) {
+    if (phase === "play" && wantedRoles.has("actor") && run.status === "active" && hasMoreRounds(run) && run.latest_actor_model_key) {
+      if (holding && wantedRoles.has("learner") && !learnerCanPlay(ownerEta, ownSeconds)) {
+        waitingEta = Math.min(waitingEta, ownerEta);
+        continue;
+      }
+      if (supply.pending + supply.in_flight < supply.limit) {
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
@@ -523,20 +550,23 @@ export async function leaseNextTask(
     }
   }
 
+  const playable = candidates.filter((c) => c.run.status === "active" && c.run.latest_actor_model_key && hasMoreRounds(c.run));
+  const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending + supply.in_flight >= supply.limit);
+  const reason = enough ? "enough_workers" : runs.length ? "waiting_for_work" : "no_active_runs";
   await env.DB.prepare(
     `UPDATE worker_nodes
-     SET status = 'idle', current_run_id = NULL, current_role = NULL, last_seen_at = ?
+     SET status = 'idle', current_run_id = NULL, current_role = NULL, wait_reason = ?, last_seen_at = ?
      WHERE id = ? AND status <> 'quarantined'`,
   )
-    .bind(nowIso, node.id)
+    .bind(reason, nowIso, node.id)
     .run();
 
   return {
     status: 200,
     body: {
       lease: null,
-      retry_after_sec: 5,
-      reason: runs.length === 0 ? "no_active_runs" : "waiting_for_work",
+      retry_after_sec: Math.min(120, Math.max(15, Math.floor(Number.isFinite(waitingEta) ? waitingEta : 30))),
+      reason,
     },
   };
 }
@@ -635,7 +665,7 @@ export async function completeLease(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; driver: string }>();
+    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; driver: string; leased_at: string }>();
 
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
@@ -656,6 +686,7 @@ export async function completeLease(
   const kind = String(rep.kind ?? "");
   const payload = JSON.parse(lease.payload_json);
   const db = env.DB;
+  const elapsed = Math.max(0.001, (Date.parse(nowIso) - Date.parse(lease.leased_at)) / 1000);
   const selfCheckSec = rep.self_check_sec;
   if (selfCheckSec !== undefined && (typeof selfCheckSec !== "number" || !Number.isFinite(selfCheckSec) || selfCheckSec < 0)) {
     return { status: 400, body: { error: "invalid_self_check_sec" } };
@@ -713,7 +744,7 @@ export async function completeLease(
         isStale ? "stale_on_arrival" : null,
         nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.run.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
       ),
-      up.commit,
+      up.commit, recordSpeed(db, run.id, lease.node_id, "actor_seconds", elapsed),
       ...timing, releasedNode,
       db.prepare("UPDATE worker_nodes SET last_sps = ? WHERE id = ?").bind(sps, lease.node_id),
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?")
@@ -815,9 +846,9 @@ export async function completeLease(
     if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
     const resumeArt = up.files.get("resume");
-    const resumeHash = rep.resume_sha256;
-    if (typeof resumeHash !== "string" || !/^[0-9a-f]{64}$/.test(resumeHash) || (resumeArt && resumeArt.sha256 !== resumeHash)) {
-      return { status: 400, body: { error: "invalid_resume_sha256" } };
+    const sessionId = rep.session_id;
+    if (typeof sessionId !== "string" || !sessionId.length || (payload.session_id !== null && payload.session_id !== sessionId)) {
+      return { status: 400, body: { error: "invalid_session_id" } };
     }
 
     const evalsAdded = Math.max(0, Math.floor(Number(rep.evals_added ?? 0)));
@@ -844,8 +875,7 @@ export async function completeLease(
     const credited = await db.prepare("SELECT id FROM selfplay_shards WHERE credited = 1 AND id IN (SELECT value FROM json_each(?))")
       .bind(JSON.stringify(offered.map((s) => s.shard_id))).all<{ id: string }>();
     const stmts = [up.commit, releasedNode, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(credited.results.map((r) => r.id))),
-      db.prepare("DELETE FROM node_resumes WHERE node_id = ? AND run_id = ?").bind(lease.node_id, run.id),
-      db.prepare("INSERT INTO node_resumes (node_id, run_id, sha256) VALUES (?, ?, ?)").bind(lease.node_id, run.id, resumeHash),
+      recordSpeed(db, run.id, lease.node_id, "learner_seconds", elapsed),
     ];
     stmts.push(
       env.DB.prepare(
@@ -853,7 +883,10 @@ export async function completeLease(
          SET current_round = ?, status = CASE WHEN verification_pause_reason IS NOT NULL THEN 'paused' ELSE ? END, worker_driver = COALESCE(worker_driver, ?),
              total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?,
              latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
-             current_resume_sha256 = ?, latest_resume_key = COALESCE(?, latest_resume_key),
+             session_id=?, session_node=?, learned_at=?,
+             round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + ? * 0.25, ?) END,
+             absorbed_per_round=CASE WHEN ?=1 THEN absorbed_per_round ELSE COALESCE(absorbed_per_round * 0.75 + ? * 0.25, ?) END,
+             latest_resume_key = COALESCE(?, latest_resume_key),
              latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
              latest_resume_round = COALESCE(?, latest_resume_round),
              updated_at = ?
@@ -869,7 +902,7 @@ export async function completeLease(
         actorArt.object_key,
         actorArt.sha256,
         actorArt.size_bytes,
-        resumeHash, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
+        sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, ingested.length, ingested.length, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
         nowIso,
         run.id,

@@ -70,6 +70,7 @@ export interface ClusterNode {
   gpu_name: string | null;
   roles_json: string;
   status: string;
+  wait_reason?: string | null;
   current_run_id: string | null;
   current_role: WorkerRole | null;
   last_sps: number;
@@ -184,6 +185,7 @@ export interface LeaseRow {
 }
 
 export interface RunDetail {
+  supply?: import("../src/dispatch").Supply;
   run: Run;
   metrics: RoundMetric[];
   evals: EvalRow[];
