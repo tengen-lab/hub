@@ -1,17 +1,22 @@
 // One tick is one simulated second. Task times, arrivals and departures are deterministic.
-import { learnerCanPlay, nextBatchEta, supplyLimit } from "../src/dispatch.ts";
+import { learnerCanPlay, nextBatchEta, supplyLimit, retryDelay } from "../src/dispatch.ts";
 
 export function simulate(n, adaptive, churn = false) {
   const horizon = 7200, batch = 2, lag = 2;
-  const nodes = Array.from({ length: n }, (_, i) => ({ id: i, job: null, until: 0, poll: 0, model: 0,
+  const nodes = Array.from({ length: n }, (_, i) => ({ id: i, job: null, until: 0, poll: 0, model: 0, epoch: 0,
     actorSec: [16, 19, 24, 10, 31, 14][i % 6], learnSec: 59 + i % 4 * 6, measured: null }));
   let holder = 0, round = 1, checkpoint = 1, lastLearn = 0, learnedSec = null, done = 0, age = 0, stale = 0, busy = 0, rollbacks = 0;
-  let pending = [], learning = [];
+  let pending = [], learning = [], sinceCheckpoint = [], epoch = 0, rewound = 0;
+  let seed=20261203;
+  const jitter=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return 0.8+0.4*seed/2**32;};
   const present = (i, t) => !churn || (i === 0 ? t < 3610 : !(i % 3 === 0 && (t < 1700 || t >= 5400)));
   for (let t = 1; t <= horizon; t++) {
     if (holder !== null && !present(holder, t) && t === 4210) {
-      rollbacks++; holder = null; round = checkpoint; pending = pending.filter((r) => r <= round);
-      for (const node of nodes) { node.job = null; node.poll = t; }
+      rollbacks++; nodes[holder].job=null; holder=null; epoch++; round=checkpoint;
+      const replay=[...pending,...learning,...sinceCheckpoint];
+      pending=replay.filter(r=>r<=round);
+      rewound+=replay.length-pending.length;
+      sinceCheckpoint=[];
       learning = [];
     }
     for (const node of nodes) {
@@ -20,11 +25,11 @@ export function simulate(n, adaptive, churn = false) {
       if (!node.job || node.until !== t) continue;
       if (node.job === "learn") {
         for (const r of learning) { age += round - r; done++; }
-        round++; if (round % 16 === 0) checkpoint = round;
+        sinceCheckpoint.push(...learning); round++; if (round % 16 === 0) {checkpoint = round;sinceCheckpoint=[];}
         learning = []; lastLearn = t; learnedSec = node.learnSec;
       } else {
         node.measured = node.actorSec;
-        if (round - node.model > lag) stale++; else pending.push(node.model);
+        if (node.epoch !== epoch) rewound++; else if (round - node.model > lag) stale++; else pending.push(node.model);
       }
       node.job = null; node.poll = t;
     }
@@ -42,13 +47,17 @@ export function simulate(n, adaptive, churn = false) {
       const avg = known.length ? known.reduce((s,x)=>s+x.measured,0)/known.length : null;
       const service = actors.length && avg ? actors.reduce((s,x)=>s+(x.measured??avg),0)/actors.length : avg;
       const eta = nextBatchEta(batch-pending.length, actors.map((x)=>Math.max(1,t < x.until ? (x.measured??avg??60)-(t-(x.until-x.actorSec)) : 1)));
-      const cap = adaptive ? supplyLimit(batch,lag,learnedSec,batch,service,pending.length<batch ? t-lastLearn : 0) : 12;
-      if (actors.length + pending.length + learning.length < cap && (node.id !== holder || learnerCanPlay(eta,node.measured??avg))) {
-        node.job="play"; node.until=t+node.actorSec; node.model=round;
-      } else node.poll = t + Math.max(15,Math.min(120,Math.floor(Number.isFinite(eta)&&eta>0 ? eta : 15)));
+      const cap = adaptive ? supplyLimit(batch,lag,learnedSec,batch,service,pending.length<batch ? t-lastLearn : 0,learning.length>0) : 12;
+      if (actors.length + pending.length < cap && (node.id !== holder || learnerCanPlay(eta,node.measured??avg))) {
+        node.job="play"; node.until=t+node.actorSec; node.model=round;node.epoch=epoch;
+      } else {
+        const learnJob=nodes.find((x)=>x.job==="learn" && present(x.id,t));
+        const next=learnJob ? Math.max(1,learnJob.until-t) : (Number.isFinite(eta)?eta:0)+(learnedSec??60);
+        node.poll=t+Math.round(jitter()*retryDelay(node.id===holder && eta>0 ? Math.min(eta,next) : next));
+      }
     }
   }
-  return { busy: +(100*busy/horizon).toFixed(1), age: +(age/done).toFixed(3), stale, done, rollbacks };
+  return { busy: +(100*busy/horizon).toFixed(1), age: +(age/done).toFixed(3), stale, done, rollbacks, rewound };
 }
 {
   for (const n of [1,2,3,6,24,200]) {

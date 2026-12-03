@@ -1,6 +1,6 @@
 import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
-import { runSupply } from "./supply";
-import { learnerCanPlay } from "./dispatch";
+import { pendingSupply, runSupply } from "./supply";
+import { learnerCanPlay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
@@ -264,6 +264,7 @@ export async function leaseNextTask(
   const candidates = [];
   for (let run of runs) {
     if ((body.run_id && run.id !== body.run_id) || (wantedGames.size && !wantedGames.has(run.game)) ||
+        (Array.isArray(capabilities.supported_games) && capabilities.supported_games.length && !capabilities.supported_games.includes(run.game)) ||
         (smoke && run.arm !== SMOKE_ARM) || (run.worker_driver && run.worker_driver !== driver)) continue;
     const hasLocal = run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
       x.epoch === run.epoch && x.round === run.current_round);
@@ -274,8 +275,9 @@ export async function leaseNextTask(
   const owned = candidates.filter((c) => c.hasLocal && hasMoreRounds(c.run));
   const holding = owned.length > 0;
   const ownerEta = Math.min(...owned.map((c) => c.eta));
+  const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
   let waitingEta = holding && ownerEta > 0 ? ownerEta : Infinity;
-  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, eta, ownSeconds } of candidates) {
+  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const grant = async (payload: Record<string, unknown>, role: WorkerRole, modelRound: number | null,
@@ -294,7 +296,7 @@ export async function leaseNextTask(
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
            AND (?2 <> 'actor' OR (r.current_round = ?3 AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
-             (SELECT COUNT(*) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') +
+             (${pendingSupply("r.id","?6")}) +
              (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
@@ -324,6 +326,15 @@ export async function leaseNextTask(
     if (phase === "verify" || phase === "evaluate") {
       const verify = phase === "verify";
       if (verify ? !wantedRoles.has("learner") : !(wantedRoles.has("evaluator") && canEvaluate(run))) continue;
+      if (verify && holding && await env.DB.prepare(
+        `SELECT 1 FROM node_presence n JOIN user_profiles p ON p.user_id=n.user_id,service_settings s
+         WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
+         AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
+         AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
+         AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
+         AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
+           (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
+      ).bind(node.id,onlineSince(now.getTime()),run.game,run.id,driver).first()) continue;
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
@@ -537,7 +548,7 @@ export async function leaseNextTask(
     status: 200,
     body: {
       lease: null,
-      retry_after_sec: Math.min(120, Math.max(15, Math.floor(Number.isFinite(waitingEta) ? waitingEta : 30))),
+      retry_after_sec: retryDelay(Math.min(waitingEta,...playable.map((c)=>c.nextSlot))),
       reason,
     },
   };

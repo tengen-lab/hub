@@ -76,3 +76,16 @@ it("checks stored key state immediately and only refreshes key usage after one h
   await ctx.env.DB.prepare("UPDATE apikey SET enabled=0").run();expect((await me()).status).toBe(401);
   await ctx.env.DB.prepare("UPDATE apikey SET enabled=1,expiresAt='2000-01-01'").run();expect((await me()).status).toBe(401);
 });
+
+it("continues a ready resident session before cold-starting a higher-priority line", async () => {
+  const {ctx,learner,actor,admin,run}=await setup();
+  const first=(await take(ctx,learner,["learner"])).lease;
+  await prepareRound(ctx,learner,first);
+  await complete(ctx,learner,first.lease_id,{kind:"learn_done",session_id:first.sessionId,shard_verdicts:[]});
+  const play=(await take(ctx,actor,["actor"])).lease;
+  await upload(ctx,actor,play.lease_id,"shard","ready");
+  await complete(ctx,actor,play.lease_id,{kind:"self_play_done",epoch:0,model_rounds:[1]});
+  await ctx.request("/api/v1/admin/runs",{cookie:admin.cookie,body:{game:"go9",arm:"mini",priority:200}});
+  const warm=(await take(ctx,learner)).lease;
+  expect(warm.payload).toMatchObject({kind:"learn_round",run:{id:run.id},target_round:2,session_id:first.sessionId});
+});
