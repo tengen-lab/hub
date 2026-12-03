@@ -13,18 +13,18 @@ interface ErrorBody {
 }
 
 const ERRORS: Record<string, string> = {
-  INVALID_EMAIL_OR_PASSWORD: "邮箱或密码不对",
-  USER_ALREADY_EXISTS: "这个邮箱已经注册过，请直接登录",
-  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: "这个邮箱已经注册过，请直接登录",
+  INVALID_EMAIL_OR_PASSWORD: "邮箱或密码错误",
+  USER_ALREADY_EXISTS: "该邮箱已注册，请直接登录",
+  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: "该邮箱已注册，请直接登录",
   PASSWORD_TOO_SHORT: "密码至少 8 位",
-  INVALID_EMAIL: "邮箱格式不对",
-  EMAIL_NOT_VERIFIED: "邮箱还没有验证，请先点开验证邮件里的链接",
-  INVITE_REQUIRED: "当前只接受持有效邀请码的注册，请检查邀请码",
+  INVALID_EMAIL: "邮箱格式不正确",
+  EMAIL_NOT_VERIFIED: "邮箱尚未验证，请先打开验证邮件中的链接",
+  INVITE_REQUIRED: "当前需要有效邀请码才能注册，请检查邀请码",
   "Invalid or exhausted invite code": "邀请码无效、过期或已用完",
-  "Account not yet approved": "账号还没有通过审批",
+  "Account not yet approved": "账号尚未通过审批",
   invalid_request: "授权码不存在，请回终端核对",
   expired_token: "授权码已过期，请在终端重新执行 tengen login",
-  access_denied: "没有权限授权这台设备",
+  access_denied: "没有权限授权这台机器",
   unauthorized: "请先登录",
   admin_required: "需要管理员权限",
 };
@@ -36,7 +36,7 @@ export class ApiError extends Error {
   ) {
     super(
       status === 0
-        ? "网络不通，请稍后再试"
+        ? "网络连接失败，请稍后再试"
         : ERRORS[body.code ?? ""] ||
             ERRORS[body.error ?? ""] ||
             body.error_description ||

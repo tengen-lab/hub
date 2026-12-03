@@ -6,9 +6,9 @@ import type { Overview, WorkerRole } from "../types";
 import { Ago, Section, Status, Table } from "../ui";
 
 const JOBS: [WorkerRole, string][] = [
-  ["actor", "拿当前权重自己和自己下棋，交回棋谱分片"],
-  ["learner", "吸收棋谱，更新并发布权重；每条线同时只有一个"],
-  ["evaluator", "拿里程碑权重和固定对手对局，量出强弱"],
+  ["actor", "用当前权重进行自对弈，上传生成的棋谱分片"],
+  ["learner", "吸收棋谱分片，更新并发布新权重；每条训练线同时只有一个学习节点"],
+  ["evaluator", "用里程碑权重与固定对手对局，评测当前棋力"],
 ];
 
 const right = (text: string) => ({ text, right: true }) as const;
@@ -37,7 +37,7 @@ function NodeTable({ ov }: { ov: Overview }) {
     return (
       <div className="empty">
         <h3>还没有节点接入</h3>
-        <p>有显卡的机器都可以来下棋。</p>
+        <p>有显卡的机器都可以接入贡献算力。</p>
         <p className="btn-row">
           <Link className="btn primary" to="/connect">
             接入一台机器
@@ -52,8 +52,8 @@ function NodeTable({ ov }: { ov: Overview }) {
         "节点",
         "归属",
         "硬件",
-        "可做",
-        "现在",
+        "支持角色",
+        "当前状态",
         right("速度（次/秒）"),
         right("累计评估"),
         right("累计棋局"),
@@ -143,7 +143,6 @@ export function Nodes() {
     <>
       <div className="page-head">
         <h1>算力</h1>
-        <p>三种活分给不同的机器做：对弈的出棋谱，学习的改网络，评测的量强弱。</p>
       </div>
       {ov ? (
         <>
@@ -153,12 +152,12 @@ export function Nodes() {
           <Section id="node-list" title="节点">
             <NodeTable ov={ov} />
           </Section>
-          <Section id="rank" title="贡献榜" note="按自对弈评估次数排序，只统计已经交回结果的任务。">
+          <Section id="rank" title="贡献榜" note="按自对弈评估次数排序，只统计已完成并提交结果的任务。">
             <Leaderboard ov={ov} />
           </Section>
         </>
       ) : (
-        <p className="quiet loading">{error ? `读不到数据：${error.message}` : "正在读取节点…"}</p>
+        <p className="quiet loading">{error ? `数据加载失败：${error.message}` : "正在加载节点…"}</p>
       )}
     </>
   );

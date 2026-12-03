@@ -90,8 +90,8 @@ export const NOTICE: Record<NoticeKind, string> = {
   note: "说明",
 };
 export const REG_MODE: Record<RegistrationMode, [string, string]> = {
-  approval: ["审批制", "注册后由管理员通过"],
-  invite: ["邀请制", "持邀请码注册"],
+  approval: ["审批制", "注册后需管理员审批"],
+  invite: ["邀请制", "需要邀请码注册"],
   open: ["开放注册", "注册即可参与"],
 };
 

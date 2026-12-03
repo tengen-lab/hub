@@ -39,14 +39,14 @@ function Users({ list }: { list: AdminUser[] }) {
     if (u.approval_status === "approved")
       return [
         act(u, learn ? "收回学习权限" : "授予学习权限", "approved", !learn),
-        act(u, "停用", "suspended", false, "danger", "停用这个账号？它的机器会立刻领不到任务。"),
+        act(u, "停用", "suspended", false, "danger", "确定停用该账号？名下机器将无法继续领取任务。"),
       ];
     if (u.approval_status === "pending")
       return [act(u, "通过", "approved", learn, "primary"), act(u, "拒绝", "rejected", false, "danger")];
     return act(u, "重新启用", "approved", learn, "primary");
   };
   return (
-    <Table head={["用户", "邮箱", "状态", "学习权限", "贡献评估", "注册", ""]}>
+    <Table head={["用户", "邮箱", "状态", "学习权限", "贡献评估", "注册时间", ""]}>
       {list
         .toSorted((a, b) => ORDER[a.approval_status] - ORDER[b.approval_status])
         .map((u) => (
@@ -102,7 +102,7 @@ const Runs = ({ list }: { list: Run[] }) =>
             {r.status !== "archived" && (
               <ActionButton
                 className="btn small danger"
-                confirm="归档后不再出现在首页，档案和数据仍然保留。继续？"
+                confirm="归档后不再显示在首页，档案和数据仍会保留。确定继续吗？"
                 run={() => setRunStatus(r.id, "archived")}
               >
                 归档
@@ -151,23 +151,23 @@ const NoticeForm = ({ runs }: { runs: Run[] }) => (
             </select>
           </label>
           <Field
-            label="发生在第几轮"
+            label="对应轮次"
             name="round"
             type="number"
             min={0}
             step={1}
             placeholder="可不填"
-            hint="填了会标在曲线上"
+            hint="填写后会在训练曲线上标记"
           />
         </div>
         <label className="field">
-          <span>发生了什么</span>
+          <span>公告内容</span>
           <textarea
             name="body"
             rows={4}
             maxLength={2000}
             required
-            placeholder="写给外行看：发生了什么、为什么、现在怎么样了。"
+            placeholder="简要说明发生了什么、原因以及当前状态。"
           />
           <small>发布后不能修改或删除，写错了就再发一条更正。</small>
         </label>
@@ -251,7 +251,7 @@ const ModeForm = ({ mode }: { mode: AdminState["settings"]["registration_mode"] 
     {(pending) => (
       <>
         <fieldset className="choices" key={mode}>
-          <legend>新用户怎么加入</legend>
+          <legend>新用户加入方式</legend>
           {Object.entries(REG_MODE).map(([k, [name, desc]]) => (
             <label key={k}>
               <input type="radio" name="registration_mode" value={k} defaultChecked={k === mode} />
@@ -281,7 +281,7 @@ const CostForm = ({ s }: { s: AdminState["settings"] }) => (
         cost_currency: v.currency as CostCurrency,
         cost_basis: v.basis,
       });
-      return v.rate === "" ? "已清空单价，页面不再显示花费" : "已保存，首页按新单价估算";
+      return v.rate === "" ? "已清空单价，不再显示估算花费" : "已保存，将按新单价估算花费";
     }}
   >
     {(pending) => (
@@ -305,7 +305,7 @@ const CostForm = ({ s }: { s: AdminState["settings"] }) => (
             </select>
           </label>
           <Field
-            label="这个价是怎么定的"
+            label="定价依据"
             name="basis"
             maxLength={200}
             placeholder="例如：云端 2080 Ti 按量价"
@@ -346,7 +346,7 @@ function Invites({ list }: { list: Invite[] }) {
           {(pending) => (
             <>
               <div className="grid3">
-                <Field label="备注" name="note" maxLength={60} placeholder="给谁用" />
+                <Field label="备注" name="note" maxLength={60} placeholder="备注用途或对象" />
                 <Field
                   label="可用次数"
                   name="max_uses"
@@ -378,7 +378,7 @@ function Invites({ list }: { list: Invite[] }) {
       </div>
       <div className="wide">
         {list.length ? (
-          <Table head={["邀请码", "备注", "已用", "学习权限", "创建"]}>
+          <Table head={["邀请码", "备注", "已用", "学习权限", "创建时间"]}>
             {list.map((i) => (
               <tr key={i.code} className={i.used_count >= i.max_uses ? "dim" : undefined}>
                 <td className="num">
@@ -460,11 +460,11 @@ export function Admin() {
               请先用管理员账号<Link to="/connect">登录</Link>。
             </>
           ) : !isAdmin ? (
-            "这个账号不是管理员。"
+            "当前账号没有管理员权限。"
           ) : !d ? (
-            (q.error?.message ?? "正在读取…")
+            (q.error?.message ?? "正在加载…")
           ) : waiting ? (
-            `有 ${waiting} 个账号在等审批。`
+            `有 ${waiting} 个账号等待审批。`
           ) : (
             "没有待处理的审批。"
           )}
@@ -493,7 +493,7 @@ export function Admin() {
           <Section id="a-cost" title="花费">
             <CostForm s={d.settings} />
           </Section>
-          <Section id="a-nodes" title="节点" note="隔离后，这台机器不能再领任务；已经交来的棋谱不受影响。">
+          <Section id="a-nodes" title="节点" note="隔离后，该节点无法再领取任务；已提交的棋谱不受影响。">
             <Nodes list={d.nodes} />
           </Section>
         </>
