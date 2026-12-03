@@ -440,5 +440,3 @@ export function buildTimeline(gameId: string, record: MoveRecord): Timeline | nu
   }
   return { spec, frames, labels, broken, total };
 }
-
-export const emptyFrame = (gameId: string): Frame => buildTimeline(gameId, { moves: [] })!.frames[0];

@@ -216,6 +216,9 @@ export interface Me {
     id: string;
     name: string | null;
     start: string | null;
+    /** JSON 字符串，用 isAdminKey 判断是不是管理密钥 */
+    permissions: string | null;
+    expiresAt: string | null;
     createdAt: string;
     lastRequest: string | null;
   }[];

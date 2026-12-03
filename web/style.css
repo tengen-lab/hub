@@ -383,6 +383,13 @@ main {
 .hero > * {
   position: relative;
 }
+/* 还没有评测样局：不放棋盘和网格 */
+.hero.solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+.hero.solo::before {
+  content: none;
+}
 .hero h1 {
   font-size: clamp(34px, 4.6vw, 60px);
   line-height: 1.22;
@@ -1007,16 +1014,8 @@ main {
   color: var(--ink-2);
   flex-wrap: wrap;
 }
-.field.check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  align-self: end;
-  min-height: 40px;
-}
 input,
-select,
-textarea {
+select {
   font: 15px/1.5 var(--sans);
   color: var(--ink);
   background: var(--raise);
@@ -1070,13 +1069,9 @@ input[type="radio"] {
 .form.row .quiet {
   flex-basis: 100%;
 }
-.form:has(.grid3) {
-  max-width: 980px;
-}
-.grid3 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 14px 22px;
+.form.row + .scroll,
+.form.row + .quiet {
+  margin-top: 18px;
 }
 .msg {
   font-size: 14px;
@@ -1371,9 +1366,6 @@ input[type="radio"] {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px clamp(24px, 4vw, 56px);
-}
-.two .wide {
-  grid-column: 1 / -1;
 }
 .two h4,
 .sec-body > div > h4 {
@@ -2081,34 +2073,6 @@ input[type="radio"] {
 .steps p {
   color: var(--ink-2);
   font-size: 14px;
-}
-.choices {
-  display: grid;
-  gap: 4px;
-}
-.choices legend {
-  font-weight: 600;
-  font-size: 14px;
-  margin-bottom: 6px;
-  padding: 0;
-}
-.choices label {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: 5px 0;
-  cursor: pointer;
-}
-.choices span {
-  color: var(--ink-2);
-  font-size: 14px;
-}
-.choices b {
-  color: var(--ink);
-  margin-right: 10px;
-}
-textarea {
-  resize: vertical;
 }
 
 .foot {

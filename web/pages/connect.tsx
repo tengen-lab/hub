@@ -2,11 +2,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
+import { isAdminKey } from "../../src/domain";
 import { api, authMetaQuery } from "../api";
+import { FreshKey, KeyTable } from "../components/keys";
 import { cnText, hours, int, REG_MODE, ROLE } from "../format";
 import { useMe, useRealOverview, useTitle } from "../hooks";
 import type { Me } from "../types";
-import { ActionButton, Ago, Command, Facts, Field, Form, Section, Stamp, Status, Table } from "../ui";
+import { ActionButton, Ago, Command, Facts, Field, Form, Section, Status, Table } from "../ui";
 
 const right = (text: string) => ({ text, right: true }) as const;
 
@@ -424,18 +426,14 @@ function DevicePanel({ me }: { me: Me | null }) {
 function Keys({ me }: { me: Me }) {
   const [fresh, setFresh] = useState<string>();
   const ok = me.user.approval_status === "approved";
+  const list = me.keys.filter((k) => !isAdminKey(k.permissions)); // 管理密钥在管理页
   return (
     <>
       <p className="sec-note">
         一般用 <code>tengen login</code> 授权即可。没有浏览器的环境（如 Colab）可以创建 API Key，用{" "}
         <code>tengen login --token</code> 登录。
       </p>
-      {fresh && (
-        <div className="note strong" id="new-key">
-          <p>新的 API Key 只显示这一次，请马上复制保存。</p>
-          <Command text={fresh} />
-        </div>
-      )}
+      {fresh && <FreshKey id="new-key" label="新的 API Key " value={fresh} />}
       <Form
         name="key"
         className="form row"
@@ -455,28 +453,8 @@ function Keys({ me }: { me: Me }) {
           </>
         )}
       </Form>
-      {me.keys.length ? (
-        <Table head={["名称", "前缀", "创建时间", "最近使用", ""]}>
-          {me.keys.map((k) => (
-            <tr key={k.id}>
-              <td>{k.name || "未命名"}</td>
-              <td className="num">{k.start || "tengen_"}…</td>
-              <td>
-                <Stamp t={k.createdAt} />
-              </td>
-              <td>{k.lastRequest ? <Ago t={k.lastRequest} /> : "未使用"}</td>
-              <td className="btns">
-                <ActionButton
-                  className="btn small danger"
-                  confirm={`确定撤销“${k.name || "未命名"}”？使用该 Key 的机器会立刻断开连接。`}
-                  run={() => api(`/api/v1/account/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" })}
-                >
-                  撤销
-                </ActionButton>
-              </td>
-            </tr>
-          ))}
-        </Table>
+      {list.length ? (
+        <KeyTable list={list} consequence="使用该 Key 的机器会立刻断开连接。" />
       ) : (
         <p className="quiet">还没有 API Key。</p>
       )}

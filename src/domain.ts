@@ -4,6 +4,20 @@ export type ApprovalStatus = "pending" | "approved" | "rejected" | "suspended";
 export type UserRole = "admin" | "contributor";
 export type WorkerRole = "actor" | "evaluator" | "learner";
 
+/** 管理密钥只能管理，不带任何 worker 角色；领任务的密钥也永远不带这一项。 */
+export function isAdminKey(permissionsRaw: unknown): boolean {
+  let parsed = permissionsRaw;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return false;
+    }
+  }
+  const admin = (parsed as Record<string, unknown> | null | undefined)?.admin;
+  return Array.isArray(admin) && admin.includes("manage");
+}
+
 export type CostCurrency = "CNY" | "USD";
 
 export interface ServiceSettings {

@@ -1,12 +1,14 @@
-// 管理：用户、训练线、公告、准入、单价、节点。始终连接真实服务。
+// 管理：只放应急操作（审批、暂停、隔离、管理密钥）。建训练线、发公告、准入、邀请码和单价走接口，见 docs/admin-api.md。始终连接真实服务。
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { isAdminKey } from "../../src/domain";
 import { adminQuery, api } from "../api";
-import { cnText, NOTICE, REG_MODE } from "../format";
-import { useMe, usePoll, useRealOverview, useTitle } from "../hooks";
-import type { AdminState, AdminUser, ClusterNode, CostCurrency, Invite, Run } from "../types";
-import { ActionButton, Ago, Command, Field, Form, Section, Stamp, Status, Table } from "../ui";
+import { FreshKey, KeyTable } from "../components/keys";
+import { cnText } from "../format";
+import { useMe, usePoll, useTitle } from "../hooks";
+import type { AdminUser, ClusterNode, Me, Run } from "../types";
+import { ActionButton, Ago, Field, Form, Section, Stamp, Status, Table } from "../ui";
 import { setRunStatus } from "./run";
 
 const ORDER = { pending: 0, approved: 1, suspended: 2, rejected: 3 };
@@ -113,292 +115,44 @@ const Runs = ({ list }: { list: Run[] }) =>
       ))}
     </Table>
   ) : (
-    <p className="quiet">还没有训练线，用下面的表单发布第一条。</p>
+    <p className="quiet">还没有训练线。</p>
   );
 
-const NoticeForm = ({ runs }: { runs: Run[] }) => (
-  <Form
-    name="notice"
-    resetOnSuccess
-    onSubmit={async (v) => {
-      await api(`/api/v1/admin/runs/${encodeURIComponent(v.run)}/notices`, {
-        body: { kind: v.kind, body: v.body, round: v.round === "" ? null : Number(v.round) },
-      });
-      return "已发布";
-    }}
-  >
-    {(pending) => (
-      <>
-        <div className="grid3">
-          <label className="field">
-            <span>训练线</span>
-            <select name="run" required>
-              {runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            <span>类型</span>
-            <select name="kind">
-              {Object.entries(NOTICE).map(([k, text]) => (
-                <option key={k} value={k}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Field
-            label="对应轮次"
-            name="round"
-            type="number"
-            min={0}
-            step={1}
-            placeholder="可不填"
-            hint="填写后会在训练曲线上标记"
-          />
-        </div>
-        <label className="field">
-          <span>公告内容</span>
-          <textarea
-            name="body"
-            rows={4}
-            maxLength={2000}
-            required
-            placeholder="简要说明发生了什么、原因以及当前状态。"
-          />
-          <small>发布后不能修改或删除，写错了就再发一条更正。</small>
-        </label>
-        <p className="btn-row">
-          <button className="btn primary" disabled={pending || !runs.length}>
-            发布公告
-          </button>
-        </p>
-      </>
-    )}
-  </Form>
-);
-
-const RUN_NUMBERS = [
-  ["target_rounds", "总轮数", 64],
-  ["evals_per_round", "每轮评估次数", 32768],
-  ["evals_per_shard", "每个分片评估次数", 16384],
-  ["shards_per_round", "每轮吸收分片数", 2],
-  ["milestone_interval", "每几轮评测一次", 8],
-] as const;
-
-function NewRunForm() {
-  const games = useRealOverview().data?.games ?? [];
-  return (
-    <Form
-      name="run"
-      onSubmit={async (v) => {
-        const numbers = Object.fromEntries(RUN_NUMBERS.map(([k]) => [k, Number(v[k])]));
-        const { run } = await api<{ run: Run }>("/api/v1/admin/runs", {
-          body: { title: v.title.trim(), game: v.game, arm: v.arm.trim(), ...numbers },
-        });
-        return `已发布，编号 ${run.id}`;
-      }}
-    >
-      {(pending) => (
-        <>
-          <div className="grid3">
-            <Field label="标题" name="title" required maxLength={80} placeholder="五子棋 b6c512 分布式扩训" />
-            <label className="field">
-              <span>棋种</span>
-              <select name="game">
-                {games.map((g) => (
-                  <option key={g.game_id} value={g.game_id}>
-                    {g.display_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Field label="模型规格" name="arm" required defaultValue="b3c128" list="arms" />
-            <datalist id="arms">
-              {[...new Set(games.flatMap((g) => g.default_arms))].map((a) => (
-                <option key={a} value={a} />
-              ))}
-            </datalist>
-            {RUN_NUMBERS.map(([k, text, v]) => (
-              <Field key={k} label={text} name={k} type="number" min={1} defaultValue={v} required />
-            ))}
-          </div>
-          <p className="btn-row">
-            <button className="btn primary" disabled={pending || !games.length}>
-              发布训练线
-            </button>
-          </p>
-        </>
-      )}
-    </Form>
-  );
-}
-
-const patchSettings = (body: object) => api("/api/v1/admin/settings", { method: "PATCH", body });
-
-/** 输入项用设置值作 key：设置在别处改了才重建，平时轮询不影响正在填的内容。 */
-const ModeForm = ({ mode }: { mode: AdminState["settings"]["registration_mode"] }) => (
-  <Form
-    name="mode"
-    onSubmit={async (v) => {
-      await patchSettings({ registration_mode: v.registration_mode });
-      return "已保存，立即生效";
-    }}
-  >
-    {(pending) => (
-      <>
-        <fieldset className="choices" key={mode}>
-          <legend>新用户加入方式</legend>
-          {Object.entries(REG_MODE).map(([k, [name, desc]]) => (
-            <label key={k}>
-              <input type="radio" name="registration_mode" value={k} defaultChecked={k === mode} />
-              <span>
-                <b>{name}</b>
-                {desc}
-              </span>
-            </label>
-          ))}
-        </fieldset>
-        <p className="btn-row">
-          <button className="btn primary" disabled={pending}>
-            保存加入方式
-          </button>
-        </p>
-      </>
-    )}
-  </Form>
-);
-
-const CostForm = ({ s }: { s: AdminState["settings"] }) => (
-  <Form
-    name="cost"
-    onSubmit={async (v) => {
-      await patchSettings({
-        gpu_hour_rate: v.rate === "" ? null : Number(v.rate),
-        cost_currency: v.currency as CostCurrency,
-        cost_basis: v.basis,
-      });
-      return v.rate === "" ? "已清空单价，不再显示估算花费" : "已保存，将按新单价估算花费";
-    }}
-  >
-    {(pending) => (
-      <>
-        <div className="grid3" key={`${s.gpu_hour_rate}|${s.cost_currency}|${s.cost_basis}`}>
-          <Field
-            label="每 GPU 小时单价"
-            name="rate"
-            type="number"
-            min={0}
-            max={10000}
-            step={0.01}
-            placeholder="留空则不显示花费"
-            defaultValue={s.gpu_hour_rate ?? ""}
-          />
-          <label className="field">
-            <span>货币</span>
-            <select name="currency" defaultValue={s.cost_currency}>
-              <option value="CNY">人民币 ¥</option>
-              <option value="USD">美元 $</option>
-            </select>
-          </label>
-          <Field
-            label="定价依据"
-            name="basis"
-            maxLength={200}
-            placeholder="例如：云端 2080 Ti 按量价"
-            defaultValue={s.cost_basis}
-            hint="会公开显示在花费旁边"
-          />
-        </div>
-        <p className="btn-row">
-          <button className="btn primary" disabled={pending}>
-            保存单价
-          </button>
-        </p>
-      </>
-    )}
-  </Form>
-);
-
-function Invites({ list }: { list: Invite[] }) {
-  const [last, setLast] = useState<string>();
+function AdminKeys({ me }: { me: Me }) {
+  const [fresh, setFresh] = useState<string>();
+  const list = me.keys.filter((k) => isAdminKey(k.permissions));
   return (
     <>
-      <div>
-        <h4>生成邀请码</h4>
-        <Form
-          name="invite"
-          resetOnSuccess
-          onSubmit={async (v) => {
-            const { code } = await api<{ code: string }>("/api/v1/admin/invites", {
-              body: {
-                note: v.note.trim(),
-                max_uses: Number(v.max_uses),
-                grants_learn: v.grants_learn === "on",
-              },
-            });
-            setLast(code);
-          }}
-        >
-          {(pending) => (
-            <>
-              <div className="grid3">
-                <Field label="备注" name="note" maxLength={60} placeholder="备注用途或对象" />
-                <Field
-                  label="可用次数"
-                  name="max_uses"
-                  type="number"
-                  min={1}
-                  max={1000}
-                  defaultValue={5}
-                  required
-                />
-                <label className="field check">
-                  <input type="checkbox" name="grants_learn" />
-                  <span>同时授予学习权限</span>
-                </label>
-              </div>
-              <p className="btn-row">
-                <button className="btn" disabled={pending}>
-                  生成邀请码
-                </button>
-              </p>
-            </>
-          )}
-        </Form>
-        {last && (
-          <div className="note strong" id="last-invite">
-            <p>新邀请码：</p>
-            <Command text={last} />
-          </div>
+      {fresh && <FreshKey id="new-admin-key" label="新的管理密钥" value={fresh} />}
+      <Form
+        name="admin-key"
+        className="form row"
+        resetOnSuccess
+        onSubmit={async (v) =>
+          setFresh(
+            (
+              await api<{ key: string }>("/api/v1/account/keys", {
+                body: { kind: "admin", name: v.name.trim(), expires_in_days: Number(v.days) },
+              })
+            ).key,
+          )
+        }
+      >
+        {(pending) => (
+          <>
+            <Field label="名称" name="name" placeholder="日常管理 agent" maxLength={60} required />
+            <Field label="有效天数" name="days" type="number" min={1} max={365} defaultValue={90} required />
+            <button className="btn" disabled={pending}>
+              生成管理密钥
+            </button>
+          </>
         )}
-      </div>
-      <div className="wide">
-        {list.length ? (
-          <Table head={["邀请码", "备注", "已用", "学习权限", "创建时间"]}>
-            {list.map((i) => (
-              <tr key={i.code} className={i.used_count >= i.max_uses ? "dim" : undefined}>
-                <td className="num">
-                  <b>{i.code}</b>
-                </td>
-                <td>{i.note || "—"}</td>
-                <td className="num">
-                  {i.used_count} / {i.max_uses}
-                </td>
-                <td>{i.grants_learn ? "授予" : "无"}</td>
-                <td>
-                  <Stamp t={i.created_at} />
-                </td>
-              </tr>
-            ))}
-          </Table>
-        ) : (
-          <p className="quiet">还没有邀请码。</p>
-        )}
-      </div>
+      </Form>
+      {list.length ? (
+        <KeyTable list={list} consequence="使用它的 agent 会立刻失去管理权限。" />
+      ) : (
+        <p className="quiet">还没有管理密钥。</p>
+      )}
     </>
   );
 }
@@ -470,7 +224,7 @@ export function Admin() {
           )}
         </p>
       </div>
-      {d && (
+      {d && me && (
         <>
           <Section id="a-users" title="用户">
             <Users list={d.users} />
@@ -478,23 +232,15 @@ export function Admin() {
           <Section id="a-runs" title="训练线">
             <Runs list={d.runs} />
           </Section>
-          <Section id="a-notice" title="发布公告">
-            <NoticeForm runs={d.runs} />
-          </Section>
-          <Section id="a-new" title="新训练线">
-            <NewRunForm />
-          </Section>
-          <Section id="a-access" title="准入">
-            <div className="two">
-              <ModeForm mode={d.settings.registration_mode} />
-              <Invites list={d.invites} />
-            </div>
-          </Section>
-          <Section id="a-cost" title="花费">
-            <CostForm s={d.settings} />
-          </Section>
           <Section id="a-nodes" title="节点" note="隔离后，该节点无法再领取任务；已提交的棋谱不受影响。">
             <Nodes list={d.nodes} />
+          </Section>
+          <Section
+            id="a-keys"
+            title="管理密钥"
+            note="交给 agent 代为管理站点，权限与管理员相同。不要放到显卡机器上；接入机器用的 Key 在接入页。"
+          >
+            <AdminKeys me={me} />
           </Section>
         </>
       )}

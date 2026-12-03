@@ -1,6 +1,6 @@
 // 首页：透明度总览、训练线、公告、读数说明。
 import { Link } from "@tanstack/react-router";
-import { buildTimeline, emptyFrame, gameSpec, sideName } from "../boards";
+import { buildTimeline, gameSpec, sideName, type Timeline } from "../boards";
 import { Board } from "../components/board";
 import { NoticeList } from "../components/notices";
 import { DualStatus, Spine, SpineLegend } from "../components/rating";
@@ -15,21 +15,8 @@ import { DemoChip, Section, Since, Status } from "../ui";
 
 // ---------------------------------------------------------------- 首屏
 
-function LatestGame({ ov, demo }: { ov: Overview; demo: boolean }) {
-  const s = ov.latest_sample;
-  const tl = s && buildTimeline(s.game, s.record);
-  if (!s || !tl)
-    return (
-      <figure className="plate">
-        <Board
-          spec={gameSpec("go9")!}
-          frame={emptyFrame("go9")}
-          coords={false}
-          label="空棋盘，等待第一盘评测样局"
-        />
-        <figcaption>等待第一盘评测样局</figcaption>
-      </figure>
-    );
+/** 最近一盘评测样局，棋盘按那盘棋的棋种画。 */
+function LatestGame({ s, tl, demo }: { s: NonNullable<Overview["latest_sample"]>; tl: Timeline; demo: boolean }) {
   const open = () =>
     replay.set({
       game: s.game,
@@ -63,19 +50,21 @@ const COUNT = ["零", "一", "两", "三", "四", "五", "六", "七", "八", "�
 
 function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
   const s = ov.summary;
+  const sample = ov.latest_sample;
+  const tl = sample && buildTimeline(sample.game, sample.record);
   const [l1, l2] = !s.total_runs
-    ? ["还没有训练线，", "等待第一条启动。"]
+    ? ["训练还没开始"]
     : s.active_runs
       ? [COUNT[s.active_runs] ? `${COUNT[s.active_runs]}条训练线，` : `${s.active_runs} 条训练线，`, "正在从零学棋。"]
       : ["当前没有运行中的训练线，", "历史记录完整保留。"];
   const [evals, unit] = cn(s.total_evals);
   const { estimated, gpu_hour_rate: rate, currency, basis } = s.cost;
   return (
-    <div className="hero">
+    <div className={tl ? "hero" : "hero solo"}>
       <div className="hero-text">
         <h1>
           {l1}
-          <br />
+          {l2 && <br />}
           {l2}
         </h1>
         <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
@@ -112,7 +101,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
           )}
         </dl>
       </div>
-      <LatestGame ov={ov} demo={demo} />
+      {sample && tl && <LatestGame s={sample} tl={tl} demo={demo} />}
     </div>
   );
 }
