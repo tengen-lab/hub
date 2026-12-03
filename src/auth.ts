@@ -1,6 +1,6 @@
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
-import { apiKey } from "@better-auth/api-key";
+import { apiKey, defaultKeyHasher } from "@better-auth/api-key";
 import { deviceAuthorization } from "better-auth/plugins";
 import { writeAudit } from "./audit";
 import {
@@ -25,9 +25,6 @@ export interface Identity {
   canManage: boolean;
 }
 
-export interface Throttled {
-  retryAfter: number;
-}
 
 export function rolesForProfile(
   profile: Pick<UserProfile, "role" | "approval_status" | "can_learn" | "can_evaluate">,
@@ -422,41 +419,27 @@ export async function authenticate(
   request: Request,
   env: Env,
   auth: Auth,
-): Promise<Identity | Throttled | null> {
+): Promise<Identity | null> {
   const authHeader = request.headers.get("authorization");
   if (authHeader !== null) {
     const token = authHeader.match(/^Bearer\s+(\S+)$/i)?.[1];
     if (!token) return null;
-    const verified = await auth.api.verifyApiKey({ body: { key: token } });
-    if (!verified.valid || !verified.key) {
-      if (verified.error?.code === "RATE_LIMITED") {
-        const details = (verified.error as { details?: { tryAgainIn?: number } }).details;
-        return {
-          retryAfter: Math.max(1, Math.ceil((details?.tryAgainIn ?? 60_000) / 1000)),
-        };
-      }
-      return null;
+    const now = new Date().toISOString();
+    const row = await env.DB.prepare(
+      `SELECT k.id AS key_id, k.name AS key_name, k.permissions, k.lastRequest, u.email, p.*
+       FROM apikey k JOIN "user" u ON u.id=k.referenceId JOIN user_profiles p ON p.user_id=u.id
+       WHERE k.key=? AND k.enabled=1 AND (k.expiresAt IS NULL OR julianday(k.expiresAt)>julianday(?))`,
+    ).bind(await defaultKeyHasher(token), now).first<UserProfile & { key_id: string; key_name: string; email: string; permissions: string; lastRequest: string | null }>();
+    if (!row) return null;
+    const before = Date.now() - 3600_000;
+    if (!row.lastRequest || Date.parse(row.lastRequest) <= before) {
+      await env.DB.prepare("UPDATE apikey SET lastRequest=? WHERE id=? AND (lastRequest IS NULL OR julianday(lastRequest)<=julianday(?))")
+        .bind(now, row.key_id, new Date(before).toISOString()).run();
     }
-    const userRow = await env.DB.prepare(
-      'SELECT id, email, name FROM "user" WHERE id = ?',
-    )
-      .bind(verified.key.referenceId)
-      .first<{ id: string; email: string; name: string }>();
-    if (!userRow) return null;
-    const profile = await getUserProfile(env.DB, userRow.id);
-    if (!profile) return null;
-    return {
-      id: userRow.id,
-      email: userRow.email,
-      name: profile.display_name || userRow.name,
-      profile,
-      allowedRoles: rolesForProfile(profile, verified.key.permissions),
-      keyId: verified.key.id,
-      keyName: verified.key.name ?? undefined,
-      // 每次都看账号当前状态：降权或停用后，已发出的管理密钥立刻失效
-      canManage:
-        isAdminKey(verified.key.permissions) && profile.role === "admin" && profile.approval_status === "approved",
-    };
+    return { id: row.user_id, email: row.email, name: row.display_name, profile: row,
+      allowedRoles: rolesForProfile(row, row.permissions), keyId: row.key_id, keyName: row.key_name,
+      canManage: isAdminKey(row.permissions) && row.role === "admin" && row.approval_status === "approved" };
+
   }
 
   if (

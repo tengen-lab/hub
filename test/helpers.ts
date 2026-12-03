@@ -27,7 +27,7 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
     ...overrides,
   };
 
-  const request = (
+  const request = async (
     path: string,
     options: {
       body?: unknown;
@@ -40,6 +40,10 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
   ) => {
     const { body, rawBody, key, cookie, method, headers } = options;
     const finalMethod = method ?? (body === undefined && rawBody === undefined ? "GET" : "POST");
+    // Stateful API assertions read the origin. Cache hits are measured separately with consecutive public GETs.
+    if (finalMethod === "GET" && /^\/api\/v1\/(dashboard\/overview|auth-meta|runs\/|games)/.test(path)) {
+      await (await caches.open("hub-public-v3")).delete(new URL(path, ORIGIN).href);
+    }
     return worker.fetch(
       new Request(new URL(path, ORIGIN), {
         method: finalMethod,

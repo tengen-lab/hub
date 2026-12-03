@@ -1,10 +1,14 @@
 import { compareOutcomes, type Counts } from "./cmh";
 
 export async function compareNodes(db: D1Database) {
+  const changed = (await db.prepare("SELECT id,current_round,epoch FROM training_runs WHERE compared_round IS NOT current_round OR compared_epoch IS NOT epoch")
+    .all<{id:string;current_round:number;epoch:number}>()).results;
+  if (!changed.length) return;
+  const ids = JSON.stringify(changed.map((r)=>r.id));
   const { results } = await db.prepare(
-    `SELECT o.* FROM node_outcomes o JOIN training_runs r ON r.id = o.run_id
-     WHERE o.model_round BETWEEN r.current_round - 31 AND r.current_round`,
-  ).all<{ run_id: string; node_id: string; model_round: number; rule: string;
+    `SELECT o.* FROM training_runs r CROSS JOIN node_outcomes o ON r.id=o.run_id
+     WHERE r.id IN (SELECT value FROM json_each(?)) AND o.model_round BETWEEN r.current_round - 31 AND r.current_round`,
+  ).bind(ids).all<{ run_id: string; node_id: string; model_round: number; rule: string;
     first_wins: number; draws: number; second_wins: number }>();
   const runs = new Map<string, Map<string, Map<string, Counts>>>();
   for (const row of results) {
@@ -39,7 +43,8 @@ export async function compareNodes(db: D1Database) {
       if (test.p < threshold) flags.push({ run, ...test, threshold });
     }
   }
-  await db.batch([db.prepare("DELETE FROM node_comparison_flags"), ...flags.map((f) =>
+  await db.batch([db.prepare("DELETE FROM node_comparison_flags WHERE run_id IN (SELECT value FROM json_each(?))").bind(ids),
+    ...changed.map((r)=>db.prepare("UPDATE training_runs SET compared_round=?, compared_epoch=? WHERE id=?").bind(r.current_round,r.epoch,r.id)), ...flags.map((f) =>
     db.prepare("INSERT INTO node_comparison_flags (run_id, node_id, games, p, threshold) VALUES (?, ?, ?, ?, ?)")
       .bind(f.run, f.node, f.games, f.p, f.threshold))]);
 }

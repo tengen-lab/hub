@@ -2,7 +2,7 @@
 import { MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
 import type { AdminState, AuthMeta, Me, Overview, RunDetail } from "./types";
 
-export const POLL_MS = 5000;
+export const POLL_MS = 30_000;
 
 /** 业务错误的各种写法：Better Auth 用 code/message，设备授权用 error_description，本站接口用 error。 */
 interface ErrorBody {
@@ -73,7 +73,7 @@ export async function api<T = unknown>(
 export const queryClient: QueryClient = new QueryClient({
   defaultOptions: {
     // 默认断网时会静默挂起请求：状态栏不提示，按钮一直转。always 让它立刻失败并显示“网络不通”
-    queries: { retry: 1, staleTime: 2000, networkMode: "always" },
+    queries: { retry: 1, refetchOnWindowFocus: "always", staleTime: 30_000, networkMode: "always" },
     mutations: { networkMode: "always" },
   },
   mutationCache: new MutationCache({ onSuccess: () => queryClient.invalidateQueries() }),

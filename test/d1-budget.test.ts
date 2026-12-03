@@ -1,0 +1,104 @@
+import { expect, it } from "vitest";
+import worker from "../src/index";
+import { prepareRound, setup, learnRound, lease, complete, verdict } from "./training";
+import { ORIGIN, putBlob, requestUpload, upload } from "./helpers";
+
+function meter(db: D1Database) {
+  const uses: {read:number; written:number; sql:string}[]=[];
+  const raw = new WeakMap<D1PreparedStatement,{stmt:D1PreparedStatement;sql:string}>();
+  const add=(r:D1Result, sql:string)=>uses.push({read:r.meta.rows_read,written:r.meta.rows_written,sql});
+  function wrap(stmt:D1PreparedStatement,sql:string):D1PreparedStatement {
+    const framed = {
+      bind: (...v:unknown[])=>wrap(stmt.bind(...v),sql),
+      all: async()=>{const r=await stmt.all();add(r,sql);return r;},
+      run: async()=>{const r=await stmt.run();add(r,sql);return r;},
+      first: async(c?:string)=>{const r=await stmt.all<Record<string,unknown>>();add(r,sql);const row=r.results[0];return c ? row?.[c]??null : row??null;},
+      raw: stmt.raw.bind(stmt),
+    } as D1PreparedStatement;
+    raw.set(framed,{stmt,sql}); return framed;
+  }
+  const measured={prepare:(sql:string)=>wrap(db.prepare(sql),sql),batch:async(stmts:D1PreparedStatement[])=>{
+    const originals=stmts.map((s)=>raw.get(s)!);
+    const r=await db.batch(originals.map((o)=>o.stmt));r.forEach((x,i)=>add(x,originals[i].sql));return r;
+  },exec:db.exec.bind(db)} as D1Database;
+  return {db:measured,async measure<T>(name:string, op:()=>Promise<T>|T){
+    uses.length=0; const result=await op();
+    const read=uses.reduce((a,x)=>a+x.read,0),written=uses.reduce((a,x)=>a+x.written,0);
+    const writes=uses.filter(x=>x.written>0||x.read>2000).map(x=>`${x.written}w/${x.read}r ${x.sql.replace(/\s+/g," ").slice(0,70)}`).join(" | ");
+    console.log(`${name}: ${read} read, ${written} written. ${writes}`);
+    return {result,read,written};
+  }};
+}
+
+it("measures control-plane writes with a real upload and piggybacked next lease",async()=>{
+  const {ctx,learner,actor}=await setup({shards_per_round:2,milestone_interval:1000});
+  const raw=ctx.env.DB, m=meter(raw);ctx.env.DB=m.db;
+  await learnRound(ctx,learner);
+  await lease(ctx,learner,"learner");
+  const idle=await m.measure("idle",()=>lease(ctx,learner,"learner"));
+  expect(idle.written).toBe(0);
+  await raw.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01' WHERE id=?").bind(learner.nodeId).run();
+  const touch=await m.measure("idle contact",()=>lease(ctx,learner,"learner"));expect(touch.written).toBe(1);
+  const first=(await lease(ctx,actor,"actor"))!;
+  const heartbeat=await m.measure("heartbeat",()=>ctx.request(`/api/v1/tasks/${first.lease_id}/heartbeat`,{key:actor.key,
+    body:{node_id:actor.nodeId,evals_done:1,games_done:1,sps:1}}));expect(heartbeat.written).toBeLessThanOrEqual(2);
+  async function play(l:string) {
+    await upload(ctx,actor,l,"shard","moves");
+    const r=await ctx.request(`/api/v1/tasks/${l}/complete`,{key:actor.key,body:{node_id:actor.nodeId,report:{
+      kind:"self_play_done",epoch:0,model_rounds:[1],games_count:1,evals_spent:64,wall_sec:10},
+      next:{node_id:actor.nodeId,roles:["actor"],games:[],live_sessions:[]}}});
+    expect(r.status).toBe(200);return (await r.json() as any).next.lease;
+  }
+  const shard=await m.measure("shard (2 control requests)",()=>play(first.lease_id));
+  const other=await play(shard.result.lease_id);
+  const learn=(await lease(ctx,learner,"learner"))!;
+  expect(learn.payload.shards).toHaveLength(2);
+  const another=await play(other.lease_id);await play(another.lease_id);
+  const trained=await m.measure("learn (2 control requests)",async()=>{
+    await prepareRound(ctx,learner,learn);
+    const r=await ctx.request(`/api/v1/tasks/${learn.lease_id}/complete`,{key:learner.key,body:{node_id:learner.nodeId,
+      report:{kind:"learn_done",session_id:learn.sessionId,shard_verdicts:learn.payload.shards.map((s:any)=>verdict(s.shard_id)),wall_sec:58.6},
+      next:{node_id:learner.nodeId,roles:["learner"],games:[],live_sessions:learner.sessions}}});
+    expect((await r.json() as any).next.lease.payload.kind).toBe("learn_round");
+  });
+  expect.soft(shard.written).toBeLessThanOrEqual(20);
+  expect.soft(trained.written).toBeLessThanOrEqual(35);
+});
+
+it("bounds cold public, admin and hourly reads against 300,000 historical business rows",async()=>{
+  const {ctx,run,admin,actor}=await setup();
+  const db=ctx.env.DB, m=meter(db), now=new Date().toISOString(),future=new Date(Date.now()+600000).toISOString();
+  const seq=(size:number)=>`WITH RECURSIVE q(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM q WHERE i<${size}) `;
+  await db.prepare(seq(50)+`INSERT INTO worker_nodes(id,user_id,node_name,machine_fingerprint,roles_json,capabilities_json,last_seen_at,created_at)
+    SELECT 'bn'||i,?1,'bn'||i,'big'||i,'["actor"]','{"client_version":3}',?2,?2 FROM q`).bind(admin.user.id,now).run();
+  for(let group=0;group<20;group++) {
+    const prefix=`bulk_${group}_`;
+    await db.batch([
+      db.prepare(seq(5000)+`INSERT INTO task_leases(id,run_id,node_id,user_id,role,status,model_round,payload_json,leased_at,heartbeat_at,expires_at)
+        SELECT ?1||i,?2,'bn'||(1+i%50),?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`).bind(prefix,run.id,admin.user.id,now,future),
+      db.prepare(seq(5000)+`INSERT INTO uploads(id,lease_id,run_id,user_id,kind,round,sha256,size_bytes,status,created_at,grant_times,last_grant_at)
+        SELECT ?2||'/shards/'||?1||i||'/h',?1||i,?2,?3,'shard',1,'h',128,'committed',?4,json_array(?5),?4 FROM q`).bind(prefix,run.id,admin.user.id,now,Date.now()),
+      db.prepare(seq(5000)+`INSERT INTO selfplay_shards(id,run_id,node_id,user_id,lease_id,model_round,object_key,sha256,size_bytes,evals_spent,games_count,
+        rows_count,status,created_at,settled_at,model_rounds,consumed_in_round)
+        SELECT ?1||i,?2,'bn'||(1+i%50),?3,?1||i,1,?1||i,'h',128,64,1,10,'consumed',?4,?4,'[1]',1 FROM q`).bind(prefix,run.id,admin.user.id,now),
+      db.prepare("UPDATE task_leases SET status='completed',completed_at=? WHERE status='leased' AND run_id=?").bind(now,run.id),
+    ]);
+  }
+  await db.prepare(seq(5000)+`INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,flops_added,total_flops,
+    loss_total,loss_policy,loss_value,wall_sec,shards_ingested,created_at) SELECT ?1,i,1,i,1,1,1,i,1,1,1,1,2,?2 FROM q`).bind(run.id,now).run();
+  ctx.env.DB=m.db;
+  for(const [name,path] of [["overview","/api/v1/dashboard/overview"],["run",`/api/v1/runs/${run.id}`],["admin","/api/v1/admin/state"]]) {
+    const stats=await m.measure(name,()=>ctx.request(path,{cookie:admin.cookie}));
+    expect(stats.result.status).toBe(200);expect.soft(stats.read,name).toBeLessThanOrEqual(2000);
+    if(name!=="admin") {
+      expect(stats.written).toBe(0);
+      const hit=await m.measure(name+" cache hit",()=>worker.fetch(new Request(ORIGIN+path),ctx.env));expect(hit.read).toBe(0);
+    }
+    if(name==="run"){
+      const body=await stats.result.json() as any;
+      expect(body.metrics).toHaveLength(500);expect(body.metrics[0].round).toBe(1);expect(body.metrics.at(-1).round).toBe(5000);
+    }
+  }
+  const cron=await m.measure("hourly",()=>worker.scheduled({} as ScheduledController,ctx.env));
+  expect(cron.read).toBeLessThanOrEqual(2000);
+},120_000);

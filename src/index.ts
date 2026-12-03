@@ -1,3 +1,5 @@
+import { cachedPublic, invalidateRatings } from "./public-cache";
+import { onlineSince } from "./timing";
 import { resolveEvaluation } from "./eval-comparisons";
 import { compareNodes } from "./node-comparisons";
 import { Hono } from "hono";
@@ -29,7 +31,7 @@ import {
 } from "./auth";
 import { getDashboardOverview, getRunDetail } from "./dashboard";
 import { GAME_CATALOG } from "./games";
-import { completeLease, failLease, heartbeatLease, leaseNextTask, registerNode } from "./scheduler";
+import { completeLease, failLease, heartbeatLease, leaseNextTask, registerNode, sweepExpiredLeases } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
@@ -84,6 +86,10 @@ app.all("/api/v1/blobs/*", (c) => handleBlob(c.env, c.req.raw));
 
 // ---------------------------------------------------------------- 公开只读
 
+for (const path of ["/api/v1/dashboard/overview", "/api/v1/games", "/api/v1/runs/:id{.*}", "/api/v1/auth-meta"]) {
+  app.on("GET", path, async (c, next) => cachedPublic(c.req.raw, async () => { await next(); return c.res; }));
+}
+
 app.get("/api/v1/dashboard/overview", async (c) => c.json(await getDashboardOverview(c.env)));
 
 app.get("/api/v1/auth-meta", async (c) => {
@@ -114,11 +120,6 @@ app.use("/api/v1/*", async (c, next) => {
   const auth = await createAuth(c.env);
   const result = await authenticate(c.req.raw, c.env, auth);
   if (!result) return c.json({ error: "unauthorized" }, 401);
-  if ("retryAfter" in result) {
-    return c.json({ error: "rate_limited", retry_after: result.retryAfter }, 429, {
-      "retry-after": String(result.retryAfter),
-    });
-  }
   c.set("auth", auth);
   c.set("identity", result);
   await next();
@@ -128,8 +129,8 @@ app.get("/api/v1/me", async (c) => {
   const identity = c.get("identity");
   const { profile } = identity;
   const [nodes, keys, settings] = await Promise.all([
-    c.env.DB.prepare(`SELECT * FROM worker_nodes WHERE user_id = ? ORDER BY last_seen_at DESC`)
-      .bind(identity.id)
+    c.env.DB.prepare(`SELECT *, CASE WHEN last_seen_at<?2 AND status<>'quarantined' THEN 'offline' ELSE status END AS effective_status FROM node_presence WHERE user_id = ?1 ORDER BY last_seen_at DESC`)
+      .bind(identity.id,onlineSince())
       .all(),
     c.env.DB.prepare(
       `SELECT id, name, start, permissions, "expiresAt", "createdAt", "lastRequest"
@@ -156,7 +157,7 @@ app.get("/api/v1/me", async (c) => {
       gpu_seconds: profile.gpu_seconds,
     },
     registration_mode: settings.registration_mode,
-    nodes: nodes.results ?? [],
+    nodes: nodes.results.map(({effective_status,...n})=>({...n,status:effective_status})),
     keys: keys.results ?? [],
   });
 });
@@ -299,10 +300,25 @@ app.post("/api/v1/tasks/:id/uploads", async (c) =>
 );
 
 app.post("/api/v1/tasks/:id/complete", async (c) => {
-  const body = await readJson<{ node_id: string; report: Record<string, unknown> }>(c.req.raw);
+  const body = await readJson<{ node_id: string; report: Record<string, unknown>; next?: Parameters<typeof leaseNextTask>[3] | null }>(c.req.raw);
   if (!body?.node_id || !body?.report) return c.json({ error: "node_id and report required" }, 400);
-  const res = await completeLease(c.env, c.get("identity"), c.req.param("id"), body);
-  return Response.json(res.body, { status: res.status });
+  if (body.next && (body.next.node_id !== body.node_id || !Array.isArray(body.next.roles) || !Array.isArray(body.next.games))) {
+    return c.json({ error: "invalid_next_request" }, 400);
+  }
+  const identity = c.get("identity");
+  const res = await completeLease(c.env, identity, c.req.param("id"), body);
+  if (res.status === 409 && res.body.error === "lease_not_active_completed") return c.json({ ok: true, next: null });
+  if (res.status !== 200) {
+    const done=await c.env.DB.prepare("SELECT 1 FROM task_leases WHERE id=? AND node_id=? AND user_id=? AND status='completed'")
+      .bind(c.req.param("id"),body.node_id,identity.id).first();
+    return done ? c.json({ok:true,next:null}) : Response.json(res.body, { status: res.status });
+  }
+  if (body.report.kind === "verify_eval_done" || body.report.kind === "eval_done") {
+    const runId = await c.env.DB.prepare("SELECT run_id FROM task_leases WHERE id=?").bind(c.req.param("id")).first<string>("run_id");
+    if (runId) await invalidateRatings(c.req.url,runId);
+  }
+  const next = body.next ? await leaseNextTask(c.env, new URL(c.env.BETTER_AUTH_URL).origin, identity, body.next) : null;
+  return c.json({ ...res.body, next: next?.status === 200 ? next.body : null });
 });
 
 app.post("/api/v1/tasks/:id/fail", async (c) => {
@@ -359,7 +375,13 @@ app.post("/api/v1/admin/evaluations/:id/retry", (c) => retryEvaluation(c.env, c.
 
 app.post("/api/v1/admin/evaluations/:id/resolve", async (c) => {
   const body = await readJson<{ decision?: unknown }>(c.req.raw);
-  return resolveEvaluation(c.env.DB, c.get("identity"), Number(c.req.param("id")), body?.decision);
+  const id=Number(c.req.param("id"));
+  const result=await resolveEvaluation(c.env.DB,c.get("identity"),id,body?.decision);
+  if (result.ok) {
+    const run=await c.env.DB.prepare("SELECT run_id FROM eval_results WHERE id=?").bind(id).first<string>("run_id");
+    if (run) await invalidateRatings(c.req.url,run);
+  }
+  return result;
 });
 
 app.post("/api/v1/admin/nodes/:id/quarantine", async (c) => {
@@ -377,6 +399,7 @@ app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 export default {
   fetch: app.fetch,
   async scheduled(_event, env) {
+    await sweepExpiredLeases(env.DB);
     const [deleted] = await Promise.all([sweepArtifacts(env), compareNodes(env.DB)]);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
   },

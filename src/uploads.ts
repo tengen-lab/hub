@@ -72,24 +72,22 @@ export async function requestUpload(
   const learner = identity.profile.role === "admin" || identity.profile.can_learn === 1;
   const quota = learner ? DAILY_BYTES.learner : DAILY_BYTES.contributor;
   const round = lease.milestone ?? lease.model_round ?? 0;
-  const uploadId = `up_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-  const key = `runs/${lease.run_id}/${dir}/r${round}_${lease.id}_${sha256.slice(0, 16)}_${uploadId}.${ext}`;
+  const key = `runs/${lease.run_id}/${dir}/r${round}_${lease.id}/${sha256}.${ext}`;
   let objectKey: string;
   try {
     // 登记文件和额度时，数据库同时检查租约、版本与配额，见 docs/d1-triggers.md。
-    const [, registered] = await db.batch<{ object_key: string }>([
+    const [, , registered] = await db.batch<{ object_key: string }>([
+      db.prepare(`UPDATE uploads SET grant_times=(SELECT json_group_array(value) FROM json_each(grant_times) WHERE value>?1)
+        WHERE user_id=?2 AND json_array_length(grant_times)>0 AND json_extract(grant_times,'$[0]')<=?1`)
+        .bind(Date.parse(now)-ABANDONED_MS,identity.id),
       db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status = 'issued'")
         .bind(lease.id, kind, sha256),
       db.prepare(
-        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, object_key, sha256, size_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (lease_id, kind, sha256) DO UPDATE SET status = 'issued'
+        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?9, json_array(?10), ?9)
+         ON CONFLICT (id) DO UPDATE SET status = 'issued', last_grant_at=excluded.last_grant_at, grant_times=json_insert(uploads.grant_times,'$[#]',?10)
          RETURNING object_key`,
-      ).bind(uploadId, lease.id, lease.run_id, identity.id, kind, round, key, sha256, size, now),
-      db.prepare(
-        `INSERT INTO upload_grants (upload_id, user_id, size_bytes, created_at)
-         SELECT id, user_id, size_bytes, ?1 FROM uploads WHERE lease_id = ?2 AND kind = ?3 AND status = 'issued'`,
-      ).bind(now, lease.id, kind),
+      ).bind(key, lease.id, lease.run_id, identity.id, kind, round, sha256, size, now, Date.parse(now)),
     ]);
     objectKey = registered.results[0].object_key;
   } catch (err) {
@@ -142,7 +140,11 @@ export async function sweepArtifacts(env: Env, now = Date.now()): Promise<number
   let removed = 0;
   for (;;) {
     const { results } = await env.DB.prepare(
-      `WITH milestones AS (
+      `WITH candidates(id) AS MATERIALIZED (
+        SELECT id FROM uploads INDEXED BY pending_deletions WHERE deleting=1 UNION ALL SELECT id FROM uploads INDEXED BY abandoned_uploads WHERE status IN ('issued','superseded') AND last_grant_at<?1
+        UNION ALL SELECT id FROM uploads INDEXED BY retired_uploads WHERE status='committed' AND retired_at IS NOT NULL AND retired_at<?3
+        UNION ALL SELECT id FROM uploads INDEXED BY live_shard_uploads WHERE status='committed' AND kind='shard' AND created_at<?2
+      ), milestones AS (
         SELECT e.run_id, e.milestone, e.checkpoint_key, e.created_at,
           row_number() OVER (PARTITION BY e.run_id ORDER BY e.milestone) AS ordinal,
           max(e.milestone) OVER (PARTITION BY e.run_id) AS latest
@@ -158,11 +160,10 @@ export async function sweepArtifacts(env: Env, now = Date.now()): Promise<number
         UNION ALL SELECT checkpoint_key FROM eval_results WHERE status IN ('pending', 'running', 'awaiting_verification', 'verifying', 'disputed')
       )
       UPDATE uploads SET deleting = 1 WHERE id IN (
-        SELECT u.id FROM uploads u JOIN training_runs r ON r.id = u.run_id
-        LEFT JOIN task_leases l ON l.id = u.lease_id LEFT JOIN selfplay_shards s ON s.object_key = u.object_key
+        SELECT u.id FROM candidates c CROSS JOIN uploads u ON u.id=c.id JOIN training_runs r ON r.id = u.run_id
+        LEFT JOIN task_leases l ON l.id = u.lease_id LEFT JOIN selfplay_shards s ON s.id = u.lease_id
         WHERE u.status <> 'deleted' AND (u.deleting = 1 OR
-          (u.status IN ('issued','superseded') AND u.created_at < ?1 AND COALESCE(l.status, '') <> 'leased'
-             AND NOT EXISTS (SELECT 1 FROM upload_grants g WHERE g.upload_id = u.id AND g.created_at >= ?1)) OR
+          (u.status IN ('issued','superseded') AND u.last_grant_at < ?1 AND COALESCE(l.status, '') <> 'leased') OR
           (u.status = 'committed' AND (
             (u.kind = 'shard' AND s.settled_at < ?2 AND (s.status = 'quarantined' OR
                (s.status = 'consumed' AND s.consumed_in_round <= r.latest_resume_round))

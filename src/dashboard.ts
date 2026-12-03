@@ -2,10 +2,17 @@ import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
 import { GAME_CATALOG } from "./games";
-import { sweepExpiredLeases } from "./scheduler";
+import { onlineSince } from "./timing";
+import { sampledMetrics } from "./metrics";
 import { getServiceSettings } from "./settings";
 import { matchesForRow } from "./strength";
 import type { Env, ServiceSettings } from "./types";
+
+const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
+  WHEN e.status IN ('running','verifying') AND NOT EXISTS(SELECT 1 FROM task_leases t WHERE t.run_id=e.run_id
+    AND t.role=CASE WHEN e.status='running' THEN 'evaluator' ELSE 'learner' END AND t.evaluation_id=e.id AND t.status='leased'
+    AND t.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')) THEN CASE WHEN e.status='running' THEN 'pending' ELSE 'awaiting_verification' END
+  ELSE e.status END`;
 
 function estimateCost(settings: ServiceSettings, seconds: number) {
   return {
@@ -20,7 +27,7 @@ function estimateCost(settings: ServiceSettings, seconds: number) {
 }
 
 export async function getDashboardOverview(env: Env) {
-  await sweepExpiredLeases(env.DB);
+  const since = onlineSince();
   const [settings, runsRes, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow] =
     await Promise.all([
       getServiceSettings(env.DB),
@@ -35,31 +42,31 @@ export async function getDashboardOverview(env: Env) {
       ).all(),
       env.DB.prepare(
         `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name,
-              n.roles_json, n.status, n.wait_reason, n.current_run_id, n.current_role,
+              n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<? THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
               n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at
-       FROM worker_nodes n
+       FROM node_presence n
        JOIN user_profiles p ON p.user_id = n.user_id
        ORDER BY CASE WHEN n.status = 'online' THEN 0 WHEN n.status = 'idle' THEN 1 ELSE 2 END, n.last_seen_at DESC`,
-      ).all(),
+      ).bind(since).all(),
       env.DB.prepare(
         `SELECT p.user_id, p.display_name, p.role, p.evals_contributed,
               p.games_contributed, p.eval_matches_contributed, p.gpu_seconds,
-              (SELECT COUNT(*) FROM worker_nodes n WHERE n.user_id = p.user_id AND n.status IN ('online', 'idle')) AS active_nodes
+              (SELECT COUNT(*) FROM node_presence n WHERE n.user_id = p.user_id AND n.status <> 'quarantined' AND n.last_seen_at>=?) AS active_nodes
        FROM user_profiles p
        WHERE p.approval_status = 'approved'
        ORDER BY p.evals_contributed DESC, p.eval_matches_contributed DESC
        LIMIT 30`,
-      ).all(),
+      ).bind(since).all(),
       env.DB.prepare(
         `SELECT COUNT(CASE WHEN approval_status = 'approved' THEN 1 END) AS total_users,
               COALESCE(SUM(gpu_seconds), 0) AS total_gpu_seconds
        FROM user_profiles`,
       ).first<{ total_users: number; total_gpu_seconds: number }>(),
       env.DB.prepare(
-        `SELECT run_id, milestone, CASE WHEN rejections >= 3 THEN 'needs_review' ELSE status END AS status, win_rate, elo_estimate, games_played, completed_at, matches_json,
+        `SELECT run_id, milestone, ${evalStatus} AS status, win_rate, elo_estimate, games_played, completed_at, matches_json,
               CASE WHEN matches_json IS NULL THEN summary_json END AS summary_json,
               CASE WHEN matches_json IS NULL THEN json_extract(sample_games_json, '$[0].opponent') END AS sample_opponent
-       FROM eval_results WHERE status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')) ORDER BY run_id, milestone ASC`,
+       FROM eval_results e WHERE e.status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')) ORDER BY run_id, milestone ASC`,
       ).all<Record<string, unknown>>(),
       env.DB.prepare(
         `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
@@ -154,9 +161,9 @@ export async function getRunDetail(env: Env, runId: string) {
 
   const [settings, metricsRes, evalsRes, shardsRes, leasesRes, noticesRes, usageRes] = await Promise.all([
     getServiceSettings(env.DB),
-    env.DB.prepare(`SELECT * FROM round_metrics WHERE run_id = ? ORDER BY round ASC`).bind(runId).all(),
+    sampledMetrics(env.DB, runId),
     env.DB.prepare(
-      `SELECT e.*, p.display_name AS evaluator_owner
+      `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner
        FROM eval_results e
        LEFT JOIN user_profiles p ON p.user_id = e.user_id
        WHERE e.run_id = ? AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
@@ -182,7 +189,7 @@ export async function getRunDetail(env: Env, runId: string) {
               l.leased_at, l.heartbeat_at, n.node_name
        FROM task_leases l
        JOIN worker_nodes n ON n.id = l.node_id
-       WHERE l.run_id = ? AND l.status = 'leased'
+       WHERE l.run_id = ? AND l.status = 'leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
        ORDER BY l.leased_at DESC`,
     )
       .bind(runId)
@@ -199,13 +206,12 @@ export async function getRunDetail(env: Env, runId: string) {
       .all(),
     // 按租约计时，失败和超时的也算：过期租约只算到最后一次心跳。
     env.DB.prepare(
-      `SELECT role, status, COUNT(*) AS leases,
-              SUM(MAX(0, (julianday(CASE WHEN status = 'completed' OR status = 'failed' THEN completed_at ELSE heartbeat_at END)
-                - julianday(leased_at)) * 86400.0)) AS seconds
-       FROM task_leases WHERE run_id = ?
-       GROUP BY role, status`,
-    )
-      .bind(runId)
+      `SELECT role,status,SUM(leases) AS leases,SUM(seconds) AS seconds FROM (
+        SELECT role,status,leases,seconds FROM run_usage WHERE run_id=?1
+        UNION ALL SELECT role,CASE WHEN expires_at<=?2 THEN 'expired' ELSE 'leased' END,1,
+          MAX(0,(julianday(heartbeat_at)-julianday(leased_at))*86400) FROM task_leases WHERE run_id=?1 AND status='leased'
+       ) GROUP BY role,status`,
+    ).bind(runId,new Date().toISOString())
       .all<{ role: string; status: string; leases: number; seconds: number }>(),
   ]);
   const usage = usageRes.results ?? [];
@@ -214,10 +220,10 @@ export async function getRunDetail(env: Env, runId: string) {
   const { session_id: _session, ...publicRun } = run;
   return {
     run: publicRun,
-    metrics: metricsRes.results ?? [],
+    metrics: metricsRes,
     evals: evalsRes.results.map((e) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
-      : { id: e.id, milestone: e.milestone, status: Number(e.rejections) >= 3 ? "needs_review" : e.status, completed_at: null, matches: [] }),
+      : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     notices: noticesRes.results ?? [],

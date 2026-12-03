@@ -45,3 +45,34 @@ it("prefers the faster available learner for a cold session", async () => {
   expect((await take(ctx,learner,["learner"])).lease).toBeNull();
   expect((await take(ctx,fast,["learner"])).lease.payload.kind).toBe("learn_round");
 });
+
+it("replays completion without a second grant and never renews an expired lease", async () => {
+  const { ctx, learner }=await setup();
+  const l=(await take(ctx,learner,["learner"])).lease;
+  expect(l.heartbeat_interval_sec).toBe(120);
+  expect(Math.abs(Date.parse(l.expires_at)-Date.now()-600000)).toBeLessThan(2000);
+  await prepareRound(ctx,learner,l);
+  const body={node_id:learner.nodeId,report:{kind:"learn_done",session_id:l.sessionId,shard_verdicts:[]},
+    next:{node_id:learner.nodeId,roles:["actor"],games:[],live_sessions:learner.sessions}};
+  const submit=()=>ctx.request(`/api/v1/tasks/${l.lease_id}/complete`,{key:learner.key,body});
+  const r=await Promise.all([submit(),submit()]); expect(r.every(x=>x.ok)).toBe(true);
+  const outputs=await Promise.all(r.map(x=>x.json() as Promise<any>));
+  expect(outputs.filter(x=>x.next===null)).toHaveLength(1);
+  const next=outputs.find(x=>x.next)?.next.lease;
+  expect(next.payload.kind).toBe("self_play_batch");
+  await ctx.env.DB.prepare("UPDATE task_leases SET expires_at='2000-01-01' WHERE id=?").bind(next.lease_id).run();
+  const hb=await ctx.request(`/api/v1/tasks/${next.lease_id}/heartbeat`,{key:learner.key,body:{node_id:learner.nodeId,evals_done:1,games_done:1,sps:1}});
+  expect(await hb.json()).toMatchObject({cancel:true,ok:false});
+});
+
+it("checks stored key state immediately and only refreshes key usage after one hour",async()=>{
+  const {ctx,learner}=await setup();
+  const me=()=>ctx.request("/api/v1/me",{key:learner.key});
+  expect((await me()).status).toBe(200);
+  const first=await ctx.env.DB.prepare("SELECT lastRequest FROM apikey").first("lastRequest");
+  expect(first).toBeTruthy(); await me();expect(await ctx.env.DB.prepare("SELECT lastRequest FROM apikey").first("lastRequest")).toBe(first);
+  await ctx.env.DB.prepare("UPDATE apikey SET lastRequest='2020-01-01'").run();await me();
+  expect(await ctx.env.DB.prepare("SELECT lastRequest FROM apikey").first("lastRequest")).not.toBe("2020-01-01");
+  await ctx.env.DB.prepare("UPDATE apikey SET enabled=0").run();expect((await me()).status).toBe(401);
+  await ctx.env.DB.prepare("UPDATE apikey SET enabled=1,expiresAt='2000-01-01'").run();expect((await me()).status).toBe(401);
+});

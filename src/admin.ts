@@ -1,3 +1,4 @@
+import { onlineSince } from "./timing";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
@@ -26,13 +27,13 @@ export async function getAdminState(env: Env) {
         `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
       ).all<TrainingRunRow>(),
       env.DB.prepare(
-        `SELECT n.*, p.display_name AS owner_name,
+        `SELECT n.*, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name,
            (SELECT l.error_text FROM task_leases l WHERE l.node_id = n.id AND l.status = 'failed'
              AND (instr(l.error_text, 'device_self_check_failed') = 1 OR instr(l.error_text, 'verifier_self_test_failed') = 1) ORDER BY l.completed_at DESC LIMIT 1) AS self_check_failure
-         FROM worker_nodes n
+         FROM node_presence n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,
-      ).all(),
+      ).bind(onlineSince()).all(),
       env.DB.prepare("SELECT f.*, r.title FROM node_comparison_flags f JOIN training_runs r ON r.id = f.run_id").all(),
       env.DB.prepare(
         `SELECT a.id, r.title, a.milestone, a.repeat_p, a.matches_json AS first_matches, b.matches_json AS second_matches,
@@ -52,7 +53,7 @@ export async function getAdminState(env: Env) {
     users,
     invites,
     runs: await Promise.all(runs.map(async (r) => ({ ...r, supply: (await runSupply(env.DB, r, Date.now())).supply }))),
-    nodes, comparisons, disputes, gate, blocked_evaluations: blockedEvals,
+    nodes: nodes.map(({effective_status,...n})=>({...n,status:effective_status})), comparisons, disputes, gate, blocked_evaluations: blockedEvals,
   };
 }
 

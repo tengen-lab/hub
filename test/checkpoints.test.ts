@@ -88,10 +88,10 @@ describe("local checkpoints and artifact retention", () => {
     expect(await remaining(ctx, "shard")).toContain(3);
     expect(await remaining(ctx, "actor_model")).toContain(3);
     if (mode === "offline") {
-      await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = ? WHERE id = ?")
+      await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = ? WHERE id = ?")
         .bind(new Date(Date.now() - 9 * 60_000).toISOString(), learner.nodeId).run();
       expect(await lease(ctx, peer, "learner")).toBeNull();
-      await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = ? WHERE id = ?")
+      await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = ? WHERE id = ?")
         .bind(new Date(Date.now() - 11 * 60_000).toISOString(), learner.nodeId).run();
     } else if (mode === "quarantined") {
       await ctx.request(`/api/v1/admin/nodes/${learner.nodeId}/quarantine`, { cookie: admin.cookie, body: { quarantined: true } });
@@ -153,7 +153,7 @@ describe("local checkpoints and artifact retention", () => {
     expect((await putBlob(ctx, again.grant, "alpha")).status).toBe(412);
     for (const v of ["gamma", "delta"]) expect((await ask(v)).code).toBe(201);
     expect(await ask("epsilon")).toEqual({ code: 429, grant: { error: "too_many_upload_versions" } });
-    expect(await ctx.env.DB.prepare("SELECT SUM(size_bytes) AS n FROM upload_grants").first("n")).toBe(24);
+    expect(await ctx.env.DB.prepare("SELECT SUM(size_bytes*json_array_length(grant_times)) AS n FROM uploads").first("n")).toBe(24);
     expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM uploads").first("n")).toBe(4);
     expect(await ctx.env.DB.prepare("SELECT sha256 FROM uploads WHERE status='issued'").first("sha256")).toBe(await sha256("delta"));
   });
@@ -167,7 +167,7 @@ describe("local checkpoints and artifact retention", () => {
     if ("error" in checked) throw new Error("initial files missing");
     await upload(ctx, learner, l.lease_id, "actor_model", "replacement");
     await expect(ctx.env.DB.batch([
-      ctx.env.DB.prepare("UPDATE task_leases SET status='completed' WHERE id=?").bind(l.lease_id),
+      ctx.env.DB.prepare("UPDATE task_leases SET status='completed', completed_at=heartbeat_at WHERE id=?").bind(l.lease_id),
       checked.commit,
     ])).rejects.toThrow(/artifact_registration_changed/);
     expect(await ctx.env.DB.prepare("SELECT status FROM task_leases WHERE id=?").bind(l.lease_id).first("status")).toBe("leased");
@@ -178,7 +178,7 @@ describe("local checkpoints and artifact retention", () => {
     const lateGrant = await requestUpload(ctx, learner, l.lease_id, "actor_model", "third");
     expect(lateGrant.status).toBe(409);
     const replay = await complete(ctx, learner, l.lease_id, learned(l));
-    expect(replay.status).toBe(409); expect(await replay.json()).toEqual({ error: "lease_not_active_completed" });
+    expect(replay.status).toBe(200); expect(await replay.json()).toEqual({ ok:true, next:null });
     await sweepArtifacts(ctx.env, Date.now() + 2 * day);
     const r = await state(ctx, run.id);
     expect(r.latest_actor_model_sha256).toBe(await sha256("replacement"));
@@ -193,7 +193,7 @@ describe("local checkpoints and artifact retention", () => {
     const actorJob = (await lease(ctx, actor, "actor"))!;
     await upload(ctx, actor, actorJob.lease_id, "shard", "old branch");
     const replacement = await node("replacement", ["learner"]);
-    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at = '2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = '2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
     const [restart, submitted] = await Promise.all([lease(ctx, replacement, "learner"), complete(ctx, actor, actorJob.lease_id,
       { kind: "self_play_done", epoch: 0, model_rounds: [2] })]);
     expect(submitted.status).toBe(200);
@@ -209,7 +209,7 @@ describe("local checkpoints and artifact retention", () => {
     const { ctx, learner, actor, node } = await setup({ milestone_interval: 16 });
     await learnRound(ctx, learner); await playShard(ctx, actor); await learnRound(ctx, learner);
     const peer = await node("recovery", ["learner"]);
-    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(learner.nodeId).run();
     const replay = (await lease(ctx, peer, "learner"))!;
     expect(replay.payload.shards[0].producer_epoch).toBe(0);
     expect(replay.payload.run.epoch).toBe(1);

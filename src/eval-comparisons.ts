@@ -1,3 +1,4 @@
+import { onlineSince } from "./timing";
 import { compareOutcomes, type Counts } from "./cmh";
 import type { EvalMatch } from "./strength";
 import type { Identity } from "./auth";
@@ -30,7 +31,7 @@ export function scheduleRepeat(db: D1Database, id: number, engine: string, game:
        AND ?4 IN (SELECT value FROM json_each(n.capabilities_json, '$.external_engines'))
        AND (COALESCE(json_array_length(n.capabilities_json, '$.supported_games'), 0) = 0 OR
             ?5 IN (SELECT value FROM json_each(n.capabilities_json, '$.supported_games'))))`,
-  ).bind(now, id, new Date(Date.parse(now) - 180_000).toISOString(), engine, game);
+  ).bind(now, id, onlineSince(Date.parse(now)), engine, game);
 }
 
 export async function resolveEvaluation(db: D1Database, admin: Identity, id: number, decision: unknown) {
@@ -52,7 +53,7 @@ export async function resolveEvaluation(db: D1Database, admin: Identity, id: num
   ).bind(id, admin.id, admin.keyId ?? null, admin.keyName ?? null, decision, new Date().toISOString())];
   for (const discarded of rejected) {
     stmts.push(db.prepare(
-      `UPDATE uploads SET status = 'issued' WHERE object_key = (SELECT report_key FROM eval_results WHERE id = ?2) AND ${guard}`,
+      `UPDATE uploads SET status = 'issued' WHERE id = (SELECT report_key FROM eval_results WHERE id = ?2) AND ${guard}`,
     ).bind(id, discarded));
     stmts.push(db.prepare(
       `UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed - (SELECT games_played FROM eval_results WHERE id = ?2)

@@ -49,7 +49,7 @@ describe("verified self-play", () => {
       expect((await complete(ctx, actor, a.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: rounds })).status).toBe(400);
     }
     const done = () => complete(ctx, actor, a.lease_id, { kind: "self_play_done", epoch: 0, model_rounds: [1, 2, 3], evals_spent: 100 });
-    expect((await Promise.all([done(), done()])).filter((r) => r.ok)).toHaveLength(1);
+    expect((await Promise.all([done(), done()])).filter((r) => r.ok)).toHaveLength(2);
     await ctx.env.DB.prepare("UPDATE training_runs SET evals_per_shard = 900 WHERE id = ?").bind(run.id).run();
     const l = (await lease(ctx, learner, "learner"))!;
     expect(l.payload.shards).toMatchObject([{ node_id: actor.nodeId, target_evals: 16000, model_rounds: [1, 2, 3], check_level: "normal" }]);
@@ -77,7 +77,7 @@ describe("verified self-play", () => {
       await prepareRound(ctx, learner, l);
       if (expected === threshold) await playShard(ctx, actor);
       const completes = await Promise.all([results(ctx, learner, l, { log_e: value }), results(ctx, learner, l, { log_e: value })]);
-      expect(completes.filter((r) => r.ok)).toHaveLength(1);
+      expect(completes.filter((r) => r.ok)).toHaveLength(2);
       const n = (await adminState(ctx, admin.cookie)).nodes.find((v: any) => v.id === actor.nodeId);
       expect(n.evidence).toBe(expected);
       expect(n.status === "quarantined").toBe(expected === threshold);
@@ -138,7 +138,7 @@ describe("verified self-play", () => {
       expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", session_id: l.sessionId, shard_verdicts: broken })).status).toBe(400);
     }
     const submit = () => complete(ctx, learner, l.lease_id, { kind: "learn_done", session_id: l.sessionId, shard_verdicts: all });
-    expect((await Promise.all([submit(), submit()])).filter((r) => r.ok)).toHaveLength(1);
+    expect((await Promise.all([submit(), submit()])).filter((r) => r.ok)).toHaveLength(2);
     expect(await ctx.env.DB.prepare("SELECT SUM(first_wins + draws + second_wins) AS games FROM node_outcomes").first("games")).toBe(200);
     await compareNodes(ctx.env.DB);
     expect((await adminState(ctx, admin.cookie)).comparisons).toHaveLength(2);
@@ -233,7 +233,7 @@ describe("evaluation verification", () => {
     const file = await (await ctx.request(u.pathname + u.search)).arrayBuffer();
     expect(JSON.parse(new TextDecoder().decode(file))).toEqual(report());
     const both = await Promise.all([verify(ctx, winner, active), verify(ctx, winner, active)]);
-    expect(both.filter((r) => r.ok)).toHaveLength(1);
+    expect(both.filter((r) => r.ok)).toHaveLength(2);
     expect(await publicStatus()).toMatchObject({ status: "completed", win_rate: 0.65, games_played: 100 });
     expect((await overview(ctx)).latest_sample.record.game_id).toBe("g1");
     expect(await lease(ctx, evaluator, "evaluator")).toBeNull();

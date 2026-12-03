@@ -33,28 +33,80 @@ ALTER TABLE training_runs ADD COLUMN round_seconds REAL;
 ALTER TABLE training_runs ADD COLUMN absorbed_per_round REAL;
 ALTER TABLE worker_nodes ADD COLUMN dispatch_json TEXT;
 ALTER TABLE worker_nodes ADD COLUMN wait_reason TEXT;
+ALTER TABLE worker_nodes ADD COLUMN current_lease_id TEXT;
+ALTER TABLE training_runs ADD COLUMN compared_round INTEGER;
+ALTER TABLE training_runs ADD COLUMN compared_epoch INTEGER;
+ALTER TABLE user_profiles ADD COLUMN upload_bytes INTEGER NOT NULL DEFAULT 0;
+DROP INDEX worker_nodes_user_idx;
+CREATE INDEX worker_nodes_owner ON worker_nodes(user_id);
 ALTER TABLE training_runs ADD COLUMN latest_resume_round INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE training_runs DROP COLUMN latest_meta_key;
 ALTER TABLE training_runs DROP COLUMN latest_meta_sha256;
 ALTER TABLE training_runs DROP COLUMN latest_meta_size;
 ALTER TABLE training_runs ADD COLUMN verification_pause_reason TEXT;
 
-ALTER TABLE task_leases ADD COLUMN driver TEXT;
-ALTER TABLE task_leases ADD COLUMN evaluation_id INTEGER;
-ALTER TABLE task_leases ADD COLUMN self_check_sec REAL;
 
-ALTER TABLE selfplay_shards ADD COLUMN model_rounds TEXT;
-ALTER TABLE selfplay_shards ADD COLUMN verdict TEXT;
-ALTER TABLE selfplay_shards ADD COLUMN verdict_reason TEXT;
-ALTER TABLE selfplay_shards ADD COLUMN log_e REAL;
-ALTER TABLE selfplay_shards ADD COLUMN evals_verified INTEGER;
-ALTER TABLE selfplay_shards ADD COLUMN games_verified INTEGER;
-ALTER TABLE selfplay_shards ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE selfplay_shards ADD COLUMN credited INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE selfplay_shards ADD COLUMN settled_at TEXT;
-ALTER TABLE selfplay_shards ADD COLUMN reason_code TEXT;
-ALTER TABLE selfplay_shards ADD COLUMN games_skipped INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE selfplay_shards ADD COLUMN producer_epoch INTEGER NOT NULL DEFAULT 0;
+
+-- 高频写入的租约和分片直接以业务 id 为主键，避免维护一份重复的 rowid 索引。
+ALTER TABLE selfplay_shards RENAME TO shards_0003;
+ALTER TABLE task_leases RENAME TO leases_0003;
+CREATE TABLE task_leases (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES training_runs (id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL REFERENCES worker_nodes (id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('actor', 'evaluator', 'learner')),
+  status TEXT NOT NULL CHECK (status IN ('leased', 'completed', 'failed', 'expired', 'cancelled')),
+  model_round INTEGER,
+  milestone INTEGER,
+  payload_json TEXT NOT NULL,
+  last_evals_done INTEGER NOT NULL DEFAULT 0,
+  last_games_done INTEGER NOT NULL DEFAULT 0,
+  last_sps REAL NOT NULL DEFAULT 0,
+  leased_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  completed_at TEXT,
+  error_text TEXT
+,
+  driver TEXT,
+  evaluation_id INTEGER,
+  self_check_sec REAL) WITHOUT ROWID;
+
+CREATE TABLE selfplay_shards (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES training_runs (id) ON DELETE CASCADE,
+  node_id TEXT REFERENCES worker_nodes (id) ON DELETE SET NULL,
+  user_id TEXT NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+  lease_id TEXT REFERENCES task_leases (id) ON DELETE SET NULL,
+  model_round INTEGER NOT NULL,
+  object_key TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  evals_spent INTEGER NOT NULL,
+  games_count INTEGER NOT NULL,
+  rows_count INTEGER NOT NULL,
+  signature_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'quarantined')),
+  quarantine_reason TEXT,
+  consumed_in_round INTEGER,
+  created_at TEXT NOT NULL
+,
+  model_rounds TEXT,
+  verdict TEXT,
+  verdict_reason TEXT,
+  log_e REAL,
+  evals_verified INTEGER,
+  games_verified INTEGER,
+  epoch INTEGER NOT NULL DEFAULT 0,
+  credited INTEGER NOT NULL DEFAULT 0,
+  settled_at TEXT,
+  reason_code TEXT,
+  games_skipped INTEGER NOT NULL DEFAULT 0,
+  producer_epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+DROP TABLE shards_0003;
+DROP TABLE leases_0003;
+CREATE INDEX pending_shards ON selfplay_shards(run_id,model_round,created_at) WHERE status='pending';
 
 -- 0003 的评测表按里程碑唯一。新版按里程碑和评测次数唯一，并允许清理权重后保留战绩。
 ALTER TABLE eval_results RENAME TO eval_results_0003;
@@ -95,23 +147,17 @@ CREATE TABLE uploads (
   user_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('shard', 'report', 'actor_model', 'resume')),
   round INTEGER NOT NULL,
-  object_key TEXT NOT NULL UNIQUE,
+  object_key TEXT GENERATED ALWAYS AS (id) VIRTUAL,
   sha256 TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued', 'superseded', 'committed', 'deleted')),
   created_at TEXT NOT NULL,
+  grant_times TEXT NOT NULL,
+  last_grant_at TEXT NOT NULL,
   retired_at TEXT,
   invalidated INTEGER NOT NULL DEFAULT 0,
-  deleting INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (lease_id, kind, sha256)
-);
-
-CREATE TABLE upload_grants (
-  upload_id TEXT NOT NULL REFERENCES uploads(id),
-  user_id TEXT NOT NULL,
-  size_bytes INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
+  deleting INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 
 CREATE TABLE node_run_speeds (
   run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
@@ -119,7 +165,7 @@ CREATE TABLE node_run_speeds (
   actor_seconds REAL,
   learner_seconds REAL,
   PRIMARY KEY(run_id, node_id)
-);
+) WITHOUT ROWID;
 
 -- 分层比较、提交单位与自动停用总闸。
 CREATE TABLE node_outcomes (
@@ -155,31 +201,41 @@ CREATE TABLE verification_stop_events (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE verification_submitters (unit TEXT PRIMARY KEY, last_data_at TEXT NOT NULL);
+CREATE TABLE verification_submitters (unit TEXT PRIMARY KEY, last_data_at TEXT NOT NULL) WITHOUT ROWID;
 
 -- 调度、回收和管理查询的索引。
 CREATE INDEX eval_results_run_status_idx ON eval_results (run_id, status, milestone ASC);
 CREATE INDEX eval_results_state ON eval_results(status, run_id, milestone);
-CREATE INDEX task_leases_evaluation_active ON task_leases(evaluation_id, role)
-  WHERE status = 'leased' AND evaluation_id IS NOT NULL;
-CREATE INDEX task_leases_user_active ON task_leases(user_id) WHERE status = 'leased';
-CREATE INDEX upload_grants_upload_time ON upload_grants(upload_id, created_at);
-CREATE INDEX upload_grants_user_time ON upload_grants(user_id, created_at);
+CREATE INDEX live_run_leases ON task_leases(run_id,role) WHERE status='leased';
+DROP INDEX round_metrics_run_round_idx;
+CREATE INDEX task_leases_user_active ON task_leases(user_id,expires_at) WHERE status = 'leased';
 CREATE UNIQUE INDEX uploads_current ON uploads(lease_id, kind) WHERE status IN ('issued', 'committed');
-CREATE INDEX uploads_run_kind_round ON uploads(run_id, kind, round);
-CREATE INDEX uploads_status_idx ON uploads (status, kind, created_at);
-CREATE INDEX uploads_user_idx ON uploads (user_id, created_at);
+CREATE INDEX expired_quota ON uploads(user_id, json_extract(grant_times,'$[0]')) WHERE json_array_length(grant_times)>0;
+CREATE INDEX abandoned_uploads ON uploads(last_grant_at) WHERE status IN ('issued','superseded');
+CREATE INDEX retired_uploads ON uploads(retired_at) WHERE status='committed' AND retired_at IS NOT NULL;
+CREATE INDEX live_shard_uploads ON uploads(created_at) WHERE status='committed' AND kind='shard';
+CREATE INDEX pending_deletions ON uploads(deleting) WHERE deleting=1;
+CREATE INDEX actor_versions ON uploads(run_id,round) WHERE status='committed' AND kind='actor_model';
+CREATE INDEX resume_versions ON uploads(run_id,round) WHERE status='committed' AND kind='resume';
 CREATE INDEX user_profiles_leaderboard ON user_profiles(approval_status, evals_contributed DESC, eval_matches_contributed DESC);
 CREATE INDEX verification_stop_time ON verification_stop_events(created_at);
-CREATE INDEX worker_nodes_overview_order ON worker_nodes(
-  CASE WHEN status = 'online' THEN 0 WHEN status = 'idle' THEN 1 ELSE 2 END, last_seen_at DESC
-);
-CREATE INDEX worker_nodes_owner_online ON worker_nodes(user_id) WHERE status IN ('online', 'idle');
-CREATE INDEX worker_nodes_state_seen ON worker_nodes(status, last_seen_at);
+CREATE INDEX recent_run_shards ON selfplay_shards(run_id, created_at DESC);
+CREATE INDEX recent_device_failure ON task_leases(node_id, completed_at DESC) WHERE status='failed'
+  AND (instr(error_text, 'device_self_check_failed')=1 OR instr(error_text,'verifier_self_test_failed')=1);
 
 -- 查询视图。
+CREATE VIEW node_presence AS
+SELECT n.id,n.user_id,n.node_name,n.gpu_name,n.roles_json,n.capabilities_json,n.verification_reason,n.dispatch_json,n.wait_reason,
+       n.verification_review,n.evidence,n.evals_contributed,n.games_contributed,n.current_lease_id,
+       MAX(n.last_seen_at,COALESCE(l.heartbeat_at,''),COALESCE(CASE WHEN l.status IN ('completed','failed') THEN l.completed_at END,'')) AS last_seen_at,
+       CASE WHEN n.status='quarantined' THEN n.status WHEN l.status='leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'online' ELSE 'idle' END AS status,
+       CASE WHEN l.status='leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN l.run_id END AS current_run_id,
+       CASE WHEN l.status='leased' AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN l.role END AS current_role,
+       COALESCE(l.last_sps,n.last_sps) AS last_sps
+FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id;
+
 CREATE VIEW eligible_evaluators AS
-SELECT n.id, n.capabilities_json, n.last_seen_at FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id, service_settings s
+SELECT n.id, n.capabilities_json, n.last_seen_at FROM node_presence n JOIN user_profiles p ON p.user_id = n.user_id, service_settings s
 WHERE n.status IN ('online','idle') AND p.approval_status = 'approved' AND p.verification_reason IS NULL
   AND (p.role = 'admin' OR p.can_evaluate) AND 'evaluator' IN (SELECT value FROM json_each(n.roles_json))
   AND COALESCE(json_extract(n.capabilities_json,'$.client_version'),0) >= s.min_client_version;
@@ -212,20 +268,27 @@ BEGIN
   SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_leases l WHERE l.id = NEW.lease_id AND l.status = 'leased'
       AND l.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     THEN RAISE(ABORT, 'lease_not_active') END;
-  SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM uploads WHERE lease_id = NEW.lease_id AND kind = NEW.kind AND sha256 = NEW.sha256)
-      AND (SELECT COUNT(*) FROM uploads WHERE lease_id = NEW.lease_id AND kind = NEW.kind) >= 4
+  SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM uploads WHERE id=NEW.id)
+      AND (SELECT COUNT(*) FROM uploads WHERE id>=substr(NEW.id,1,instr(NEW.id,NEW.lease_id)+length(NEW.lease_id)) AND
+           id<substr(NEW.id,1,instr(NEW.id,NEW.lease_id)+length(NEW.lease_id))||'~') >= 4
     THEN RAISE(ABORT, 'too_many_upload_versions') END;
-  SELECT CASE WHEN EXISTS (SELECT 1 FROM uploads WHERE lease_id = NEW.lease_id AND kind = NEW.kind
-      AND sha256 = NEW.sha256 AND size_bytes <> NEW.size_bytes)
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM uploads WHERE id=NEW.id AND size_bytes <> NEW.size_bytes)
     THEN RAISE(ABORT, 'conflicting_upload_size') END;
 END;
 
-CREATE TRIGGER enforce_upload_quota BEFORE INSERT ON upload_grants
-WHEN NEW.size_bytes + (SELECT COALESCE(SUM(size_bytes), 0) FROM upload_grants WHERE user_id = NEW.user_id
-     AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ', NEW.created_at, '-1 day')) >
-     (SELECT CASE WHEN role = 'admin' OR can_learn THEN 100 ELSE 20 END * 1073741824 FROM user_profiles WHERE user_id = NEW.user_id)
+CREATE TRIGGER charge_new_upload AFTER INSERT ON uploads
 BEGIN
-  SELECT RAISE(ABORT, 'daily_upload_quota_exceeded');
+  UPDATE user_profiles SET upload_bytes=upload_bytes+NEW.size_bytes WHERE user_id=NEW.user_id;
+END;
+CREATE TRIGGER update_grant_charge AFTER UPDATE OF grant_times ON uploads
+BEGIN
+  UPDATE user_profiles SET upload_bytes=upload_bytes+NEW.size_bytes*(json_array_length(NEW.grant_times)-json_array_length(OLD.grant_times))
+    WHERE user_id=NEW.user_id;
+END;
+CREATE TRIGGER enforce_upload_quota BEFORE UPDATE OF upload_bytes ON user_profiles
+WHEN NEW.upload_bytes>OLD.upload_bytes AND NEW.upload_bytes>(CASE WHEN NEW.role='admin' OR NEW.can_learn THEN 100 ELSE 20 END)*1073741824
+BEGIN
+  SELECT RAISE(ABORT,'daily_upload_quota_exceeded');
 END;
 
 CREATE TRIGGER commit_current_upload BEFORE UPDATE OF status ON uploads
@@ -341,4 +404,25 @@ WHEN NEW.verification_reason IS NULL AND NEW.verification_review IS NULL AND
 BEGIN
   UPDATE worker_nodes SET evidence = 0, verification_reason = NULL, verification_review = NULL,
     status = CASE WHEN verification_reason IS NOT NULL THEN 'idle' ELSE status END WHERE user_id = NEW.user_id;
+END;
+
+CREATE TABLE run_usage (
+  run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,status TEXT NOT NULL,leases INTEGER NOT NULL,seconds REAL NOT NULL,
+  PRIMARY KEY(run_id,role,status)
+) WITHOUT ROWID;
+CREATE TRIGGER account_finished_lease AFTER UPDATE OF status ON task_leases
+WHEN OLD.status='leased' AND NEW.status<>'leased'
+BEGIN
+  INSERT INTO run_usage VALUES(NEW.run_id,NEW.role,NEW.status,1,
+    MAX(0,(julianday(CASE WHEN NEW.status IN ('completed','failed') THEN NEW.completed_at ELSE NEW.heartbeat_at END)-julianday(NEW.leased_at))*86400))
+  ON CONFLICT(run_id,role,status) DO UPDATE SET leases=leases+1,seconds=seconds+excluded.seconds;
+END;
+
+CREATE TRIGGER return_evaluation AFTER UPDATE OF status ON task_leases
+WHEN OLD.status='leased' AND NEW.status IN ('expired','failed','cancelled') AND NEW.evaluation_id IS NOT NULL
+BEGIN
+  UPDATE eval_results SET status=CASE status WHEN 'running' THEN 'pending' ELSE 'awaiting_verification' END,
+    node_id=CASE WHEN status='running' THEN NULL ELSE node_id END, user_id=CASE WHEN status='running' THEN NULL ELSE user_id END
+    WHERE id=NEW.evaluation_id AND status IN ('running','verifying');
 END;

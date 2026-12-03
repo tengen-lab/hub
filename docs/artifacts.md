@@ -1,6 +1,6 @@
 # 产物上传、下载和清理
 
-文件存放在私有 R2 桶 `tengen-hub-artifacts`。`uploads` 按内容登记文件，每次签发链接的额度记录在 `upload_grants`。
+文件存放在私有 R2 桶 `tengen-hub-artifacts`。`uploads` 按内容登记文件，记录每次签发链接的时间。签发前扣除已过期的额度，只统计过去 24 小时。
 
 ## 文件与额度
 

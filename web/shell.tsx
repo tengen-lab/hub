@@ -40,7 +40,7 @@ function Freshness() {
       type="button"
       className={demo ? "poll demo" : isError ? "poll bad" : "poll"}
       aria-pressed={auto}
-      title="点击开启或暂停每 5 秒自动刷新"
+      title="点击开启或暂停每 30 秒自动刷新"
       onClick={toggle}
     >
       {text}

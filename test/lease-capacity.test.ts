@@ -39,7 +39,8 @@ it("leases the last account slot atomically, heartbeats and recovers slots at th
   const ov = await (await ctx.request("/api/v1/dashboard/overview")).json() as any;
   expect(ov.nodes).toHaveLength(limit + 1);
   expect(ov.summary.online_nodes).toBe(limit + 1);
-  expect(await db.prepare("SELECT status FROM task_leases WHERE id='job_box_2'").first("status")).toBe("expired");
+  expect(await db.prepare("SELECT status FROM task_leases WHERE id='job_box_2'").first("status")).toBe("leased"); // public reads never write
   expect((await take()).lease).toBeTruthy();
+  expect(await db.prepare("SELECT status FROM task_leases WHERE id='job_box_2'").first("status")).toBe("expired");
   console.log(`capacity=${limit} nodes=${ov.nodes.length} concurrent claims + cap check=${beforeHeartbeat - start}ms heartbeat + fixture expiry=${beforeOverview - beforeHeartbeat}ms overview + re-lease=${Date.now() - beforeOverview}ms`);
 });
