@@ -8,7 +8,28 @@ import {
   verdict,
 } from "./training";
 import { upload } from "./helpers";
-import { cleanTimings, timingFields } from "../src/telemetry";
+import { cleanTimings, summarizeActors, timingFields } from "../src/telemetry";
+
+it("accepts self-check outlier counts from 0 through 64 and drops invalid observations", () => {
+  for (const count of [0, 1, 63, 64]) {
+    expect(cleanTimings({ self_check_outliers: count })).toEqual({ self_check_outliers: count });
+  }
+  for (const count of [-1, 65, 1.5, NaN, Infinity, "0", null, true]) {
+    expect(cleanTimings({ self_check_outliers: count, total: 1 })).toEqual({ total: 1 });
+    expect(timingFields(cleanTimings({ self_check_outliers: count }))).toHaveProperty("self_check_outliers", null);
+  }
+});
+
+it("sums reported outliers separately for each actor and preserves missing and zero counts", () => {
+  const shard = (node_id: string, count?: number) => ({
+    node_id, rows_count: 1, model_round: 1, evals_verified: 1, games_verified: 1,
+    telemetry_json: JSON.stringify({ versions: {}, timings: { self_check_outliers: count } }),
+  });
+  const actors = summarizeActors([
+    shard("a", 64), shard("b", 0), shard("a"), shard("c"), shard("a", 2),
+  ], 1);
+  expect(actors.map(a => [a.node_id, a.self_check_outliers])).toEqual([["a", 66], ["b", 0], ["c", null]]);
+});
 
 it("keeps only bounded lower-case inference backend names", () => {
   for (const backend of ["native-cuda", "ort-webgpu", "ort-cuda", "pytorch", "0", "a".repeat(32)]) {
@@ -97,6 +118,7 @@ it("exports per-round and per-task observations and keeps private fields off the
               upload_bytes: 4,
               gpu_model: "private-device",
               actor_backend: backend,
+              self_check_outliers: [64, 65, 2][i],
               unexpected: "10.0.0.1",
             },
           },
@@ -140,6 +162,7 @@ it("exports per-round and per-task observations and keeps private fields off the
       {
         node_id: actor.nodeId,
         actor_backends: ["native-cuda", "ort-webgpu"],
+        self_check_outliers: 66,
         shards: 3,
         evals: 180,
         rows: 3072,
@@ -151,9 +174,9 @@ it("exports per-round and per-task observations and keeps private fields off the
       },
     ],
   });
-  expect(
-    (await (await get(base + "?format=csv")).text()).split("\r\n"),
-  ).toHaveLength(4);
+  const csv = await (await get(base + "?format=csv")).text();
+  expect(csv.split("\r\n")).toHaveLength(4);
+  expect(csv).toContain('""self_check_outliers"":66');
   const pub = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
   for (const privateText of [
     "private-device",
@@ -178,7 +201,7 @@ it("exports per-round and per-task observations and keeps private fields off the
         body: {
           node_id: actor.nodeId,
           error: "disk https://host/?sig=secret",
-          timings: { total: 3, actor_backend: "ort-cuda", bad: 5 },
+          timings: { total: 3, actor_backend: "ort-cuda", self_check_outliers: 0, bad: 5 },
         },
       })
     ).ok,
@@ -191,17 +214,20 @@ it("exports per-round and per-task observations and keeps private fields off the
   expect(tasks).toHaveLength(4);
   const completedBackends = tasks.filter((r: any) => r.status === "completed").map((r: any) => r.timings.actor_backend);
   expect(completedBackends.sort()).toEqual([...backends].sort());
+  expect(tasks.filter((r: any) => r.status === "completed").map((r: any) => r.timings.self_check_outliers))
+    .toEqual(expect.arrayContaining([64, null, 2]));
   expect(tasks.find((r: any) => r.status === "failed")).toMatchObject({
     error_text: "disk [url]",
-    timings: { total: 3, other: 3, run: null, actor_backend: "ort-cuda" },
+    timings: { total: 3, other: 3, run: null, actor_backend: "ort-cuda", self_check_outliers: 0 },
   });
   expect(
     await db.prepare("SELECT COUNT(*) n FROM round_metrics").first("n"),
   ).toBe(2);
-  await db.prepare("UPDATE round_metrics SET telemetry_json=json_remove(telemetry_json,'$.actors[0].actor_backends') WHERE run_id=? AND round=2")
+  await db.prepare("UPDATE round_metrics SET telemetry_json=json_remove(telemetry_json,'$.actors[0].actor_backends','$.actors[0].self_check_outliers') WHERE run_id=? AND round=2")
     .bind(run.id).run();
   const historic = await (await get(base + "?from=2&to=2")).json() as any;
   expect(historic.rounds[0].actors[0].actor_backends).toEqual([]);
+  expect(historic.rounds[0].actors[0].self_check_outliers).toBeNull();
 });
 
 it("preserves registered capabilities and omits invalid backends from public node details", async () => {

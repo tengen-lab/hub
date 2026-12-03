@@ -43,6 +43,7 @@ const counts = [
   "shards_accepted",
   "shards_rejected",
   "spotcheck_moves",
+  "self_check_outliers",
 ] as const;
 const verification = ["replay", "recompute", "research"] as const;
 type NumericKey = (typeof values)[number] | (typeof counts)[number];
@@ -73,7 +74,7 @@ export function cleanTimings(input: unknown): Timings | null {
   }
   for (const k of counts) {
     const v = input[k];
-    if (number(v) && Number.isInteger(v)) t[k] = v;
+    if (number(v) && Number.isInteger(v) && (k !== "self_check_outliers" || v <= 64)) t[k] = v;
   }
   if (
     typeof input.gpu_model === "string" &&
@@ -157,6 +158,7 @@ interface ShardObservation {
 export interface ActorSummary {
   node_id: string;
   actor_backends: string[];
+  self_check_outliers: number | null;
   shards: number;
   evals: number;
   rows: number;
@@ -193,6 +195,7 @@ export function summarizeActors(
       gpuWeight = 0,
       occupied = 0,
       observed = 0,
+      outliers: number | null = null,
       reason: string | null = null,
       version = {};
     for (const s of group) {
@@ -207,6 +210,7 @@ export function summarizeActors(
       const t = meta.timings;
       if (!t) continue;
       if (t.actor_backend) backends.add(t.actor_backend);
+      if (t.self_check_outliers !== undefined) outliers = (outliers ?? 0) + t.self_check_outliers;
       if (t.run) measuredEvals += s.evals_verified;
       for (const k of [...seconds, "wait_before", "total"] as const)
         if (t[k] !== undefined) times[k] = (times[k] ?? 0) + t[k];
@@ -229,6 +233,7 @@ export function summarizeActors(
     return {
       node_id,
       actor_backends: [...backends].sort(),
+      self_check_outliers: outliers,
       shards: group.length,
       evals,
       rows,
