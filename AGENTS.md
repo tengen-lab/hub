@@ -1,4 +1,4 @@
-# tengen/hub Agent 指南
+# tengen-lab/hub Agent 指南
 
 1. 本仓库为天元分布式棋类训练中心与实时网站看板（Cloudflare Workers + D1 + R2 + SPA）。
 2. 控制面只流转轻量 JSON，大模型权重、检查点与自对弈 `.npz` 分片全部通过 R2 或 HMAC 签名 Blob 端点直传。

@@ -2,6 +2,8 @@
   "name": "tengen-hub",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "copyright": "Copyright (c) 2026 zhiyue and tengen-lab contributors",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 8787 --strictPort",

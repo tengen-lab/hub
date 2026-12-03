@@ -1,4 +1,4 @@
-# tengen/hub
+# tengen-lab/hub
 
 天元（Tengen）通用分布式棋类训练中心与实时进度网站：
 
@@ -53,3 +53,9 @@ TENGEN_BIN=/path/to/tengen npm run test:e2e
 npm run db:migrations:remote   # 先迁移，新代码依赖新表
 npm run deploy                 # vite build && wrangler deploy
 ```
+
+## 许可证
+
+Copyright (c) 2026 zhiyue and tengen-lab contributors
+
+本项目采用 [MIT 许可证](LICENSE)。第三方依赖的许可证和署名见 [THIRD_PARTY.md](THIRD_PARTY.md)。

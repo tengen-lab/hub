@@ -469,7 +469,7 @@ function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
       <li>
         <h3>安装客户端</h3>
         <p>需要 Linux x86_64 和 NVIDIA 显卡。Windows 请使用 WSL2。</p>
-        <Command text="curl -fsSL https://github.com/tengenlab/engine/releases/latest/download/install.sh | sh" />
+        <Command text="curl -fsSL https://github.com/tengen-lab/engine/releases/latest/download/install.sh | sh" />
       </li>
       <li>
         <h3>登录这台机器</h3>
