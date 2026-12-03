@@ -31,6 +31,10 @@
     "BOARD_URL": "",
     "DEFAULT_REGISTRATION_MODE": "approval"
   },
+  // 每小时清理一次过期产物，规则见 src/uploads.ts
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
   "d1_databases": [
     {
       "binding": "DB",

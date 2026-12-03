@@ -28,8 +28,9 @@ import { getDashboardOverview, getRunDetail } from "./dashboard";
 import { GAME_CATALOG } from "./games";
 import { completeLease, failLease, heartbeatLease, leaseNextTask, registerNode } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
-import { sha256OfBuffer, verifyBlobSignature } from "./storage";
+import { handleBlob } from "./storage";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
+import { requestUpload, sweepArtifacts } from "./uploads";
 
 type HubEnv = { Bindings: Env; Variables: { auth: Auth; identity: Identity } };
 
@@ -76,34 +77,7 @@ app.all("/api/auth/*", async (c) => {
 
 // ---------------------------------------------------------------- 签名 Blob 代理（未配置 R2 直传时使用）
 
-app.all("/api/v1/blobs/*", async (c) => {
-  const url = new URL(c.req.url);
-  const objectKey = decodeURIComponent(url.pathname.slice("/api/v1/blobs/".length));
-  const op = url.searchParams.get("op");
-  const exp = url.searchParams.get("exp");
-  const sig = url.searchParams.get("sig");
-
-  if (c.req.method === "PUT" && op === "put") {
-    if (!(await verifyBlobSignature(c.env, "put", objectKey, exp, sig))) {
-      return c.json({ error: "Invalid or expired upload signature" }, 403);
-    }
-    const buf = await c.req.arrayBuffer();
-    await c.env.ARTIFACT_BUCKET.put(objectKey, buf);
-    const sha256 = await sha256OfBuffer(buf);
-    return c.json({ ok: true, object_key: objectKey, size_bytes: buf.byteLength, sha256 });
-  }
-  if (c.req.method === "GET" && op === "get") {
-    if (!(await verifyBlobSignature(c.env, "get", objectKey, exp, sig))) {
-      return c.json({ error: "Invalid or expired download signature" }, 403);
-    }
-    const obj = await c.env.ARTIFACT_BUCKET.get(objectKey);
-    if (!obj) return c.text("Not Found", 404);
-    return new Response(obj.body, {
-      headers: { "content-type": "application/octet-stream", "cache-control": "private, max-age=300" },
-    });
-  }
-  return c.json({ error: "Method not allowed" }, 405);
-});
+app.all("/api/v1/blobs/*", (c) => handleBlob(c.env, c.req.raw));
 
 // ---------------------------------------------------------------- 公开只读
 
@@ -307,6 +281,16 @@ app.post("/api/v1/tasks/:id/heartbeat", async (c) => {
   return Response.json(res.body, { status: res.status });
 });
 
+app.post("/api/v1/tasks/:id/uploads", async (c) =>
+  requestUpload(
+    c.env,
+    new URL(c.env.BETTER_AUTH_URL).origin,
+    c.get("identity"),
+    c.req.param("id"),
+    (await readJson(c.req.raw)) ?? {},
+  ),
+);
+
 app.post("/api/v1/tasks/:id/complete", async (c) => {
   const body = await readJson<{ node_id: string; report: Record<string, unknown> }>(c.req.raw);
   if (!body?.node_id || !body?.report) return c.json({ error: "node_id and report required" }, 400);
@@ -374,4 +358,10 @@ app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
 // 页面和 /assets/ 以外的静态文件：交给静态文件服务，找不到的路径由它返回 index.html。
 app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(_event, env) {
+    const deleted = await sweepArtifacts(env);
+    if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
+  },
+} satisfies ExportedHandler<Env>;

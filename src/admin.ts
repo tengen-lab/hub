@@ -194,7 +194,7 @@ export async function handleAdminCreateRun(
   const nowIso = new Date().toISOString();
   const seed = Math.floor(Number(body.seed ?? 17));
   const priority = Math.floor(Number(body.priority ?? 10));
-  const targetRounds = Math.max(1, Math.floor(Number(body.target_rounds ?? 64)));
+  const targetRounds = Math.max(0, Math.floor(Number(body.target_rounds ?? 0)));
   const evalsPerRound = Math.max(64, Math.floor(Number(body.evals_per_round ?? 32768)));
   const evalsPerShard = Math.max(64, Math.floor(Number(body.evals_per_shard ?? 16384)));
   const shardsPerRound = Math.max(1, Math.floor(Number(body.shards_per_round ?? 2)));

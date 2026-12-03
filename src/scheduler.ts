@@ -1,15 +1,20 @@
 import type { Identity } from "./auth";
 import { writeAudit } from "./audit";
-import {
-  issueBlobDownloadUrl,
-  issueBlobUploadUrl,
-  verifyUploadedObject,
-} from "./storage";
+import { GAME_CATALOG } from "./games";
+import { issueBlobDownloadUrl } from "./storage";
 import { normalizeMatches } from "./strength";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
+import { type ArtifactKind, checkUploads, type LeaseRef, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const LEASE_TTL_SEC = 1800;
 const HEARTBEAT_INTERVAL_SEC = 15;
+
+/** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
+const hasMoreRounds = (run: TrainingRunRow) => run.target_rounds === 0 || run.current_round < run.target_rounds;
+
+/** 随机落子的试跑客户端只给 mini 规格的流程验证线，免得把随机棋谱交进正式训练。 */
+const SMOKE_DRIVER = "rust_rollout";
+const SMOKE_ARM = "mini";
 
 export async function sweepExpiredLeases(db: D1Database): Promise<void> {
   const nowIso = new Date().toISOString();
@@ -175,10 +180,10 @@ export async function leaseNextTask(
   }
 
   const node = await env.DB.prepare(
-    `SELECT id, status FROM worker_nodes WHERE id = ? AND user_id = ?`,
+    `SELECT id, status, capabilities_json FROM worker_nodes WHERE id = ? AND user_id = ?`,
   )
     .bind(body.node_id, identity.id)
-    .first<{ id: string; status: string }>();
+    .first<{ id: string; status: string; capabilities_json: string }>();
   if (!node) {
     return {
       status: 404,
@@ -216,6 +221,15 @@ export async function leaseNextTask(
     .bind(nowIso, node.id)
     .run();
 
+  const busy = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM task_leases WHERE user_id = ? AND status = 'leased'`,
+  )
+    .bind(identity.id)
+    .first<{ cnt: number }>();
+  if ((busy?.cnt ?? 0) >= MAX_ACTIVE_LEASES_PER_USER) {
+    return { status: 200, body: { lease: null, retry_after_sec: 30, reason: "too_many_active_leases" } };
+  }
+
   const { results: runs } = await env.DB.prepare(
     `SELECT * FROM training_runs
      WHERE status = 'active'
@@ -227,14 +241,22 @@ export async function leaseNextTask(
 
   const wantedGames = new Set(body.games.filter(Boolean));
   const wantedRoles = new Set(body.roles);
+  const smoke = body.driver === SMOKE_DRIVER;
+  const engines = safeJsonParse(node.capabilities_json).external_engines;
+  // 评测要和外部引擎对局，只派给装了对应引擎的节点
+  const canEvaluate = (run: TrainingRunRow) => {
+    const need = GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine;
+    return smoke || !need || (Array.isArray(engines) && engines.includes(need));
+  };
 
   for (const run of runs) {
     if (body.run_id && run.id !== body.run_id) continue;
     if (wantedGames.size > 0 && !wantedGames.has(run.game)) continue;
+    if (smoke && run.arm !== SMOKE_ARM) continue;
     const overrides = safeJsonParse(run.config_overrides_json);
 
     // 1. Pending milestone evaluation (highest priority after checkpoints land)
-    if (wantedRoles.has("evaluator")) {
+    if (wantedRoles.has("evaluator") && canEvaluate(run)) {
       const pendingEval = await env.DB.prepare(
         `SELECT * FROM eval_results
          WHERE run_id = ? AND status = 'pending'
@@ -263,7 +285,6 @@ export async function leaseNextTask(
 
         if ((claim.meta?.changes ?? 0) > 0) {
           const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-          const reportObjectKey = `runs/${run.id}/evals/m${pendingEval.milestone}_report.json`;
           const payload = {
             kind: "eval_milestone" as const,
             run: toRunSummary(run),
@@ -282,8 +303,6 @@ export async function leaseNextTask(
                   filename: "run_meta.json",
                 }
               : null,
-            report_upload_url: await issueBlobUploadUrl(env, origin, reportObjectKey),
-            report_object_key: reportObjectKey,
             config_overrides: overrides,
           };
           await createLeaseRecord(env.DB, {
@@ -316,7 +335,7 @@ export async function leaseNextTask(
     }
 
     // 2. Learner round step (strictly single active learner lease per run)
-    if (wantedRoles.has("learner") && run.current_round < run.target_rounds) {
+    if (wantedRoles.has("learner") && hasMoreRounds(run)) {
       const activeLearn = await env.DB.prepare(
         `SELECT COUNT(*) AS cnt FROM task_leases
          WHERE run_id = ? AND role = 'learner' AND status = 'leased'`,
@@ -367,17 +386,9 @@ export async function leaseNextTask(
             ? []
             : pendingShards.slice(0, Math.max(run.shards_per_round * 2, 1));
           const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-          const actorModelKey = `runs/${run.id}/models/round_${targetRound}_actor.pt`;
-          const resumeKey = `runs/${run.id}/checkpoints/round_${targetRound}_resume.pt`;
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
-          const milestoneKey = isMilestone
-            ? `runs/${run.id}/milestones/m${targetRound}.pt`
-            : null;
-          const metaKey = isMilestone
-            ? `runs/${run.id}/milestones/m${targetRound}_meta.json`
-            : null;
 
           const shardInputs = await Promise.all(
             selectedShards.map(async (sh) => ({
@@ -408,18 +419,7 @@ export async function leaseNextTask(
                   filename: `round_${run.current_round}_resume.pt`,
                 }
               : null,
-            actor_model_upload_url: await issueBlobUploadUrl(env, origin, actorModelKey),
-            actor_model_object_key: actorModelKey,
-            resume_upload_url: await issueBlobUploadUrl(env, origin, resumeKey),
-            resume_object_key: resumeKey,
-            milestone_ckpt_upload_url: milestoneKey
-              ? await issueBlobUploadUrl(env, origin, milestoneKey)
-              : null,
-            milestone_ckpt_object_key: milestoneKey,
-            meta_upload_url: metaKey
-              ? await issueBlobUploadUrl(env, origin, metaKey)
-              : null,
-            meta_object_key: metaKey,
+            is_milestone: isMilestone,
             config_overrides: overrides,
           };
 
@@ -430,6 +430,7 @@ export async function leaseNextTask(
             userId: identity.id,
             role: "learner",
             modelRound: targetRound,
+            milestone: isMilestone ? targetRound : undefined,
             payloadJson: JSON.stringify(payload),
             nowIso,
             expiresIso,
@@ -456,7 +457,7 @@ export async function leaseNextTask(
     // 3. Actor self-play shard generation (subject to backpressure ceiling)
     if (
       wantedRoles.has("actor") &&
-      run.current_round < run.target_rounds &&
+      hasMoreRounds(run) &&
       run.latest_actor_model_key
     ) {
       const counts = await env.DB.prepare(
@@ -469,7 +470,6 @@ export async function leaseNextTask(
 
       if ((counts?.pending_cnt ?? 0) + (counts?.active_cnt ?? 0) < run.max_pending_shards) {
         const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-        const shardKey = `runs/${run.id}/shards/r${run.current_round}_${leaseId}.npz`;
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
@@ -481,8 +481,6 @@ export async function leaseNextTask(
             size_bytes: run.latest_actor_model_size,
             filename: `model_r${run.current_round}.pt`,
           },
-          shard_upload_url: await issueBlobUploadUrl(env, origin, shardKey),
-          shard_object_key: shardKey,
           config_overrides: overrides,
         };
 
@@ -646,14 +644,7 @@ export async function completeLease(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<{
-      id: string;
-      run_id: string;
-      node_id: string;
-      user_id: string;
-      role: WorkerRole;
-      status: string;
-    }>();
+    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string }>();
 
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
@@ -675,12 +666,10 @@ export async function completeLease(
   const quarantinedOut: string[] = [];
 
   if (kind === "self_play_done" && lease.role === "actor") {
-    const shard = rep.shard as { object_key: string; sha256: string; size_bytes: number };
-    const check = await verifyUploadedObject(env, shard.object_key, shard.size_bytes);
-    if (!check.exists) {
-      return { status: 400, body: { error: "missing_shard_artifact" } };
-    }
-    const modelRound = Number(rep.model_round ?? 0);
+    const up = await checkUploads(env, lease, ["shard"]);
+    if ("error" in up) return { status: 400, body: up.error };
+    const shard = up.files.get("shard")!;
+    const modelRound = lease.model_round ?? 0;
     const evalsSpent = Math.max(0, Math.floor(Number(rep.evals_spent ?? 0)));
     const gamesCount = Math.max(0, Math.floor(Number(rep.games_count ?? 0)));
     const rowsCount = Math.max(0, Math.floor(Number(rep.rows_count ?? 0)));
@@ -715,6 +704,7 @@ export async function completeLease(
         isStale ? "stale_on_arrival" : null,
         nowIso,
       ),
+      up.commit,
       env.DB.prepare(
         `UPDATE task_leases SET status = 'completed', completed_at = ? WHERE id = ?`,
       ).bind(nowIso, lease.id),
@@ -738,12 +728,9 @@ export async function completeLease(
   }
 
   if (kind === "eval_done" && lease.role === "evaluator") {
-    const reportArt = rep.report as { object_key: string; sha256: string; size_bytes: number };
-    const check = await verifyUploadedObject(env, reportArt.object_key, reportArt.size_bytes);
-    if (!check.exists) {
-      return { status: 400, body: { error: "missing_eval_report_artifact" } };
-    }
-    const milestone = Number(rep.milestone);
+    const up = await checkUploads(env, lease, ["report"]);
+    if ("error" in up) return { status: 400, body: up.error };
+    const milestone = lease.milestone;
     const gamesPlayed = Math.max(0, Math.floor(Number(rep.games_played ?? 0)));
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const winRate = Number(rep.win_rate ?? 0.5);
@@ -772,7 +759,7 @@ export async function completeLease(
         winRate,
         gamesPlayed,
         wallSec,
-        reportArt.object_key,
+        up.files.get("report")!.object_key,
         JSON.stringify(rep.summary_json ?? {}),
         JSON.stringify(rep.sample_games ?? []),
         JSON.stringify(matches),
@@ -780,6 +767,7 @@ export async function completeLease(
         run.id,
         milestone,
       ),
+      up.commit,
       env.DB.prepare(
         `UPDATE task_leases SET status = 'completed', completed_at = ? WHERE id = ?`,
       ).bind(nowIso, lease.id),
@@ -800,28 +788,19 @@ export async function completeLease(
   }
 
   if (kind === "learn_done" && lease.role === "learner") {
-    const actorArt = rep.actor_model as { object_key: string; sha256: string; size_bytes: number };
-    const resumeArt = rep.resume_ckpt as { object_key: string; sha256: string; size_bytes: number };
-    const msArt = (rep.milestone_ckpt ?? null) as {
-      object_key: string;
-      sha256: string;
-      size_bytes: number;
-    } | null;
-    const metaArt = (rep.meta_json ?? null) as {
-      object_key: string;
-      sha256: string;
-      size_bytes: number;
-    } | null;
-
-    const [aOk, rOk] = await Promise.all([
-      verifyUploadedObject(env, actorArt.object_key, actorArt.size_bytes),
-      verifyUploadedObject(env, resumeArt.object_key, resumeArt.size_bytes),
-    ]);
-    if (!aOk.exists || !rOk.exists) {
-      return { status: 400, body: { error: "missing_learner_model_artifacts" } };
+    const newRound = lease.model_round!;
+    if (run.current_round !== newRound - 1) {
+      return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
+    const required: ArtifactKind[] = ["actor_model", "resume"];
+    if (lease.milestone !== null) required.push("milestone");
+    const up = await checkUploads(env, lease, required);
+    if ("error" in up) return { status: 400, body: up.error };
+    const actorArt = up.files.get("actor_model")!;
+    const resumeArt = up.files.get("resume")!;
+    const msArt = up.files.get("milestone");
+    const metaArt = up.files.get("meta");
 
-    const newRound = Number(rep.new_round);
     const evalsAdded = Math.max(0, Math.floor(Number(rep.evals_added ?? 0)));
     const gamesAdded = Math.max(0, Math.floor(Number(rep.games_added ?? 0)));
     const rowsAdded = Math.max(0, Math.floor(Number(rep.rows_added ?? 0)));
@@ -830,21 +809,22 @@ export async function completeLease(
     const lossPolicy = Number(rep.loss_policy ?? 0);
     const lossValue = Number(rep.loss_value ?? 0);
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
-    const ingestedIds = Array.isArray(rep.ingested_shard_ids)
-      ? rep.ingested_shard_ids.map(String)
-      : [];
-    const rejectedIds = Array.isArray(rep.rejected_shard_ids)
-      ? rep.rejected_shard_ids.map(String)
-      : [];
+    // 只认这个任务派出去的分片
+    const offered = new Set(
+      ((JSON.parse(lease.payload_json) as { shards?: { shard_id: string }[] }).shards ?? []).map((s) => s.shard_id),
+    );
+    const own = (ids: unknown) => (Array.isArray(ids) ? [...new Set(ids.map(String))].filter((id) => offered.has(id)) : []);
+    const ingestedIds = own(rep.ingested_shard_ids);
+    const rejectedIds = own(rep.rejected_shard_ids).filter((id) => !ingestedIds.includes(id));
     quarantinedOut.push(...rejectedIds);
 
     const newTotalEvals = run.total_evals + evalsAdded;
     const newTotalGames = run.total_games + gamesAdded;
     const newTotalRows = run.total_rows + rowsAdded;
     const newTotalFlops = run.total_flops + flopsAdded;
-    const nextRunStatus = newRound >= run.target_rounds ? "completed" : run.status;
+    const nextRunStatus = run.target_rounds > 0 && newRound >= run.target_rounds ? "completed" : run.status;
 
-    const stmts: D1PreparedStatement[] = [];
+    const stmts: D1PreparedStatement[] = [up.commit];
     for (const sid of ingestedIds) {
       stmts.push(
         env.DB.prepare(

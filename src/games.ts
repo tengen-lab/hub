@@ -8,6 +8,8 @@ export interface GameCatalogEntry {
   pass_action: number | null;
   symmetry: string;
   external_protocol: string;
+  /** 评测用的外部引擎；null 表示这个棋种没有，只做流程验证 */
+  external_engine: "katago" | "rapfi" | "pikafish" | null;
   rule_variants: string[];
   default_arms: string[];
 }
@@ -23,6 +25,7 @@ export const GAME_CATALOG: GameCatalogEntry[] = [
     pass_action: 81,
     symmetry: "d4",
     external_protocol: "gtp",
+    external_engine: "katago",
     rule_variants: ["tromp_taylor"],
     default_arms: ["b3c128", "b2c64", "mini"],
   },
@@ -36,6 +39,7 @@ export const GAME_CATALOG: GameCatalogEntry[] = [
     pass_action: null,
     symmetry: "d4",
     external_protocol: "gomocup",
+    external_engine: "rapfi",
     rule_variants: ["freestyle", "standard", "renju"],
     default_arms: ["GM15_b6c512", "GM15_b4c384", "GM15_b3c320"],
   },
@@ -49,8 +53,9 @@ export const GAME_CATALOG: GameCatalogEntry[] = [
     pass_action: null,
     symmetry: "z2_h",
     external_protocol: "ucci_uci",
+    external_engine: "pikafish",
     rule_variants: ["standard"],
-    default_arms: ["XQ_b3c320"],
+    default_arms: ["XQ_b6c512", "XQ_b4c384", "XQ_b3c320"],
   },
   {
     game_id: "othello8",
@@ -62,6 +67,7 @@ export const GAME_CATALOG: GameCatalogEntry[] = [
     pass_action: 64,
     symmetry: "d4",
     external_protocol: "none",
+    external_engine: null,
     rule_variants: ["standard"],
     default_arms: ["b2c64", "mini"],
   },
@@ -75,6 +81,7 @@ export const GAME_CATALOG: GameCatalogEntry[] = [
     pass_action: 16,
     symmetry: "d4",
     external_protocol: "none",
+    external_engine: null,
     rule_variants: ["standard"],
     default_arms: ["mini"],
   },

@@ -1,22 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTestEnv } from "./helpers";
+import { createTestEnv, upload } from "./helpers";
 import worker from "../src/index";
 import { issueBlobDownloadUrl } from "../src/storage";
-
-async function uploadToSignedUrl(
-  request: ReturnType<typeof createTestEnv>["request"],
-  signedUrl: string,
-  content: string,
-) {
-  const path = new URL(signedUrl).pathname + new URL(signedUrl).search;
-  const buf = new TextEncoder().encode(content);
-  const putRes = await request(path, {
-    method: "PUT",
-    rawBody: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-  });
-  expect(putRes.status).toBe(200);
-  return (await putRes.json()) as { object_key: string; sha256: string; size_bytes: number };
-}
 
 describe("tengen/hub control plane, registration modes & distributed scheduler", () => {
   it("enforces admin bootstrap, 3 registration modes, invite codes, and learner RBAC", async () => {
@@ -187,7 +172,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
 
     const actorNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
       key: actorKey,
-      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { gpu_name: "2080 Ti", cpu_cores: 16 } },
+      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { gpu_name: "2080 Ti", cpu_cores: 16, external_engines: ["katago"] } },
     })).json()) as { node_id: string }).node_id;
 
     // Before r=1 exists, Actor gets null lease
@@ -206,8 +191,11 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(l1Resp.lease.payload.from_round).toBe(0);
     expect(l1Resp.lease.payload.target_round).toBe(1);
 
-    const a1Art = await uploadToSignedUrl(ctx.request, l1Resp.lease.payload.actor_model_upload_url, "actor_r1");
-    const r1Art = await uploadToSignedUrl(ctx.request, l1Resp.lease.payload.resume_upload_url, "resume_r1");
+    expect(l1Resp.lease.payload.is_milestone).toBe(false);
+    const learner = { key: learnKey, nodeId: learnerNodeId };
+    const actor = { key: actorKey, nodeId: actorNodeId };
+    await upload(ctx, learner, l1Resp.lease.lease_id, "actor_model", "actor_r1");
+    await upload(ctx, learner, l1Resp.lease.lease_id, "resume", "resume_r1");
     const comp1 = await ctx.request(`/api/v1/tasks/${l1Resp.lease.lease_id}/complete`, {
       key: learnKey,
       body: {
@@ -226,8 +214,6 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           wall_sec: 1.2,
           ingested_shard_ids: [],
           rejected_shard_ids: [],
-          actor_model: a1Art,
-          resume_ckpt: r1Art,
         },
       },
     });
@@ -240,7 +226,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         body: { node_id: actorNodeId, roles: ["actor"], games: ["go9"] },
       })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
       expect(spLease.lease.payload.kind).toBe("self_play_batch");
-      const shArt = await uploadToSignedUrl(ctx.request, spLease.lease.payload.shard_upload_url, `shard_${i}`);
+      await upload(ctx, actor, spLease.lease.lease_id, "shard", `shard_${i}`);
       const spComp = await ctx.request(`/api/v1/tasks/${spLease.lease.lease_id}/complete`, {
         key: actorKey,
         body: {
@@ -253,24 +239,23 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
             rows_count: 90,
             wall_sec: 0.8,
             signature_json: '{"game":"go9"}',
-            shard: shArt,
           },
         },
       });
       expect(spComp.status).toBe(200);
     }
 
-    // Learner leases round 1 -> 2 (milestone_interval=2 -> expects milestone upload URLs)
+    // Learner leases round 1 -> 2 (milestone_interval=2 -> is a milestone)
     const l2Resp = (await (await ctx.request("/api/v1/tasks/lease", {
       key: learnKey,
       body: { node_id: learnerNodeId, roles: ["learner"], games: ["go9"] },
     })).json()) as { lease: { lease_id: string; payload: Record<string, any> } };
     expect(l2Resp.lease.payload.shards).toHaveLength(2);
-    expect(l2Resp.lease.payload.milestone_ckpt_upload_url).toBeTruthy();
+    expect(l2Resp.lease.payload.is_milestone).toBe(true);
 
-    const a2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.actor_model_upload_url, "actor_r2");
-    const r2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.resume_upload_url, "resume_r2");
-    const m2Art = await uploadToSignedUrl(ctx.request, l2Resp.lease.payload.milestone_ckpt_upload_url, "ckpt_m2");
+    await upload(ctx, learner, l2Resp.lease.lease_id, "actor_model", "actor_r2");
+    await upload(ctx, learner, l2Resp.lease.lease_id, "resume", "resume_r2");
+    await upload(ctx, learner, l2Resp.lease.lease_id, "milestone", "ckpt_m2");
     const shardIds = l2Resp.lease.payload.shards.map((s: any) => s.shard_id);
 
     const comp2 = await ctx.request(`/api/v1/tasks/${l2Resp.lease.lease_id}/complete`, {
@@ -291,9 +276,6 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           wall_sec: 1.0,
           ingested_shard_ids: shardIds,
           rejected_shard_ids: [],
-          actor_model: a2Art,
-          resume_ckpt: r2Art,
-          milestone_ckpt: m2Art,
         },
       },
     });
@@ -307,7 +289,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(evLease.lease.payload.kind).toBe("eval_milestone");
     expect(evLease.lease.payload.milestone).toBe(2);
 
-    const repArt = await uploadToSignedUrl(ctx.request, evLease.lease.payload.report_upload_url, '{"win_rate":0.75}');
+    await upload(ctx, actor, evLease.lease.lease_id, "report", '{"win_rate":0.75}');
     const evComp = await ctx.request(`/api/v1/tasks/${evLease.lease.lease_id}/complete`, {
       key: actorKey,
       body: {
@@ -321,7 +303,6 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           wall_sec: 0.5,
           summary_json: { wins: 6, losses: 2 },
           sample_games: [{ game_id: "g1", opponent: "base", rule: "tromp_taylor", result: "win", tengen_color: "black", moves: [40, 20, 41], moves_uci: ["E5", "C3", "F5"] }],
-          report: repArt,
         },
       },
     });

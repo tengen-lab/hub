@@ -636,7 +636,7 @@ function Usage({ d }: { d: RunDetail }) {
                   <b>{ROLE[l.role]}</b>
                   <span>{l.node_name}</span>
                   <span className="num">
-                    {l.milestone ? `评测第 ${l.milestone} 轮` : `第 ${l.model_round} 轮`}
+                    {l.role === "evaluator" ? `评测第 ${l.milestone} 轮` : `第 ${l.model_round} 轮`}
                     {l.last_sps > 0 && ` · ${int(l.last_sps)}/秒`}
                   </span>
                   <Ago t={l.leased_at} />

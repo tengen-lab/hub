@@ -85,3 +85,34 @@ export function createTestEnv(overrides: Partial<Env> = {}) {
 
   return { env, request, signupAndLogin };
 }
+
+export interface TestNode {
+  key: string;
+  nodeId: string;
+}
+
+const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+export const sha256 = async (text: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+
+type Ctx = Pick<ReturnType<typeof createTestEnv>, "request">;
+
+export async function requestUpload(ctx: Ctx, node: TestNode, leaseId: string, kind: string, content: string, extra = {}) {
+  return ctx.request(`/api/v1/tasks/${leaseId}/uploads`, {
+    key: node.key,
+    body: { node_id: node.nodeId, kind, size_bytes: content.length, sha256: await sha256(content), ...extra },
+  });
+}
+
+/** 按领到的链接原样上传。 */
+export function putBlob(ctx: Ctx, grant: { url: string; headers: Record<string, string> }, content: string) {
+  const url = new URL(grant.url);
+  const rawBody = new TextEncoder().encode(content).slice().buffer;
+  return ctx.request(url.pathname + url.search, { method: "PUT", headers: grant.headers, rawBody });
+}
+
+export async function upload(ctx: Ctx, node: TestNode, leaseId: string, kind: string, content: string) {
+  const res = await requestUpload(ctx, node, leaseId, kind, content);
+  if (res.status !== 201) throw new Error(`upload grant failed (${res.status}): ${await res.text()}`);
+  const put = await putBlob(ctx, await res.json(), content);
+  if (put.status !== 200) throw new Error(`upload failed (${put.status}): ${await put.text()}`);
+}
