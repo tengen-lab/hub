@@ -10,6 +10,29 @@ import {
 import { upload } from "./helpers";
 import { cleanTimings, summarizeActors, timingFields } from "../src/telemetry";
 
+it("accepts nonnegative inference measurements without counting inference twice in run time", () => {
+  const timings = { run: 8, total: 10, inference: 3.25, avg_inference_batch: 12.5 };
+  expect(cleanTimings(timings)).toEqual(timings);
+  expect(timingFields(cleanTimings(timings))).toMatchObject({ ...timings, other: 2, other_raw: 2 });
+  for (const invalid of [-0.5, Infinity, NaN, "6", true]) {
+    expect(cleanTimings({ inference: invalid, avg_inference_batch: invalid, run: 8 })).toEqual({ run: 8 });
+  }
+});
+
+it("weights reported GPU batch sizes by verified evaluations within each actor", () => {
+  const shard = (node_id: string, evals_verified: number, inference?: number, avg_inference_batch?: number) => ({
+    node_id, rows_count: 1, model_round: 1, evals_verified, games_verified: 1,
+    telemetry_json: JSON.stringify({ versions: {}, timings: { evals: 999, inference, avg_inference_batch } }),
+  });
+  const actors = summarizeActors([
+    shard("a", 10, 1.25, 8), shard("b", 5, 0, 0), shard("a", 30, 2.5, 24),
+    shard("c", 0, 1, 100), shard("a", 60, 0.75), shard("d", 5),
+  ], 1);
+  expect(actors.map(a => [a.node_id, a.inference, a.avg_inference_batch])).toEqual([
+    ["a", 4.5, 20], ["b", 0, 0], ["c", 1, null], ["d", null, null],
+  ]);
+});
+
 it("accepts self-check outlier counts from 0 through 64 and drops invalid observations", () => {
   for (const count of [0, 1, 63, 64]) {
     expect(cleanTimings({ self_check_outliers: count })).toEqual({ self_check_outliers: count });
@@ -119,6 +142,8 @@ it("exports per-round and per-task observations and keeps private fields off the
               gpu_model: "private-device",
               actor_backend: backend,
               self_check_outliers: [64, 65, 2][i],
+              inference: [1.5, 2, 4][i],
+              avg_inference_batch: [8, 24, 16][i],
               unexpected: "10.0.0.1",
             },
           },
@@ -163,6 +188,8 @@ it("exports per-round and per-task observations and keeps private fields off the
         node_id: actor.nodeId,
         actor_backends: ["native-cuda", "ort-webgpu"],
         self_check_outliers: 66,
+        inference: 7.5,
+        avg_inference_batch: 16,
         shards: 3,
         evals: 180,
         rows: 3072,
@@ -177,6 +204,8 @@ it("exports per-round and per-task observations and keeps private fields off the
   const csv = await (await get(base + "?format=csv")).text();
   expect(csv.split("\r\n")).toHaveLength(4);
   expect(csv).toContain('""self_check_outliers"":66');
+  expect(csv).toContain('""inference"":7.5');
+  expect(csv).toContain('""avg_inference_batch"":16');
   const pub = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
   for (const privateText of [
     "private-device",
@@ -212,6 +241,9 @@ it("exports per-round and per-task observations and keeps private fields off the
     )
   ).json()) as any;
   expect(tasks).toHaveLength(4);
+  expect(tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ timings: expect.objectContaining({ run: 8, inference: 1.5, avg_inference_batch: 8, other_raw: 0 }) }),
+  ]));
   const completedBackends = tasks.filter((r: any) => r.status === "completed").map((r: any) => r.timings.actor_backend);
   expect(completedBackends.sort()).toEqual([...backends].sort());
   expect(tasks.filter((r: any) => r.status === "completed").map((r: any) => r.timings.self_check_outliers))
@@ -223,11 +255,13 @@ it("exports per-round and per-task observations and keeps private fields off the
   expect(
     await db.prepare("SELECT COUNT(*) n FROM round_metrics").first("n"),
   ).toBe(2);
-  await db.prepare("UPDATE round_metrics SET telemetry_json=json_remove(telemetry_json,'$.actors[0].actor_backends','$.actors[0].self_check_outliers') WHERE run_id=? AND round=2")
+  await db.prepare(`UPDATE round_metrics SET telemetry_json=json_remove(telemetry_json,'$.actors[0].actor_backends',
+    '$.actors[0].self_check_outliers','$.actors[0].inference','$.actors[0].avg_inference_batch') WHERE run_id=? AND round=2`)
     .bind(run.id).run();
   const historic = await (await get(base + "?from=2&to=2")).json() as any;
   expect(historic.rounds[0].actors[0].actor_backends).toEqual([]);
   expect(historic.rounds[0].actors[0].self_check_outliers).toBeNull();
+  expect(historic.rounds[0].actors[0]).toMatchObject({ inference: null, avg_inference_batch: null });
 });
 
 it("preserves registered capabilities and omits invalid backends from public node details", async () => {

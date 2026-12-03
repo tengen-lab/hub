@@ -17,6 +17,8 @@ const values = [
   "total",
   "avg_game_length",
   "avg_batch_size",
+  "avg_inference_batch",
+  "inference",
   "gpu_util_pct",
   "gpu_power_w",
   "lr",
@@ -159,6 +161,8 @@ export interface ActorSummary {
   node_id: string;
   actor_backends: string[];
   self_check_outliers: number | null;
+  inference: number | null;
+  avg_inference_batch: number | null;
   shards: number;
   evals: number;
   rows: number;
@@ -196,6 +200,9 @@ export function summarizeActors(
       occupied = 0,
       observed = 0,
       outliers: number | null = null,
+      inference: number | null = null,
+      weightedBatchSize = 0,
+      batchEvals = 0,
       reason: string | null = null,
       version = {};
     for (const s of group) {
@@ -211,6 +218,11 @@ export function summarizeActors(
       if (!t) continue;
       if (t.actor_backend) backends.add(t.actor_backend);
       if (t.self_check_outliers !== undefined) outliers = (outliers ?? 0) + t.self_check_outliers;
+      if (t.inference !== undefined) inference = (inference ?? 0) + t.inference;
+      if (t.avg_inference_batch !== undefined) {
+        weightedBatchSize += t.avg_inference_batch * s.evals_verified;
+        batchEvals += s.evals_verified;
+      }
       if (t.run) measuredEvals += s.evals_verified;
       for (const k of [...seconds, "wait_before", "total"] as const)
         if (t[k] !== undefined) times[k] = (times[k] ?? 0) + t[k];
@@ -234,6 +246,8 @@ export function summarizeActors(
       node_id,
       actor_backends: [...backends].sort(),
       self_check_outliers: outliers,
+      inference,
+      avg_inference_batch: batchEvals > 0 ? weightedBatchSize / batchEvals : null,
       shards: group.length,
       evals,
       rows,

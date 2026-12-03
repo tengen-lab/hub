@@ -59,6 +59,8 @@ export async function exportRounds(
         ...actor,
         actor_backends: actor.actor_backends ?? [],
         self_check_outliers: actor.self_check_outliers ?? null,
+        inference: actor.inference ?? null,
+        avg_inference_batch: actor.avg_inference_batch ?? null,
       })),
       phases:
         overviewTelemetry(telemetry_json as string | null)?.phases ?? null,
