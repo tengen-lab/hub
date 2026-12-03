@@ -93,12 +93,12 @@ export function DualStatus({ run, summary }: { run: RatedRun; summary: StrengthS
               </span>
               <em>
                 {behind > 0
-                  ? `训练已到第 ${run.current_round} 轮，后 ${behind} 轮未评测`
+                  ? `训练已到第 ${run.current_round} 轮，最近 ${behind} 轮尚未评测`
                   : latest.match.kind === "smoke"
                     ? "流程测试，不反映棋力"
                     : latest.confident
-                      ? "对局数足够，读数可信"
-                      : "对局少，读数仅供参考"}
+                      ? "对局数足够，结果可信"
+                      : "对局较少或误差较大，仅供参考"}
               </em>
             </>
           ) : (
@@ -109,7 +109,7 @@ export function DualStatus({ run, summary }: { run: RatedRun; summary: StrengthS
       <div className="dual-best">
         <dt>
           <i />
-          最强可信评级
+          最强可信权重
         </dt>
         <dd>
           {strongest ? (
@@ -120,14 +120,14 @@ export function DualStatus({ run, summary }: { run: RatedRun; summary: StrengthS
               </span>
               <em>
                 {strongest.milestone === latest?.milestone
-                  ? "最近评测的就是最强的"
-                  : "之后的权重没有可靠地超过它"}
+                  ? "最新评测即为当前最强"
+                  : "之后的权重未能稳定超过它"}
               </em>
             </>
           ) : (
             <>
               <b>暂无</b>
-              <em>至少 {MIN_GAMES} 盘且误差足够小才评定</em>
+              <em>至少 {MIN_GAMES} 盘且误差足够小才会评定</em>
             </>
           )}
         </dd>

@@ -64,10 +64,10 @@ const COUNT = ["零", "一", "两", "三", "四", "五", "六", "七", "八", "�
 function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
   const s = ov.summary;
   const [l1, l2] = !s.total_runs
-    ? ["棋盘已经摆好，", "等第一条训练线落子。"]
+    ? ["还没有训练线，", "等待第一条启动。"]
     : s.active_runs
-      ? [`${COUNT[s.active_runs] ?? s.active_runs}条训练线，`, "正在从零学棋。"]
-      : ["训练线都已停下，", "记录完整保留。"];
+      ? [COUNT[s.active_runs] ? `${COUNT[s.active_runs]}条训练线，` : `${s.active_runs} 条训练线，`, "正在从零学棋。"]
+      : ["当前没有运行中的训练线，", "历史记录完整保留。"];
   const [evals, unit] = cn(s.total_evals);
   const { estimated, gpu_hour_rate: rate, currency, basis } = s.cost;
   return (
@@ -78,9 +78,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
           <br />
           {l2}
         </h1>
-        <p className="hero-lede">
-          网络只知道规则，不看人类棋谱，靠自己和自己下棋变强。外面的强引擎只用来当尺子。重启、事故和花掉的钱，都记在这里。
-        </p>
+        <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
         <dl className="figs">
           <div className="fig-main">
             <dt>累计神经网络评估</dt>
@@ -88,7 +86,6 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
               <b>{evals}</b>
               <small>{unit}次</small>
             </dd>
-            <dd className="fig-note">网络每看一个局面算一次，是训练用掉多少脑力的总账</dd>
           </div>
           <div>
             <dt>自对弈棋局</dt>
@@ -103,24 +100,16 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
               {hours(s.total_gpu_seconds)}
               <small>小时</small>
             </dd>
-            <dd className="fig-note">各节点上报的任务耗时之和</dd>
           </div>
-          <div>
-            <dt>估算花费</dt>
-            {estimated === null || rate === null ? (
-              <>
-                <dd className="num unset">未设单价</dd>
-                <dd className="fig-note">管理员填写每 GPU 小时单价后才会估算，不显示编出来的钱数</dd>
-              </>
-            ) : (
-              <>
-                <dd className="num">{money(estimated, currency)}</dd>
-                <dd className="fig-note">
-                  {money(rate, currency)} / GPU 小时{basis && `，${basis}`}
-                </dd>
-              </>
-            )}
-          </div>
+          {estimated !== null && rate !== null && (
+            <div>
+              <dt>估算花费</dt>
+              <dd className="num">{money(estimated, currency)}</dd>
+              <dd className="fig-note">
+                {money(rate, currency)} / GPU 小时{basis && `，${basis}`}
+              </dd>
+            </div>
+          )}
         </dl>
       </div>
       <LatestGame ov={ov} demo={demo} />
@@ -184,7 +173,7 @@ function Headline({ summary }: { summary: StrengthSummary }) {
     return (
       <div className="run-strength">
         <p className="run-nostrength">还没有评测结果</p>
-        <p className="run-vs">第一个里程碑完成并评测后，这里会显示对外部对手的胜率。</p>
+        <p className="run-vs">第一个里程碑评测完成后，这里会显示评测胜率。</p>
       </div>
     );
   return (
@@ -253,7 +242,7 @@ function Runs({ ov, demo }: { ov: Overview; demo: boolean }) {
       <div className="empty">
         <h3>还没有训练线</h3>
         <p>
-          管理员发布第一条训练线后，这里会出现它的棋力、进度和公告。想先看看页面长什么样，可以打开示例预览，里面全部是编造的演示数据。
+          管理员发布第一条训练线后，这里会显示它的棋力、进度和公告。如果想先体验页面效果，可以打开示例实况预览（里面全是编造的演示数据）。
         </p>
         <p className="btn-row">
           <DemoToggle className="btn primary" on="打开示例实况预览" off="退出示例预览" />
@@ -302,27 +291,27 @@ function Runs({ ov, demo }: { ov: Overview; demo: boolean }) {
 // ---------------------------------------------------------------- 读数说明
 
 const GUIDE = [
-  ["胜率", "对一个固定对手的得分率，和棋算半盘。对手是谁、每步算多少，都写在旁边。"],
+  ["胜率", "对固定对手的得分率，和棋算半盘。对手是谁、每步算多少，都标在旁边。"],
   [
     "Elo ± 误差",
-    "把胜率换算成分差：+100 大约是 64% 胜率。± 是约 95% 的误差范围，两个数的范围重叠，就不能说谁更强。",
+    "把胜率换算成分差，+100 约等于 64% 胜率。± 表示约 95% 的误差范围，两个区间重叠时，无法判断谁更强。",
   ],
-  ["每步节点数", "每下一手棋之前，引擎往后推算多少个局面。算得越多越强，所以对手的强弱要连同这个数一起看。"],
-  ["最新权重", "刚训练出来的网络。它可能还没评测，也可能比上一个弱。"],
+  ["每步节点数", "每走一步棋之前，引擎向前推算的局面数。算得越多越强，看对手强弱时要结合这个数字。"],
+  ["最新权重", "刚训练出来的权重，可能还没评测，也可能比上一版弱。"],
   [
-    "最强可信评级",
-    `先剔除少于 ${MIN_GAMES} 盘或误差太大的，再比误差下限，取最高的一个。刚上传、碰巧赢几盘的不会被算成最强。`,
+    "最强可信权重",
+    `先剔除对局少于 ${MIN_GAMES} 盘或误差过大的评测，再按误差下限取最高的一个。刚上传、碰巧赢几盘的不会被算作最强。`,
   ],
   [
     "训练损失",
-    "网络在自己的训练数据上的误差。它下降只说明训练在正常进行，不等于棋力变强，所以放在档案页的后半部分。",
+    "模型在训练数据上的误差。它下降只说明训练在正常进行，不代表棋力变强，详情见训练线档案页。",
   ],
 ];
 
 export function Home() {
   useTitle("实况");
   const { overview: ov, demo, error } = useOverview();
-  if (!ov) return <p className="quiet loading">{error ? `读不到数据：${error.message}` : "正在读取实况…"}</p>;
+  if (!ov) return <p className="quiet loading">{error ? `数据加载失败：${error.message}` : "正在加载实况…"}</p>;
   return (
     <>
       <Hero ov={ov} demo={demo} />
@@ -333,16 +322,14 @@ export function Home() {
       <Section id="notices" title="公告">
         {ov.notices.length ? (
           <>
-            <p className="sec-note">
-              重启、抢占、换开局库、改超参，都用大白话写在这里，只增不改。时间为北京时间。
-            </p>
+            <p className="sec-note">时间为北京时间。</p>
             <NoticeList notices={ov.notices.slice(0, 8)} />
           </>
         ) : (
-          <p className="quiet">还没有公告。训练中断、参数改动和数据问题发生时，管理员会写在这里。</p>
+          <p className="quiet">暂无公告。训练中断、参数调整或数据异常时，管理员会在这里说明。</p>
         )}
       </Section>
-      <Section id="guide" title="读数说明">
+      <Section id="guide" title="指标说明">
         <dl className="guide">
           {GUIDE.map(([k, v]) => (
             <div key={k}>

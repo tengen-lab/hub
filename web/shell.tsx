@@ -27,7 +27,7 @@ function Freshness() {
     : isError
       ? "连接中断，正在重试"
       : !auto
-        ? "自动刷新已停"
+        ? "自动刷新已暂停"
         : dataUpdatedAt
           ? `${agoText(new Date(dataUpdatedAt).toISOString(), now)}更新`
           : "正在连接";
@@ -40,7 +40,7 @@ function Freshness() {
       type="button"
       className={demo ? "poll demo" : isError ? "poll bad" : "poll"}
       aria-pressed={auto}
-      title="点击开关每 5 秒自动刷新"
+      title="点击开启或暂停每 5 秒自动刷新"
       onClick={toggle}
     >
       {text}
@@ -114,14 +114,14 @@ function DemoBar() {
   return (
     <div className="demo-bar" role="status">
       <p>
-        <strong>示例实况预览（非真实运行）</strong>
+        <strong>示例实况预览</strong>
         <span>
           {here
-            ? "本页所有数字、公告和棋谱都是编造的演示数据，不是真实运行。"
-            : "示例预览已打开，但本页连接的是真实服务，操作会真的生效。"}
+            ? "本页的数字、公告和棋谱都是编造的演示数据，不是真实运行。"
+            : "当前处于示例预览模式，但本页连接的是真实服务，所有操作都会实际生效。"}
         </span>
       </p>
-      <DemoToggle className="btn small" off="退出预览" />
+      <DemoToggle className="btn small" off="退出示例预览" />
     </div>
   );
 }
@@ -179,20 +179,17 @@ export function Shell() {
         <Outlet />
       </main>
       <footer className="foot">
-        <p>规则从零开始，强引擎只当尺子。数字带误差，事故写公告，记录只增不改。</p>
-        <div className="foot-tools">
-          <Seg
-            label="配色"
-            value={current}
-            options={[
-              ["auto", "跟随系统"],
-              ["light", "宣纸"],
-              ["dark", "砚黑"],
-            ]}
-            onChange={theme.set}
-          />
-          <DemoToggle className="link" off="退出示例预览" />
-        </div>
+        <Seg
+          label="配色"
+          value={current}
+          options={[
+            ["auto", "跟随系统"],
+            ["light", "宣纸"],
+            ["dark", "砚黑"],
+          ]}
+          onChange={theme.set}
+        />
+        <DemoToggle className="link" off="退出示例预览" />
       </footer>
       <Theater />
       <div className={toast ? "toast on" : "toast"} role="status" aria-live="polite">
@@ -206,7 +203,7 @@ export const NotFound = () => (
   <div className="page-head">
     <h1>没有这个页面</h1>
     <p>
-      链接可能有误，<Link to="/">回到实况</Link>。
+      链接可能有误，<Link to="/">返回首页</Link>。
     </p>
   </div>
 );

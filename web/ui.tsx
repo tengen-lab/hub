@@ -132,7 +132,7 @@ export function Command({ text }: { text: string }) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      toast("浏览器不允许自动复制，请手动选中");
+      toast("浏览器不允许自动复制，请手动选中复制");
     }
   };
   return (

@@ -111,7 +111,6 @@ export function Games() {
     <>
       <div className="page-head">
         <h1>棋谱库</h1>
-        <p>每次里程碑评测会留下几盘样局。胜率只说明谁赢得多，它怎么下的要看棋。</p>
       </div>
       {kinds.length > 1 && (
         <div className="controls games-filter">
@@ -130,7 +129,7 @@ export function Games() {
           ))}
         </ul>
       ) : pending ? (
-        <p className="quiet loading">正在收集棋谱…</p>
+        <p className="quiet loading">正在加载棋谱…</p>
       ) : (
         <div className="empty">
           <h3>还没有棋谱</h3>

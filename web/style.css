@@ -411,12 +411,6 @@ main {
   font-weight: 600;
   white-space: nowrap;
 }
-.figs dd.unset {
-  color: var(--ink-3);
-  font-weight: 400;
-  font-size: 18px;
-  line-height: 1.72;
-}
 .figs small {
   font: 400 13px var(--sans);
   color: var(--ink-2);
@@ -441,9 +435,6 @@ main {
   color: var(--ink-3);
   max-width: 19em;
   line-height: 1.55;
-}
-.fig-main .fig-note {
-  max-width: none;
 }
 .plate {
   display: grid;
@@ -1867,6 +1858,10 @@ input[type="radio"] {
 .games-filter {
   margin-top: 22px;
 }
+.page-head + .kifus,
+.page-head + .empty {
+  margin-top: 20px;
+}
 .kifus {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr));
@@ -2123,15 +2118,9 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  gap: 14px 32px;
+  gap: 12px 28px;
   font-size: 13.5px;
   color: var(--ink-2);
-  align-items: center;
-}
-.foot-tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 28px;
   align-items: center;
 }
 .noscript {

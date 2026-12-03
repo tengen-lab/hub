@@ -236,7 +236,7 @@ export function Chart({ id, spec, height = 210 }: { id: string; spec: ChartSpec;
         viewBox={`0 0 ${w} ${height}`}
         tabIndex={0}
         role="img"
-        aria-label={`${spec.label}，左右方向键逐点读数`}
+        aria-label={`${spec.label}，按左右方向键逐点查看`}
         onKeyDown={key}
         onBlur={() => setAt(null)}
       >

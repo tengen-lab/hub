@@ -68,7 +68,7 @@ function usePrefs() {
   return [prefs, update] as const;
 }
 
-const NO_FLOPS = "这条线的驱动没有上报计算量，请改用轮次或累计评估作横轴";
+const NO_FLOPS = "当前驱动未上报计算量，请改用轮次或累计评估作为横轴";
 const missingFlops = (d: RunDetail, p: Prefs) =>
   p.x === "pflops" && d.metrics.length > 0 && !d.metrics.at(-1)!.total_flops;
 
@@ -257,7 +257,7 @@ function Strength({
       <div className="strength-grid">
         <DualStatus run={run} summary={summary} />
         <div className="caveats">
-          <h4>读这些数字之前</h4>
+          <h4>注意事项</h4>
           <ul>
             {caveats(summary.strongest || summary.latest).map((c) => (
               <li key={c}>{c}</li>
@@ -266,11 +266,11 @@ function Strength({
         </div>
       </div>
       <div className="panels two-up">
-        <Panel id="c-win" title="对这个对手的胜率" height={250} spec={win}>
-          横线是五五开。竖线是误差范围，空心点表示对局太少，不作数。方印是最强可信，圆圈是最近一次评测。
+        <Panel id="c-win" title="对阵胜率" height={250} spec={win}>
+          横线表示五五开，竖线为误差范围，空心点表示对局太少或误差过大、暂不参评。方印是最强可信权重，圆圈是最近一次评测。
         </Panel>
         <Panel id="c-elo" title="Elo 分差" height={250} spec={elo}>
-          同一组对局换算成分差，0 表示和对手一样强。涨得越慢，说明离这个对手能量出的上限越近。
+          由同一组胜率换算而来，0 表示与对手实力相当；全胜或全负时只标出可确定的下限或上限。
         </Panel>
       </div>
       <DataTable
@@ -302,7 +302,7 @@ function telemetrySpecs(d: RunDetail, prefs: Prefs) {
   const base = {
     xFmt: ax.tick,
     xInt: prefs.x !== "pflops",
-    empty: missingFlops(d, prefs) ? NO_FLOPS : "学习端完成第一轮后，这里会出现曲线",
+    empty: missingFlops(d, prefs) ? NO_FLOPS : "学习节点完成第 1 轮后，这里会出现曲线",
     notes: d.notices.flatMap((n) => {
       const i = ms.findIndex((m) => m.round === n.round);
       return i < 0 ? [] : [{ x: xs[i], text: n.body.length > 48 ? `${n.body.slice(0, 48)}…` : n.body }];
@@ -428,11 +428,11 @@ function Telemetry({
         />
       </div>
       <p className="sec-note">
-        以下是学习端自己的读数，只说明训练是否正常，不能证明棋力变强。横轴设置同时作用于上面两张棋力曲线；顶部的小三角标出公告发生的轮次。
+        以下是训练过程中的内部指标，只反映训练是否正常，不代表棋力变强。横轴切换对上方棋力曲线同样生效；顶部小三角标出了公告对应的轮次。
       </p>
       <div className="panels two-up">
         <Panel id="c-total" title="总损失" now={last && f3(last.loss_total)} spec={specs.total}>
-          网络在训练数据上的总误差。一般先快后慢地下降；换开局库或改超参后会跳高再回落。
+          模型在训练数据上的总误差。通常先快后慢地下降；更换开局库或调整超参后会先升高再回落。
         </Panel>
         <Panel
           id="c-split"
@@ -454,10 +454,10 @@ function Telemetry({
           }
           spec={specs.split}
         >
-          把总误差拆成“下一手”和“输赢”两部分，看是哪一部分还在学。
+          把总误差拆成“下一手”和“输赢”两部分，看哪一部分还在进步。
           {splitLossIsSynthetic(ms) && (
             <span className="warn-text">
-              注意：这条线的驱动没有分别测量两项，只把总损失固定按 7 : 3 拆开上报，这两条曲线不含新信息。
+              注意：当前驱动未分别统计两项损失，而是把总损失按 7 : 3 固定拆分上报，这两条曲线不反映各自变化。
             </span>
           )}
         </Panel>
@@ -468,7 +468,7 @@ function Telemetry({
           legend={last && `纵轴单位：${minutes ? "分钟" : "秒"}`}
           spec={specs.wall}
         >
-          学习端跑完一轮用的时间。突然变长通常是机器被抢占或数据没送到。
+          学习节点跑完一轮所用的时间。突然变长通常是机器被抢占，或棋谱分片还没送到。
         </Panel>
         <Panel
           id="c-shards"
@@ -476,7 +476,7 @@ function Telemetry({
           now={last && `${last.shards_ingested} 个`}
           spec={specs.shards}
         >
-          每轮用掉几份自对弈棋谱。长期偏低说明对弈节点不够，学习端在等棋谱。
+          每轮吸收的自对弈棋谱分片数。长期偏低说明对弈节点不够，学习节点在等棋谱。
         </Panel>
       </div>
       <DataTable
@@ -508,11 +508,11 @@ function Milestones({ d, demo }: { d: RunDetail; demo: boolean }) {
   const all = d.evals.toReversed();
   if (!all.length)
     return (
-      <p className="quiet">还没有里程碑。每 {d.run.milestone_interval} 轮会存一个检查点并派给评测节点。</p>
+      <p className="quiet">还没有里程碑。每 {d.run.milestone_interval} 轮会保存一次检查点并派发给评测节点。</p>
     );
   return (
     <>
-      <Table head={["里程碑", "状态", "对手 · 胜率 · Elo 分差", "总盘数", "评测人", "完成", "样局回放"]}>
+      <Table head={["里程碑", "状态", "对手 · 胜率 · Elo 分差", "总盘数", "评测人", "完成时间", "样局回放"]}>
         {(showAll ? all : all.slice(0, EVALS_SHOWN)).map((e) => {
           const samples = parseJson<SampleGame[]>(e.sample_games_json, []);
           const games = e.matches.reduce((a, m) => a + m.games, 0);
@@ -531,7 +531,7 @@ function Milestones({ d, demo }: { d: RunDetail; demo: boolean }) {
                   </div>
                 ))}
                 {!e.matches.length && (
-                  <span className="quiet">{e.status === "completed" ? "报告里没有可用的对局" : "—"}</span>
+                  <span className="quiet">{e.status === "completed" ? "评测报告中没有可用的对局" : "—"}</span>
                 )}
               </td>
               <td className="num">{games ? int(games) : "—"}</td>
@@ -601,19 +601,19 @@ function Usage({ d }: { d: RunDetail }) {
             `${int(wasted.reduce((a, b) => a + b.leases, 0))} 次 · ${hours(wasted.reduce((a, b) => a + b.seconds, 0))} 小时`,
           ],
           ["累计评估", `${cnText(r.total_evals)} 次`],
-          ["自对弈", `${cnText(r.total_games)} 盘`],
+          ["自对弈棋局", `${cnText(r.total_games)} 盘`],
           ["训练局面", `${cnText(r.total_rows)} 个`],
           ["累计计算量", `${fmtP(r.total_flops / 1e15)} PFLOPs`],
-          ["每轮评估量", cnText(r.evals_per_round)],
-          ["每轮分片", r.shards_per_round],
+          ["每轮评估次数", cnText(r.evals_per_round)],
+          ["每轮分片数", r.shards_per_round],
           ["允许权重落后", `${r.max_model_lag_rounds} 轮`],
           ["当前权重校验", (r.latest_actor_model_sha256 || "—").slice(0, 12)],
           ["档案编号", r.id],
         ]}
       />
       <p className="sec-note">
-        时长由 Hub 按任务领取到结束计时，包括下载上传，也包括失败和超时的任务。首页的 GPU
-        用时来自节点自己上报，两者口径不同，不必相等。
+        此处时长由 Hub 按任务领取到结束计时，包含下载上传以及失败、超时的任务；首页的 GPU
+        用时则是各节点自行上报的耗时之和，两者统计口径不同，不必相等。
       </p>
       <div className="two">
         <div>
@@ -653,7 +653,7 @@ function Usage({ d }: { d: RunDetail }) {
               ))}
             </ul>
           ) : (
-            <p className="quiet">当前没有节点在做这条线的任务。</p>
+            <p className="quiet">当前没有节点在执行这条线的任务。</p>
           )}
         </div>
       </div>
@@ -664,7 +664,7 @@ function Usage({ d }: { d: RunDetail }) {
 const Q_REASON: Record<string, string> = {
   stale_model_lag: "所用权重太旧",
   stale_on_arrival: "送达时权重已过期",
-  rejected_by_learner: "学习端校验不通过",
+  rejected_by_learner: "学习节点校验未通过",
 };
 
 const Shards = ({ d }: { d: RunDetail }) =>
@@ -693,7 +693,7 @@ const Shards = ({ d }: { d: RunDetail }) =>
       ))}
     </Table>
   ) : (
-    <p className="quiet">还没有节点交来棋谱。</p>
+    <p className="quiet">还没有收到棋谱分片。</p>
   );
 
 // ---------------------------------------------------------------- 页面
@@ -746,7 +746,7 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
       <Section id="strength" title="棋力">
         <Strength d={d} run={run} summary={summary} onPick={setAnchor} prefs={prefs} />
       </Section>
-      <Section id="bench" title="训练遥测">
+      <Section id="bench" title="训练指标">
         <Telemetry d={d} prefs={prefs} setPrefs={setPrefs} />
       </Section>
       <Section id="run-notices" title="公告">
@@ -778,15 +778,15 @@ export function RunPage() {
   const q = useQuery({ ...runQuery(id), enabled: !demo, refetchInterval: poll });
   const d = demo ? demoData().details[id] : q.data;
   if (d) return <Archive key={id} d={d} demo={demo} />;
-  if (!demo && q.isPending) return <p className="quiet loading">正在读取档案…</p>;
+  if (!demo && q.isPending) return <p className="quiet loading">正在加载档案…</p>;
   const missing = demo || (q.error instanceof ApiError && q.error.status === 404);
   return (
     <div className="empty missing">
-      <h3>打不开这条训练线</h3>
-      <p>{missing ? "没有这条训练线，可能链接有误。" : q.error?.message}</p>
+      <h3>{missing ? "找不到这条训练线" : "加载训练线失败"}</h3>
+      <p>{missing ? "这条训练线不存在，可能链接有误。" : q.error?.message}</p>
       <p className="btn-row">
         <Link className="btn" to="/">
-          回到实况
+          返回首页
         </Link>
       </p>
     </div>

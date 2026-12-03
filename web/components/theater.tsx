@@ -174,7 +174,7 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
         </dl>
         {tl.broken && (
           <p className="th-broken">
-            这条记录共 {tl.total} 手，从第 {tl.broken} 手起无法按规则还原，只显示前面能核对的部分。
+            这盘棋共 {tl.total} 手，从第 {tl.broken} 手起无法按规则还原，仅展示前面有效的部分。
           </p>
         )}
         <div className="th-opts">

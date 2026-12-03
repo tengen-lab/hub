@@ -44,13 +44,13 @@ function AuthPanel() {
   return (
     <>
       {meta?.bootstrap_pending && (
-        <p className="note">这个站点还没有任何账号。按默认设置，第一个注册的人会成为管理员。</p>
+        <p className="note">站点目前还没有账号。按当前配置，第一个注册的账号将自动成为管理员。</p>
       )}
       {urlError && (
         <p className="note">
           {urlError === "INVALID_TOKEN"
-            ? "邮箱中的重置或验证链接已失效，请重新发起请求。"
-            : `认证返回错误：${urlError}`}
+            ? "邮件里的验证或重置链接已失效，请重新发送。"
+            : `登录认证失败：${urlError}`}
         </p>
       )}
       {banner && <p className="note">{banner}</p>}
@@ -70,7 +70,7 @@ function AuthPanel() {
         >
           {(pending) => (
             <>
-              <p className="quiet">正在通过邮箱链接重设密码。</p>
+              <p className="quiet">请设置新密码。</p>
               <Field
                 label="新密码"
                 name="password"
@@ -152,7 +152,7 @@ function AuthPanel() {
                 await api("/api/auth/request-password-reset", {
                   body: { email: v.email.trim(), redirectTo: `${location.origin}/connect` },
                 });
-                return "如果该邮箱已注册，重置密码链接已发出，请查收邮件。";
+                return "如果该邮箱已注册，重置密码邮件已发送，请查收。";
               }}
             >
               {(pending) => (
@@ -192,7 +192,7 @@ function AuthPanel() {
                   <Field label="注册邮箱" name="email" type="email" autoComplete="email" required />
                   <p className="btn-row">
                     <button className="btn primary" disabled={pending}>
-                      重新发送验证邮件
+                      重发验证邮件
                     </button>
                     <button type="button" className="btn small" onClick={() => setMode("login")}>
                       返回登录
@@ -256,12 +256,14 @@ function AuthPanel() {
                     </button>
                   </p>
                   <p className="quiet">
-                    {meta?.email_verification_required ? "注册后需先通过邮箱验证。" : ""}
+                    {meta?.email_verification_required ? "注册后需先验证邮箱。" : ""}
                     {reg === "approval"
-                      ? "新账号还需管理员审批后才能接入算力节点。"
+                      ? "新账号需管理员审批通过后才能接入机器。"
                       : reg === "open"
-                        ? "验证通过即可接入机器。"
-                        : "邀请码有效可自动获得节点资格。"}
+                        ? meta?.email_verification_required
+                          ? "验证通过后即可接入机器。"
+                          : "注册后即可接入机器。"
+                        : "使用有效邀请码即可自动启用账号并接入机器。"}
                   </p>
                 </>
               )}
@@ -271,7 +273,7 @@ function AuthPanel() {
       )}
       {meta && meta.providers.length > 0 && (
         <div className="oauth">
-          <p className="quiet">或使用第三方账号{reg === "invite" && "（邀请制下仅限已注册过的账号）"}</p>
+          <p className="quiet">或使用第三方账号登录{reg === "invite" && "（邀请制下仅限已注册账号）"}</p>
           <p className="btn-row">
             {meta.providers.map((p) => (
               <ActionButton key={p} className="btn" run={() => oauth(p)}>
@@ -303,7 +305,7 @@ function AccountPanel({ me }: { me: Me }) {
       </div>
       {u.approval_status !== "approved" && (
         <div className="note">
-          <p>账号还没有启用，暂时不能授权机器或创建 API Key。可以等管理员通过，也可以用邀请码立即启用。</p>
+          <p>账号尚未启用，暂时不能授权机器或创建 API Key。可以等待管理员审批，也可以输入邀请码立即启用。</p>
           <Form
             name="redeem"
             className="form row"
@@ -325,7 +327,7 @@ function AccountPanel({ me }: { me: Me }) {
       <Facts
         items={[
           ["身份", u.role === "admin" ? "管理员" : "贡献者"],
-          ["可做的任务", u.allowed_roles.map((r) => ROLE[r]).join("、") || "暂无"],
+          ["可用角色", u.allowed_roles.map((r) => ROLE[r]).join("、") || "暂无"],
           ["贡献评估", cnText(u.evals_contributed)],
           ["棋局", cnText(u.games_contributed)],
           ["评测对局", int(u.eval_matches_contributed)],
@@ -348,8 +350,8 @@ function DevicePanel({ me }: { me: Me | null }) {
   if (done)
     return (
       <div className="device done">
-        <h2>已授权</h2>
-        <p>可以关掉这个页面，回终端继续。之后想收回权限，在下面的 API Key 里撤销即可。</p>
+        <h2>授权成功</h2>
+        <p>现在可以关闭此页面，回到终端继续操作。之后如需收回权限，在下方 API Key 列表中撤销即可。</p>
         <p className="btn-row">
           <button type="button" className="btn" onClick={() => setDone(false)}>
             再授权一台
@@ -360,12 +362,12 @@ function DevicePanel({ me }: { me: Me | null }) {
   return (
     <div className={fromUrl ? "device hot" : "device"}>
       <div>
-        <h2>{fromUrl ? "终端正在请求接入" : "授权一台终端"}</h2>
+        <h2>{fromUrl ? "终端正在请求授权" : "授权机器"}</h2>
         {fromUrl ? (
-          <p>请核对授权码和终端里显示的一致。不是你自己发起的，请不要授权。</p>
+          <p>请核对授权码是否与终端中显示的一致。如果不是你本人发起的请求，请勿授权。</p>
         ) : (
           <p>
-            在终端执行 <code>tengen login</code> 后，把它显示的授权码填在这里。
+            在终端执行 <code>tengen login</code> 后，将显示的授权码填在这里。
           </p>
         )}
       </div>
@@ -400,14 +402,14 @@ function DevicePanel({ me }: { me: Me | null }) {
             </button>
             <p className="quiet">
               {!user ? (
-                "请先在下面登录，登录后这里会保留授权码。"
+                "请先在下方登录，登录后授权码会自动保留。"
               ) : ready ? (
                 <>
                   授权后，这台机器会以 <b>{user.name}</b> 的身份领取
                   {user.allowed_roles.map((r) => ROLE[r]).join("、")}任务。
                 </>
               ) : (
-                "账号通过审批后才能授权机器。"
+                "账号启用后才能授权机器。"
               )}
             </p>
           </>
@@ -454,7 +456,7 @@ function Keys({ me }: { me: Me }) {
         )}
       </Form>
       {me.keys.length ? (
-        <Table head={["名称", "开头", "创建", "最近使用", ""]}>
+        <Table head={["名称", "前缀", "创建时间", "最近使用", ""]}>
           {me.keys.map((k) => (
             <tr key={k.id}>
               <td>{k.name || "未命名"}</td>
@@ -466,7 +468,7 @@ function Keys({ me }: { me: Me }) {
               <td className="btns">
                 <ActionButton
                   className="btn small danger"
-                  confirm={`撤销“${k.name ?? ""}”？使用它的机器会立刻断开。`}
+                  confirm={`确定撤销“${k.name || "未命名"}”？使用该 Key 的机器会立刻断开连接。`}
                   run={() => api(`/api/v1/account/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" })}
                 >
                   撤销
@@ -503,7 +505,7 @@ const MyNodes = ({ me }: { me: Me }) =>
       ))}
     </Table>
   ) : (
-    <p className="quiet">还没有接入机器。按下面的步骤执行后，这里几秒内就会出现。</p>
+    <p className="quiet">还没有接入机器。按下面的步骤启动客户端后，机器会在几秒内出现在这里。</p>
   );
 
 // ---------------------------------------------------------------- 上手步骤
@@ -515,30 +517,30 @@ function Steps({ canLearn }: { canLearn: boolean }) {
       <ol className="steps">
         <li>
           <h3>编译客户端</h3>
-          <p>在 engine 仓库里执行，需要 Rust。</p>
+          <p>在 engine 仓库中执行，需要安装 Rust 环境。</p>
           <Command text="cargo build --release -p tengen-worker" />
         </li>
         <li>
           <h3>登录这台机器</h3>
-          <p>终端会显示一个网址和授权码。在浏览器打开，核对后点“授权这台机器”。</p>
+          <p>终端会显示网址和授权码。用浏览器打开链接，核对授权码无误后点击“授权这台机器”。</p>
           <Command text={`./target/release/tengen login --hub ${location.origin}`} />
         </li>
         <li>
           <h3>开始领任务</h3>
-          <p>默认做对弈和评测。按 Ctrl-C 随时可以停，没做完的任务超时后会重新分派。</p>
+          <p>默认执行对弈和评测任务。按 Ctrl-C 可随时停止，未完成的任务超时后会自动重新分配。</p>
           <Command text="./target/release/tengen join --roles actor,evaluator --driver pytorch --device cuda:0" />
           {canLearn ? (
             <>
-              <p>你的账号可以做学习任务：</p>
+              <p>你的账号拥有学习权限，也可以运行学习节点：</p>
               <Command text="./target/release/tengen join --roles learner --driver pytorch --device cuda:0" />
             </>
           ) : (
-            <p className="quiet">学习任务会改动主力权重，只开放给管理员授权的账号。</p>
+            <p className="quiet">学习任务会更新主力权重，仅对管理员授权的账号开放。</p>
           )}
         </li>
         <li>
           <h3>没有显卡，先试流程</h3>
-          <p>用 CPU 随机落子跑一个任务，不产生有用的棋谱，只确认能连通。</p>
+          <p>用 CPU 随机落子试跑一个任务，不产生有效棋谱，只用来确认能正常连通。</p>
           <Command text="./target/release/tengen join --driver rust-rollout --once" />
         </li>
       </ol>
