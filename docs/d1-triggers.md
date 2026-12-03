@@ -1,6 +1,6 @@
 # D1 触发器
 
-Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。定义见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)。
+Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。训练与存储规则见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)，导入交单规则见 [0005 迁移](../migrations/0005_import_existing_training.sql)。
 
 ### 租约、上传和分片
 
