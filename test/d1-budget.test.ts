@@ -37,11 +37,17 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   await lease(ctx,learner,"learner");
   const idle=await m.measure("idle",()=>lease(ctx,learner,"learner"));
   expect(idle.written).toBe(0);
+  expect(idle.read).toBeLessThanOrEqual(26);
   await raw.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01' WHERE id=?").bind(learner.nodeId).run();
   const touch=await m.measure("idle contact",()=>lease(ctx,learner,"learner"));expect(touch.written).toBe(1);
-  const first=(await lease(ctx,actor,"actor"))!;
+  expect(touch.read).toBeLessThanOrEqual(26);
+  const direct = await m.measure("direct dispatch", () => lease(ctx,actor,"actor"));
+  expect(direct.read).toBeLessThanOrEqual(30);
+  expect(direct.written).toBeLessThanOrEqual(4);
+  const first = direct.result!;
   const heartbeat=await m.measure("heartbeat",()=>ctx.request(`/api/v1/tasks/${first.lease_id}/heartbeat`,{key:actor.key,
     body:{node_id:actor.nodeId,evals_done:1,games_done:1,sps:1}}));expect(heartbeat.written).toBeLessThanOrEqual(2);
+  expect(heartbeat.read).toBeLessThanOrEqual(6);
   const rows = Math.ceil(16384 / count);
   async function play(l:string) {
     await upload(ctx,actor,l,"shard","moves");
@@ -51,6 +57,11 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
     expect(r.status).toBe(200);return (await r.json() as any).next.lease;
   }
   const shard=await m.measure("shard (2 control requests)",()=>play(first.lease_id));
+  const replay = await m.measure("replay next", () =>
+    ctx.request(`/api/v1/tasks/${first.lease_id}/complete`, {key:actor.key,body:{node_id:actor.nodeId,report:{kind:"self_play_done"}}}));
+  expect((await replay.result.json() as any).next.lease).toEqual(shard.result);
+  expect(replay.written).toBe(0);
+  expect(replay.read).toBeLessThanOrEqual(10);
   let nextActor = shard.result;
   for(let i=1;i<count;i++) nextActor=await play(nextActor.lease_id);
   const learn=(await lease(ctx,learner,"learner"))!;
@@ -65,7 +76,9 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
     expect((await r.json() as any).next.lease.payload.kind).toBe("learn_round");
   });
   expect.soft(shard.written).toBeLessThanOrEqual(20);
-  expect.soft(trained.written).toBeLessThanOrEqual(35 + 2*(count-2));
+  expect.soft(shard.read).toBeLessThanOrEqual(70);
+  expect.soft(trained.written).toBeLessThanOrEqual(30 + 2*(count-2));
+  expect.soft(trained.read).toBeLessThanOrEqual(127 + 23*(count-2));
 });
 
 it("bounds cold public, admin and hourly reads against 300,000 historical business rows",async()=>{

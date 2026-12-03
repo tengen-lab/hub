@@ -21,11 +21,11 @@ const hasMoreRounds = (run: TrainingRunRow) => run.target_rounds === 0 || run.cu
 const SMOKE_DRIVER = "rust_rollout";
 const SMOKE_ARM = "mini";
 
-export async function sweepExpiredLeases(db: D1Database): Promise<void> {
-  const nowIso = new Date().toISOString();
-  await db.prepare(`UPDATE task_leases SET status='expired',payload_json='{}',completed_at=?
-    WHERE status='leased' AND user_id IN (SELECT user_id FROM user_profiles) AND expires_at<=?`).bind(nowIso,nowIso).run();
+const expireLease = "UPDATE task_leases SET status='expired',payload_json='{}',completed_at=? WHERE status='leased' AND ";
 
+export async function sweepExpiredLeases(db: D1Database): Promise<void> {
+  const now = new Date().toISOString();
+  await db.prepare(expireLease + "user_id IN (SELECT user_id FROM user_profiles) AND expires_at<=?").bind(now,now).run();
 }
 
 export async function registerNode(
@@ -147,13 +147,32 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
-type NodeRow={id:string;status:string;capabilities_json:string;minimum:number};
+export interface LeaseRequest {
+  node_id: string;
+  roles: WorkerRole[];
+  games: string[];
+  run_id?: string | null;
+  driver?: string;
+  live_sessions?: LiveSession[];
+}
+type NodeRow = {
+  id: string;
+  status: string;
+  capabilities_json: string;
+  minimum: number;
+  current_lease_id: string | null;
+  idle_next_json: string | null;
+  current_status: string | null;
+  current_kind: string | null;
+  current_started: string | null;
+};
 async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:WorkerRole[]):Promise<
   {denied:{status:number;body:Record<string,unknown>}} | {node:NodeRow;capabilities:Record<string,unknown>}> {
   const deny=(status:number,error:string,detail:Record<string,unknown>={})=>({denied:{status,body:{error,...detail}}});
   if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
-  const node=await env.DB.prepare(`SELECT id,status,capabilities_json,(SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
-    FROM worker_nodes WHERE id=? AND user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
+  const node=await env.DB.prepare(`SELECT n.id,n.status,n.capabilities_json,n.current_lease_id,n.idle_next_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
+    (SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
+    FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
   if(!node)return deny(404,"unknown_node",{message:"Worker node not found for this account."});
   const capabilities=safeJsonParse(node.capabilities_json);
   if((Number.isSafeInteger(capabilities.client_version)?Number(capabilities.client_version):0)<node.minimum)
@@ -187,30 +206,63 @@ export async function leaseImport(env:Env, identity:Identity, nodeId:string, run
         AND NOT EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id=r.id AND l.role='learner' AND l.status='leased')
         AND (SELECT COUNT(*) FROM task_leases l WHERE l.user_id=p.user_id AND l.status='leased')<${MAX_ACTIVE_LEASES_PER_USER}`)
       .bind(id,runId,nodeId,identity.id,at,end,JSON.stringify(versions(access.capabilities))),
-    db.prepare(`UPDATE worker_nodes SET current_lease_id=?,last_seen_at=?,wait_reason=NULL WHERE id=? AND changes()>0`).bind(id,at,nodeId),
+    db.prepare(`UPDATE worker_nodes SET current_lease_id=CASE WHEN EXISTS(SELECT 1 FROM task_leases l WHERE l.id=current_lease_id
+      AND l.task_kind IS NOT 'import' AND (l.status='leased' OR l.payload_json->'$.next_request' IS NOT NULL)) THEN current_lease_id ELSE ? END,
+      last_seen_at=? WHERE id=? AND changes()>0`).bind(id,at,nodeId),
   ]);
   if(!inserted.meta.changes)return {status:409,body:{error:"import_not_available"}};
   return {status:200,body:{lease:{lease_id:id,run_id:run.id,expires_at:end,heartbeat_interval_sec:HEARTBEAT_INTERVAL_SEC,
     payload:{kind:"import",run:toRunSummary(run),round:run.current_round,config_overrides:safeJsonParse(run.config_overrides_json)}},retry_after_sec:0,reason:null}};
 }
 
+type DispatchPayload = {
+  kind: string;
+  target_evals?: number;
+  shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string }[];
+  verify_models?: { url: string }[];
+  model_download?: { url: string };
+  resume_download?: { url: string } | null;
+  checkpoint_download?: { url: string };
+  report_download?: { url: string; sha256: string; size_bytes: number };
+  session_id?: string | null;
+  upload_resume?: boolean;
+  is_milestone?: boolean;
+};
+
+async function leasedTask(env: Env, origin: string, id: string, run: string, expires: string, issued: string, payload: DispatchPayload) {
+  const downloads = [payload.model_download, payload.resume_download, payload.checkpoint_download, payload.report_download,
+    ...(payload.shards ?? []), ...(payload.verify_models ?? [])];
+  const issuedAt = new Date(issued);
+  await Promise.all(downloads.map(async file => {
+    if (file) file.url = await issueBlobDownloadUrl(env, origin, file.url, issuedAt);
+  }));
+  return { lease: { lease_id: id, run_id: run, expires_at: expires, heartbeat_interval_sec: HEARTBEAT_INTERVAL_SEC, payload },
+    retry_after_sec: 5, reason: null };
+}
+
+async function replayHandoff(env: Env, origin: string, nodeId: string, parent: string) {
+  const row = await env.DB.prepare(
+    `SELECT n.idle_next_json,l.id,l.run_id,l.expires_at,l.leased_at,l.payload_json->'$.reply' AS reply
+     FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id AND l.status='leased' AND l.expires_at>?
+       AND l.payload_json->>'$.parent'=? WHERE n.id=?`
+  ).bind(new Date().toISOString(), parent, nodeId)
+    .first<{ idle_next_json: string | null; id: string | null; run_id: string; expires_at: string; leased_at: string; reply: string | null }>();
+  if (row?.id && row.reply) {
+    const body = await leasedTask(env, origin, row.id, row.run_id, row.expires_at, row.leased_at, JSON.parse(row.reply));
+    return { status: 200, body };
+  }
+  const idle = JSON.parse(row?.idle_next_json ?? "null");
+  if (idle?.parent === parent) return { status: 200, body: idle.body };
+  return { status: 409, body: { error: "handoff_no_longer_current" } };
+}
+
 export async function leaseNextTask(
-  env: Env,
-  origin: string,
-  identity: Identity,
-  body: {
-    node_id: string;
-    roles: WorkerRole[];
-    games: string[];
-    run_id?: string | null;
-    driver?: string;
-    live_sessions?: LiveSession[];
-  },
+  env: Env, origin: string, identity: Identity, body: LeaseRequest,
+  parent: string | null = null, receivedAt = new Date().toISOString(),
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const access=await eligibleNode(env,identity,body.node_id,body.roles);
   if("denied" in access)return access.denied;
   const {node,capabilities}=access;
-  await sweepExpiredLeases(env.DB);
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + CONTACT_TTL_SEC * 1000).toISOString();
@@ -221,26 +273,49 @@ export async function leaseNextTask(
         Number.isSafeInteger(x.round) && typeof x.session_id === "string" && x.session_id.length)) {
     return { status: 400, body: { error: "invalid_live_sessions" } };
   }
+  const previous = node.current_lease_id;
+  if (parent && (previous !== parent || JSON.parse(node.idle_next_json ?? "null")?.parent === parent)) {
+    return replayHandoff(env, origin, node.id, parent);
+  }
+  // A poll already in flight at grant time cannot have abandoned the new lease.
+  if (!parent && node.current_status === "leased" && node.current_kind !== "import" && node.current_started && node.current_started > receivedAt) {
+    return { status: 200, body: { lease: null, retry_after_sec: 1, reason: "waiting_for_work" } };
+  }
+  await sweepExpiredLeases(env.DB);
+  // The account cap already visits its active leases. Its covering index also identifies
+  // any older grants for this node, including ones no longer named by current_lease_id.
+  const busy = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt,json_group_array(id) FILTER (WHERE node_id=?2 AND task_kind IS NOT 'import') AS own
+     FROM task_leases WHERE user_id=?1 AND status='leased'`
+  ).bind(identity.id, node.id).first<{ cnt: number; own: string }>();
+  let activeCount = busy?.cnt ?? 0;
+  if (busy && busy.own !== "[]") {
+    const reclaimed = await env.DB.prepare(expireLease + `task_kind IS NOT 'import' AND id IN (SELECT value FROM json_each(?))
+      AND EXISTS (SELECT 1 FROM worker_nodes WHERE id=? AND current_lease_id IS ?)`)
+      .bind(nowIso, busy.own, node.id, previous).run();
+    activeCount -= reclaimed.meta.changes;
+  }
   const requestInfo = JSON.stringify({ roles: body.roles, games: body.games, run_id: body.run_id ?? null, driver: body.driver ?? "pytorch" });
   const seenBefore = new Date(now.getTime()-SEEN_INTERVAL_SEC*1000).toISOString();
   await env.DB.prepare(
-      `UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE session_node=? AND NOT EXISTS
-       (SELECT 1 FROM json_each(?) j WHERE j.value->>'$.run_id'=training_runs.id AND j.value->>'$.round'=current_round AND
-         j.value->>'$.epoch'=epoch AND j.value->>'$.session_id'=session_id)`,
-    ).bind(node.id, JSON.stringify(locals)).run();
+      `UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE session_node=?1 AND NOT EXISTS
+       (SELECT 1 FROM json_each(?2) j WHERE j.value->>'$.run_id'=training_runs.id AND j.value->>'$.round'=current_round AND
+         j.value->>'$.epoch'=epoch AND j.value->>'$.session_id'=session_id) AND EXISTS (SELECT 1 FROM worker_nodes WHERE id=?1 AND current_lease_id IS ?3)`,
+    ).bind(node.id, JSON.stringify(locals), previous).run();
 
-  const idle = (reason: string) => env.DB.prepare(
-    `UPDATE worker_nodes SET wait_reason=?1,dispatch_json=?2,last_seen_at=CASE WHEN last_seen_at<=?3 THEN ?4 ELSE last_seen_at END
-     WHERE id=?5 AND status<>'quarantined' AND (wait_reason IS NOT ?1 OR dispatch_json IS NOT ?2 OR last_seen_at<=?3)`,
-  ).bind(reason,requestInfo,seenBefore,nowIso,node.id).run();
-  const busy = await env.DB.prepare(
-    `SELECT COUNT(*) AS cnt FROM task_leases WHERE user_id = ? AND status = 'leased'`,
-  )
-    .bind(identity.id)
-    .first<{ cnt: number }>();
-  if ((busy?.cnt ?? 0) >= MAX_ACTIVE_LEASES_PER_USER) {
-    await idle("too_many_active_leases");
-    return { status: 200, body: { lease: null, retry_after_sec: 30, reason: "too_many_active_leases" } };
+  const idle = async (reason: string, retry: number) => {
+    const answer = { lease: null, retry_after_sec: retry, reason };
+    const receipt = parent ? JSON.stringify({ parent, body: answer }) : null;
+    const result = await env.DB.prepare(`UPDATE worker_nodes SET wait_reason=?1,dispatch_json=?2,last_seen_at=CASE WHEN last_seen_at<=?3 THEN ?4 ELSE last_seen_at END,
+       idle_next_json=COALESCE(?7,idle_next_json)
+       WHERE id=?5 AND current_lease_id IS ?6 AND status<>'quarantined' AND (?8 IS NULL OR idle_next_json->>'$.parent' IS NOT ?8)
+         AND (wait_reason IS NOT ?1 OR dispatch_json IS NOT ?2 OR last_seen_at<=?3 OR ?7 IS NOT NULL)`)
+       .bind(reason, requestInfo, seenBefore, nowIso, node.id, previous, receipt, parent).run();
+    if (parent && !result.meta.changes) return replayHandoff(env, origin, node.id, parent);
+    return { status: 200, body: answer };
+  };
+  if (activeCount >= MAX_ACTIVE_LEASES_PER_USER) {
+    return idle("too_many_active_leases", 30);
   }
 
   const { results: runs } = await env.DB.prepare(
@@ -283,24 +358,17 @@ export async function leaseNextTask(
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const files = new Set<string>();
-    const download = (key: string) => {
+    const reference = (key: string) => {
       files.add(key);
-      return issueBlobDownloadUrl(env, origin, key);
+      return key;
     };
-    const grant = async (payload: {
-      kind: string;
-      target_evals?: number;
-      shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number }[];
-      session_id?: string | null;
-      upload_resume?: boolean;
-      is_milestone?: boolean;
-      report_download?: { sha256: string; size_bytes: number };
-    }, role: WorkerRole, modelRound: number | null,
+    const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
       milestone: number | null, evalId: number | null = null) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
       const stored = {
+        ...(parent ? { parent, reply: payload } : {}),
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? estimatedRows : undefined,
         shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
         session_id: payload.session_id, upload_resume: payload.upload_resume, is_milestone: payload.is_milestone,
@@ -310,9 +378,11 @@ export async function leaseNextTask(
       const stmts = [db.prepare(
         `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
             payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver,task_kind,wait_reason,versions_json)
-         SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10, ?12, n.wait_reason, ?17
+         SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+           strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?7, ?13, ?10, ?12, n.wait_reason, ?17
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
-         WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
+         WHERE n.current_lease_id IS ?18 AND (?19 IS NULL OR n.idle_next_json->>'$.parent' IS NOT ?19)
+           AND r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
            AND p.verification_reason IS NULL
            AND NOT EXISTS (SELECT 1 FROM json_each(?5, '$.files') f LEFT JOIN uploads u ON u.id=f.value
              WHERE u.id IS NULL OR u.status<>'committed' OR u.deleting=1)
@@ -330,10 +400,10 @@ export async function leaseNextTask(
              SELECT 1 FROM json_each(?5,'$.shards') j LEFT JOIN selfplay_shards s ON s.id=j.value->>'$.shard_id'
              WHERE s.id IS NULL OR s.status<>'pending') AND NOT EXISTS
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
-               AND json_extract(l.payload_json, '$.kind') = 'learn_round')))`,
+               AND json_extract(l.payload_json, '$.kind') = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities))), db.prepare(
-        `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent), db.prepare(
+        `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
       if (evalState) {
@@ -343,9 +413,10 @@ export async function leaseNextTask(
            WHERE id = ?4 AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?5)`,
         ).bind(kind === "verify_eval" ? "verifying" : "running", node.id, identity.id, evalId, leaseId));
       }
-      const [result] = await db.batch(stmts);
-      return result.meta.changes ? { status: 200, body: { lease: { lease_id: leaseId, run_id: run.id,
-        expires_at: expiresIso, heartbeat_interval_sec: HEARTBEAT_INTERVAL_SEC, payload }, retry_after_sec: 5, reason: null } } : null;
+      const [result] = await db.batch<{ leased_at: string }>(stmts);
+      const granted = result.results[0];
+      if (!granted) return null;
+      return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, expiresIso, granted.leased_at, payload) };
     };
 
     if (phase === "verify" || phase === "evaluate") {
@@ -388,9 +459,9 @@ export async function leaseNextTask(
       if (!e) continue;
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
-        checkpoint_download: { url: await download(e.checkpoint_key), sha256: e.checkpoint_sha256,
+        checkpoint_download: { url: reference(e.checkpoint_key), sha256: e.checkpoint_sha256,
           size_bytes: e.checkpoint_size, filename: `model_r${e.milestone}.pt` },
-        ...(verify ? { report_download: { url: await download(e.report_key),
+        ...(verify ? { report_download: { url: reference(e.report_key),
           size_bytes: e.report_size, sha256: e.report_sha256, filename: "report.json" } }
           : {}),
         config_overrides: overrides,
@@ -473,25 +544,23 @@ export async function leaseNextTask(
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
 
-          const shardInputs = await Promise.all(
-            selectedShards.map(async (sh) => ({
-              shard_id: sh.id,
-              url: await download(sh.object_key),
-              sha256: sh.sha256,
-              size_bytes: sh.size_bytes,
-              model_round: sh.model_round,
-              node_id: sh.node_id,
-              producer_epoch: sh.producer_epoch,
-              model_rounds: JSON.parse(sh.model_rounds) as number[],
-              target_evals: sh.target_evals,
-              check_level: sh.check_level,
-              actor_id: sh.node_id ?? "unknown_actor",
-              evals_spent: sh.evals_spent,
-              games_count: sh.games_count,
-              rows_count: sh.rows_count,
-              signature_json: sh.signature_json,
-            })),
-          );
+          const shardInputs = selectedShards.map((sh) => ({
+            shard_id: sh.id,
+            url: reference(sh.object_key),
+            sha256: sh.sha256,
+            size_bytes: sh.size_bytes,
+            model_round: sh.model_round,
+            node_id: sh.node_id,
+            producer_epoch: sh.producer_epoch,
+            model_rounds: JSON.parse(sh.model_rounds) as number[],
+            target_evals: sh.target_evals,
+            check_level: sh.check_level,
+            actor_id: sh.node_id ?? "unknown_actor",
+            evals_spent: sh.evals_spent,
+            games_count: sh.games_count,
+            rows_count: sh.rows_count,
+            signature_json: sh.signature_json,
+          }));
 
           const rounds = [...new Set(shardInputs.flatMap((s) => s.model_rounds))];
           const { results: models } = await env.DB.prepare(
@@ -506,15 +575,15 @@ export async function leaseNextTask(
             from_round: run.current_round,
             target_round: targetRound,
             shards: shardInputs,
-            verify_models: await Promise.all(models.map(async (m) => ({
+            verify_models: models.map((m) => ({
               round: m.round, sha256: m.sha256, size_bytes: m.size_bytes, filename: `model_r${m.round}.pt`,
-              url: await download(m.object_key),
-            }))),
+              url: reference(m.object_key),
+            })),
             session_id: hasLocal ? run.session_id : null,
             upload_resume: isMilestone || targetRound === 1 || targetRound % 16 === 0,
             resume_download: !hasLocal && run.latest_resume_key
               ? {
-                  url: await download(run.latest_resume_key),
+                  url: reference(run.latest_resume_key),
                   sha256: run.latest_resume_sha256,
                   size_bytes: run.latest_resume_size,
                   filename: `round_${run.current_round}_resume.pt`,
@@ -543,7 +612,7 @@ export async function leaseNextTask(
           model_round: run.current_round,
           target_evals: targetEvals,
           model_download: {
-            url: await download(run.latest_actor_model_key),
+            url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
             size_bytes: run.latest_actor_model_size,
             filename: `model_r${run.current_round}.pt`,
@@ -560,16 +629,7 @@ export async function leaseNextTask(
   const playable = candidates.filter((c) => c.run.status === "active" && c.run.latest_actor_model_key && hasMoreRounds(c.run));
   const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending_rows + supply.in_flight_rows >= supply.limit_rows);
   const reason = enough ? "enough_workers" : runs.length ? "waiting_for_work" : "no_active_runs";
-  await idle(reason);
-
-  return {
-    status: 200,
-    body: {
-      lease: null,
-      retry_after_sec: retryDelay(Math.min(waitingEta,...playable.map((c)=>c.nextSlot))),
-      reason,
-    },
-  };
+  return idle(reason, retryDelay(Math.min(waitingEta, ...playable.map(c => c.nextSlot))));
 }
 
 export async function heartbeatLease(
@@ -629,12 +689,18 @@ async function unavailableArtifact(db: D1Database, leaseId: string, error: Recor
 }
 
 async function finishLease(db: D1Database, leaseId: string, now: string, effects: D1PreparedStatement[],
-  response: Record<string, unknown>, timings: string | null, selfCheck: number | null, error?: string) {
+  response: Record<string, unknown>, timings: string | null, selfCheck: number | null, next?: LeaseRequest | null, error?: string) {
+  // A retry may arrive after completion commits but before its requested next task is dispatched.
+  const receipt = next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
+    driver: next.driver, run_id: next.run_id, live_sessions: next.live_sessions } } : {};
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([
-      db.prepare("UPDATE task_leases SET status = ?, payload_json='{}', completed_at = ?, error_text = ?, timings_json=?,self_check_sec=? WHERE id = ?")
-        .bind(error === undefined ? "completed" : "failed", now, error ?? null,timings,selfCheck, leaseId),
+      db.prepare("UPDATE task_leases SET status = ?, payload_json=?, completed_at = ?, error_text = ?, timings_json=?,self_check_sec=? WHERE id = ?")
+        .bind(error === undefined ? "completed" : "failed", JSON.stringify(receipt), now, error ?? null,timings,selfCheck, leaseId),
+      // Older workers could leave multiple live leases. The task actually completed owns this handoff.
+      ...(next ? [db.prepare("UPDATE worker_nodes SET current_lease_id=?1 WHERE id=?2 AND current_lease_id IS NOT ?1")
+        .bind(leaseId, next.node_id)] : []),
       ...effects,
     ]);
   } catch (err) {
@@ -655,7 +721,7 @@ export async function completeLease(
   env: Env,
   identity: Identity,
   leaseId: string,
-  body: { node_id: string; report: Record<string, unknown>; timings?:unknown },
+  body: { node_id: string; report: Record<string, unknown>; timings?: unknown; next?: LeaseRequest | null },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const lease = await env.DB.prepare(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
@@ -709,7 +775,7 @@ export async function completeLease(
       latest_actor_model_size=?,latest_resume_key=?,latest_resume_sha256=?,latest_resume_size=?,latest_resume_round=?,
       session_id=NULL,session_node=NULL,sample_credit=0,worker_driver='pytorch',updated_at=? WHERE id=?`).bind(
         actor.object_key,actor.sha256,actor.size_bytes,resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,nowIso,run.id),
-      auditStatement(db,identity,"run.import.complete","training_run",run.id,{round:lease.model_round})],{ok:true},timingsJson,selfCheck);
+      auditStatement(db,identity,"run.import.complete","training_run",run.id,{round:lease.model_round})],{ok:true},timingsJson,selfCheck,body.next);
   }
 
   if (kind === "self_play_done" && lease.role === "actor") {
@@ -764,7 +830,7 @@ export async function completeLease(
 
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?")
         .bind(wallSec, nowIso, identity.id),
-    ], { ok: true },timingsJson,selfCheck);
+    ], { ok: true },timingsJson,selfCheck,body.next);
     if (completion.status !== 200) return completion;
     const state = await db.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(shardId).first<string>("status");
     return { status: 200, body: { ok: true, quarantined_shards: state === "quarantined" ? [shardId] : [] } };
@@ -847,7 +913,7 @@ export async function completeLease(
              wall_sec = 0, rejections = rejections + 1, last_rejected_node = ?, rejection_reason = ?,verify_telemetry=CASE WHEN ? THEN ? ELSE verify_telemetry END WHERE id = ?`,
         ).bind(submission.node_id, invalid,Number(verify),taskJson,evalId));
     }
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] },timingsJson,selfCheck);
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] },timingsJson,selfCheck,body.next);
   }
 
   if (kind === "learn_done" && payload.kind === "learn_round") {
@@ -975,7 +1041,7 @@ export async function completeLease(
       AND round=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
     if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
       AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) },timingsJson,selfCheck);
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) },timingsJson,selfCheck,body.next);
   }
 
   return { status: 400, body: { error: `Mismatched completion kind=${kind} for role=${lease.role}` } };
@@ -1004,5 +1070,5 @@ export async function failLease(
 
   const nowIso = new Date().toISOString();
   const timings=cleanTimings(body.timings);
-  return finishLease(env.DB, lease.id, nowIso, [], { ok: true },timings?JSON.stringify(timings):null,null, diagnostic(String(body.error ?? "")));
+  return finishLease(env.DB, lease.id, nowIso, [], { ok: true },timings?JSON.stringify(timings):null,null,null, diagnostic(String(body.error ?? "")));
 }

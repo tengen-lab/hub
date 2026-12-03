@@ -57,12 +57,17 @@ it("replays completion without a second grant and never renews an expired lease"
   const submit=()=>ctx.request(`/api/v1/tasks/${l.lease_id}/complete`,{key:learner.key,body});
   const r=await Promise.all([submit(),submit()]); expect(r.every(x=>x.ok)).toBe(true);
   const outputs=await Promise.all(r.map(x=>x.json() as Promise<any>));
-  expect(outputs.filter(x=>x.next===null)).toHaveLength(1);
-  const next=outputs.find(x=>x.next)?.next.lease;
+  expect(outputs[1].next).toEqual(outputs[0].next);
+  expect(await (await submit()).json()).toMatchObject({ ok:true, next:outputs[0].next });
+  const next=outputs[0].next.lease;
+  expect(await ctx.env.DB.prepare("SELECT id FROM task_leases WHERE status='leased'").all()).toMatchObject({results:[{id:next.lease_id}]});
+  const stored=await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?").bind(next.lease_id).first<string>("payload_json");
+  expect(stored).not.toMatch(/https?:|sig=|X-Amz-/i);
   expect(next.payload.kind).toBe("self_play_batch");
   await ctx.env.DB.prepare("UPDATE task_leases SET expires_at='2000-01-01' WHERE id=?").bind(next.lease_id).run();
   const hb=await ctx.request(`/api/v1/tasks/${next.lease_id}/heartbeat`,{key:learner.key,body:{node_id:learner.nodeId,evals_done:1,games_done:1,sps:1}});
   expect(await hb.json()).toMatchObject({cancel:true,ok:false});
+  expect(await (await submit()).json()).toEqual({ok:true,next:null});
 });
 
 it("checks stored key state immediately and only refreshes key usage after one hour",async()=>{

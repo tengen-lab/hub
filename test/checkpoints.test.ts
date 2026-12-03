@@ -81,7 +81,7 @@ describe("resident learning and artifact retention", () => {
     expect(await lease(ctx, peer, "learner")).toBeNull();
     const outstanding = (await lease(ctx, actor, "actor"))!;
     await upload(ctx, actor, outstanding.lease_id, "shard", "old epoch");
-    await playShard(ctx, actor);
+    await playShard(ctx, await node("other-actor", ["actor"]));
     const staleLearn = (await lease(ctx, learner, "learner"))!;
     await prepareRound(ctx, learner, staleLearn);
     await sweepArtifacts(ctx.env, Date.now() + 8 * day);

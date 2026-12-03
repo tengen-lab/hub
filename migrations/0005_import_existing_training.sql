@@ -14,3 +14,9 @@ WHEN OLD.task_kind='import' AND NEW.status='completed' AND NOT EXISTS (
 BEGIN
   SELECT RAISE(ABORT,'import_not_available');
 END;
+
+ALTER TABLE worker_nodes ADD COLUMN idle_next_json TEXT;
+
+-- Include node and task kind in the existing active-account scan without adding an index write per grant.
+DROP INDEX task_leases_user_active;
+CREATE INDEX task_leases_user_active ON task_leases(user_id,expires_at,node_id,task_kind) WHERE status='leased';

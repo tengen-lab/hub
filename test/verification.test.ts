@@ -199,6 +199,32 @@ async function submitReport(ctx: Ctx, n: TestNode, json: string) {
 }
 
 describe("evaluation verification", () => {
+  it("returns orphan evaluations and verifications to their original queues", async () => {
+    const { ctx, learner, node, admin } = await setup({ target_rounds:1 });
+    const evaluator = await node("engine", ["evaluator"], ["katago"]);
+    await ctx.request("/api/v1/admin/settings", {cookie:admin.cookie, method:"PATCH", body:{spot_check_prob:1}});
+    await learnRound(ctx, learner);
+    const state = () => ctx.env.DB.prepare("SELECT status,node_id,report_key FROM eval_results").first();
+    const old = (await lease(ctx, evaluator, "evaluator"))!;
+    expect(await state()).toMatchObject({status:"running", node_id:evaluator.nodeId});
+    expect(await lease(ctx, evaluator, "actor")).toBeNull();
+    expect(await state()).toEqual({status:"pending", node_id:null, report_key:null});
+    expect(await ctx.env.DB.prepare("SELECT status,current_role FROM node_presence WHERE id=?").bind(evaluator.nodeId).first())
+      .toEqual({status:"idle",current_role:null});
+    const replacement = await submitReport(ctx, evaluator, JSON.stringify(report()));
+    expect(replacement.lease_id).not.toBe(old.lease_id);
+    const pending = await state();
+    expect(pending).toMatchObject({status:"awaiting_verification", node_id:evaluator.nodeId, report_key:expect.any(String)});
+    const lost = (await lease(ctx, learner, "learner"))!;
+    expect(lost.payload.kind).toBe("verify_eval");
+    expect(await lease(ctx, learner, "actor")).toBeNull();
+    expect(await state()).toEqual(pending);
+    expect((await verify(ctx, learner, lost)).status).toBe(409);
+    const current = (await lease(ctx, learner, "learner"))!;
+    expect((await verify(ctx, learner, current)).ok).toBe(true);
+    expect(await state()).toMatchObject({status:"completed"});
+  });
+
   it("keeps results private through failed, expired and concurrent verify leases on a completed run", async () => {
     const { ctx, run, learner, node, admin } = await setup({ target_rounds: 1 });
     const evaluator = await node("engine", ["evaluator"], ["katago"]);

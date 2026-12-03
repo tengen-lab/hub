@@ -54,12 +54,12 @@ async function presignR2S3Url(
   expiresSec: number,
   /** 一起签名的请求头：客户端发的不一样，R2 直接拒收 */
   signed: Record<string, string> = {},
+  now = new Date(),
 ): Promise<string> {
   const endpoint = new URL(env.R2_S3_ENDPOINT!);
   const bucket = env.R2_BUCKET_NAME || "tengen-hub-artifacts";
   const accessKey = env.R2_ACCESS_KEY_ID!;
   const secretKey = env.R2_SECRET_ACCESS_KEY!;
-  const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const dateStamp = amzDate.slice(0, 8);
   const region = "auto";
@@ -123,9 +123,10 @@ async function signBlob(env: Env, parts: (string | number)[]): Promise<string> {
   return toHex(await hmacSha256Raw(new TextEncoder().encode(env.BETTER_AUTH_SECRET), parts.join(":")));
 }
 
-export async function issueBlobDownloadUrl(env: Env, origin: string, objectKey: string): Promise<string> {
-  if (hasDirectR2Presign(env)) return presignR2S3Url(env, "GET", objectKey, DOWNLOAD_TTL_SEC);
-  const exp = Math.floor(Date.now() / 1000) + DOWNLOAD_TTL_SEC;
+export async function issueBlobDownloadUrl(env: Env, origin: string, objectKey: string, issued = new Date()): Promise<string> {
+  const now = Date.now() - issued.getTime() >= DOWNLOAD_TTL_SEC * 1000 ? new Date() : issued;
+  if (hasDirectR2Presign(env)) return presignR2S3Url(env, "GET", objectKey, DOWNLOAD_TTL_SEC, {}, now);
+  const exp = Math.floor(now.getTime() / 1000) + DOWNLOAD_TTL_SEC;
   const sig = await signBlob(env, ["get", objectKey, exp]);
   return `${origin}/api/v1/blobs/${encodePathSegments(objectKey)}?op=get&exp=${exp}&sig=${sig}`;
 }

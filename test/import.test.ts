@@ -200,6 +200,25 @@ it("restricts import to the creator's learner key and supports fail, expiry and 
   });
 });
 
+it.each(["import first", "join first"])("preserves independent import work on a polling node (%s)", async (order) => {
+  const { ctx, learner, claim, finish } = await fixture();
+  const takeImport = async () => ((await (await claim()).json()) as any).lease;
+  const takeJoin = () => lease(ctx, learner, "learner");
+  const first = order === "import first" ? await takeImport() : await takeJoin();
+  const second = order === "import first" ? await takeJoin() : await takeImport();
+  const [imp, lost] = order === "import first" ? [first, second] : [second, first];
+  const current = (await takeJoin())!;
+  expect(current.lease_id).not.toBe(lost.lease_id);
+  const active = await ctx.env.DB.prepare("SELECT id FROM task_leases WHERE node_id=? AND status='leased'").bind(learner.nodeId).all();
+  expect(active.results.map(row => row.id).sort()).toEqual([imp.lease_id, current.lease_id].sort());
+  expect(await ctx.env.DB.prepare("SELECT current_lease_id FROM node_presence WHERE id=?").bind(learner.nodeId).first("current_lease_id")).toBe(current.lease_id);
+  await upload(ctx, learner, imp.lease_id, "actor_model", "imported weights");
+  await upload(ctx, learner, imp.lease_id, "resume", "imported resume");
+  expect((await finish(imp.lease_id)).ok).toBe(true);
+  await prepareRound(ctx, learner, current);
+  expect((await complete(ctx, learner, current.lease_id, learnReport(current))).ok).toBe(true);
+});
+
 it("publishes both files once, stays paused, and recovers imported totals after the resident session is lost", async () => {
   const { ctx, admin, learner, actor, claim, patch, get, finish, importRun } =
     await fixture();

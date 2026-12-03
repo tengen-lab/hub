@@ -102,14 +102,15 @@ it("collects covered shards and deleted uploads while preserving totals, quota, 
 });
 
 it("protects the exact model held by a live task after its round has aged out", async () => {
-  const { ctx, actor, learner, admin } = await setup({ max_model_lag_rounds: 1, milestone_interval: 3 });
+  const { ctx, actor, learner, admin, node } = await setup({ max_model_lag_rounds: 1, milestone_interval: 3 });
   await learnRound(ctx, learner);
   await playShard(ctx, actor);
   await learnRound(ctx, learner);
   const held = (await lease(ctx, actor, "actor"))!;
   const id = decodeURIComponent(new URL(held.payload.model_download.url).pathname.replace("/api/v1/blobs/", ""));
+  const peer = await node("other-actor", ["actor"]);
   for (let round = 3; round <= 4; round++) {
-    await playShard(ctx, actor);
+    await playShard(ctx, peer);
     await learnRound(ctx, learner);
   }
   const preview = async () => (await (await ctx.request("/api/v1/admin/storage/cleanup", {

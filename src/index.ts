@@ -35,13 +35,13 @@ import {
 } from "./auth";
 import { getDashboardOverview, getRunDetail } from "./dashboard";
 import { GAME_CATALOG } from "./games";
-import { completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases } from "./scheduler";
+import { completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import type { ApprovalStatus, Env, WorkerRole } from "./types";
 import { requestUpload, sweepArtifacts, pruneTrainingHistory } from "./uploads";
 
-type HubEnv = { Bindings: Env; Variables: { auth: Auth; identity: Identity } };
+type HubEnv = { Bindings: Env; Variables: { auth: Auth; identity: Identity; leaseReceivedAt: string } };
 
 async function readJson<T = Record<string, unknown>>(request: Request): Promise<T | null> {
   try {
@@ -134,6 +134,11 @@ app.get("/api/v1/runs/:id{.*}", async (c) => {
 });
 
 // ---------------------------------------------------------------- 以下都要登录（浏览器会话或 tengen_ API Key）
+
+app.use("/api/v1/tasks/lease", async (c, next) => {
+  c.set("leaseReceivedAt", new Date().toISOString());
+  await next();
+});
 
 app.use("/api/v1/*", async (c, next) => {
   const auth = await createAuth(c.env);
@@ -294,17 +299,10 @@ app.post("/api/v1/tasks/import",async c=>{
 });
 
 app.post("/api/v1/tasks/lease", async (c) => {
-  const body = await readJson<{
-    node_id: string;
-    roles: WorkerRole[];
-    games: string[];
-    run_id?: string | null;
-    driver?: string;
-    live_sessions?: import("./checkpoints").LiveSession[];
-  }>(c.req.raw);
-  if (!body?.node_id || !Array.isArray(body?.roles)) return c.json({ error: "Invalid lease request" }, 400);
+  const body = await readJson<LeaseRequest>(c.req.raw);
+  if (!body?.node_id || !Array.isArray(body.roles) || !Array.isArray(body.games)) return c.json({ error: "Invalid lease request" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;
-  const res = await leaseNextTask(c.env, origin, c.get("identity"), body);
+  const res = await leaseNextTask(c.env, origin, c.get("identity"), body, null, c.get("leaseReceivedAt"));
   const lease=res.body.lease as {lease_id?:string}|null;
   identify(body.node_id,lease?.lease_id);
   if(res.status===200 && lease===null) requestLog.getStore()!.quiet=true;
@@ -331,7 +329,7 @@ app.post("/api/v1/tasks/:id/uploads", async (c) =>
 );
 
 app.post("/api/v1/tasks/:id/complete", async (c) => {
-  const body = await readJson<{ node_id: string; report: Record<string, unknown>; next?: Parameters<typeof leaseNextTask>[3] | null }>(c.req.raw);
+  const body = await readJson<{ node_id: string; report: Record<string, unknown>; next?: LeaseRequest | null }>(c.req.raw);
   if (!body?.node_id || !body?.report) return c.json({ error: "node_id and report required" }, 400);
   if(body.report.kind==="import_done" && body.next!=null)return c.json({error:"import_next_must_be_null"},400);
   if (body.next && (body.next.node_id !== body.node_id || !Array.isArray(body.next.roles) || !Array.isArray(body.next.games))) {
@@ -339,18 +337,19 @@ app.post("/api/v1/tasks/:id/complete", async (c) => {
   }
   const identity = c.get("identity");
   const res = await completeLease(c.env, identity, c.req.param("id"), body);
-  if (res.status === 409 && res.body.error === "lease_not_active_completed") return c.json({ ok: true, next: null });
+  let requested = body.next;
   if (res.status !== 200) {
-    const done=await c.env.DB.prepare("SELECT 1 FROM task_leases WHERE id=? AND node_id=? AND user_id=? AND status='completed'")
-      .bind(c.req.param("id"),body.node_id,identity.id).first();
-    return done ? c.json({ok:true,next:null}) : Response.json(res.body, { status: res.status });
-  }
-  if (body.report.kind === "verify_eval_done" || body.report.kind === "eval_done") {
+    // A competing completion can finish between our first read and artifact validation.
+    const done = await c.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=? AND node_id=? AND user_id=? AND status='completed'")
+      .bind(c.req.param("id"),body.node_id,identity.id).first<{payload_json:string}>();
+    if (!done) return Response.json(res.body, {status: res.status});
+    requested = JSON.parse(done.payload_json).next_request;
+  } else if (body.report.kind === "verify_eval_done" || body.report.kind === "eval_done") {
     const runId = await c.env.DB.prepare("SELECT run_id FROM task_leases WHERE id=?").bind(c.req.param("id")).first<string>("run_id");
     if (runId) await invalidateRatings(c.req.url,runId);
   }
-  const next = body.next ? await leaseNextTask(c.env, new URL(c.env.BETTER_AUTH_URL).origin, identity, body.next) : null;
-  return c.json({ ...res.body, next: next?.status === 200 ? next.body : null });
+  const next = requested ? await leaseNextTask(c.env, new URL(c.env.BETTER_AUTH_URL).origin, identity, requested, c.req.param("id")) : null;
+  return c.json({ ...(res.status === 200 ? res.body : {ok:true}), next: next?.status === 200 ? next.body : null });
 });
 
 app.post("/api/v1/tasks/:id/fail", async (c) => {
