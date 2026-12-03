@@ -11,7 +11,7 @@ const results = (ctx: Ctx, n: TestNode, l: Lease, overrides = {}) => complete(ct
   kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id, overrides)),
 });
 const verify = (ctx: Ctx, n: TestNode, l: Lease, ok = true) => complete(ctx, n, l.lease_id, {
-  kind: "verify_eval_done", ok, milestone: l.payload.milestone, reason: ok ? null : "第 3 盘重放结果不一致", wall_sec: 1,
+  kind: "verify_eval_done", outcome: ok ? "accepted" : "rejected", reason_code: ok ? null : "violation", log_e: null, milestone: l.payload.milestone, reason: ok ? null : "第 3 盘重放结果不一致", wall_sec: 1,
 });
 const fail = (ctx: Ctx, n: TestNode, l: Lease, error = "disk unavailable") =>
   ctx.request(`/api/v1/tasks/${l.lease_id}/fail`, { key: n.key, body: { node_id: n.nodeId, error } });
@@ -60,7 +60,7 @@ describe("verified self-play", () => {
       expect(new TextDecoder().decode(await (await ctx.request(url.pathname + url.search)).arrayBuffer())).toBe(`actor_model_${m.round}`);
     }
     await prepareRound(ctx, learner, l);
-    expect((await results(ctx, learner, l, { outcome: "stale", reason: "缺少第 1 轮权重" })).status).toBe(200);
+    expect((await results(ctx, learner, l, { outcome: "rejected", reason_code: "stale", reason: "缺少第 1 轮权重" })).status).toBe(200);
     expect((await detail(ctx, run.id)).recent_shards[0].status).toBe("quarantined");
   });
 
@@ -70,7 +70,7 @@ describe("verified self-play", () => {
     const actor = await node("source", ["actor"], [], key);
     const sibling = await node("sibling", ["actor"], [], key);
     await learnRound(ctx, learner);
-    const threshold = Math.log(1e6);
+    const threshold = Math.log(2e6);
     for (const [value, expected] of [[-3, -3], [threshold - 1, threshold - 1], [1, threshold]]) {
       await playShard(ctx, actor);
       const l = (await lease(ctx, learner, "learner"))!;
@@ -104,14 +104,14 @@ describe("verified self-play", () => {
   it("rejects a damaged shard individually and quarantines the source of inconsistent data, including outstanding work", async () => {
     const { ctx, run, actor, learner, admin } = await setup();
     await learnRound(ctx, learner);
-    for (const outcome of ["corrupt", "inconsistent"]) {
+    for (const code of ["corrupt", "violation"]) {
       await playShard(ctx, actor);
       const l = (await lease(ctx, learner, "learner"))!;
       await prepareRound(ctx, learner, l);
       const outstanding = (await lease(ctx, actor, "actor"))!;
-      expect((await results(ctx, learner, l, { outcome, reason: "修改过的分片", evals_verified: 0, games_verified: 0 })).status).toBe(200);
+      expect((await results(ctx, learner, l, { outcome: "rejected", reason_code: code, reason: "修改过的分片", evals_verified: 0, games_verified: 0 })).status).toBe(200);
       const n = (await adminState(ctx, admin.cookie)).nodes.find((n: any) => n.id === actor.nodeId);
-      if (outcome === "inconsistent") {
+      if (code === "violation") {
         expect(n.verification_reason).toContain("修改过的分片");
         expect((await fail(ctx, actor, outstanding)).status).toBe(409);
         expect(await lease(ctx, learner, "actor")).toBeTruthy(); // administrator's other node
@@ -248,7 +248,9 @@ describe("evaluation verification", () => {
     if (cause === "fingerprint") await ctx.env.ARTIFACT_BUCKET.put(key!, json.replace("KataGo", "kataGo"));
     if (cause === "size") await ctx.env.ARTIFACT_BUCKET.put(key!, "x");
     expect((await verify(ctx, learner, v, cause !== "replay")).status).toBe(200);
-    expect((await adminState(ctx, admin.cookie)).nodes.find((r: any) => r.id === n.nodeId).verification_reason).toContain("评测");
+    const checked = (await adminState(ctx, admin.cookie)).nodes.find((r: any) => r.id === n.nodeId);
+    if (cause === "replay") expect(checked.verification_reason).toContain("评测");
+    else expect(checked).toMatchObject({ verification_reason: null, evidence: 0 });
     expect((await detail(ctx, run.id)).evals).toMatchObject([{ status: "pending", matches: [] }]);
     const next = (await lease(ctx, await node("good-eval", ["evaluator"], ["katago"]), "evaluator"))!;
     expect(next.payload.milestone).toBe(1);
@@ -297,4 +299,165 @@ describe("evaluation verification", () => {
       expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'admin.eval.resolve'").first("n")).toBe(1);
     }
   });
+});
+
+describe("verification decisions", () => {
+  const reject = (code: string, log_e: number | null = null) => ({ outcome: "rejected", reason_code: code, reason: code,
+    evals_verified: 0, games_verified: 0, log_e });
+
+  it("preserves pending data on verifier self-test failure and treats duplicate games and occasional deviations separately", async () => {
+    const { ctx, learner, actor, run, admin } = await setup();
+    await learnRound(ctx, learner); await playShard(ctx, actor);
+    const failed = (await lease(ctx, learner, "learner"))!;
+    expect((await fail(ctx, learner, failed, "verifier_self_test_failed changed control accepted")).status).toBe(200);
+    expect((await detail(ctx, run.id)).recent_shards[0]).toMatchObject({ status: "pending", verdict: null });
+    expect((await adminState(ctx, admin.cookie)).nodes.find((n: any) => n.id === learner.nodeId).self_check_failure).toContain("verifier_self_test_failed");
+    const resumed = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, resumed);
+    for (const bad of [reject("corrupt", 4), reject("stale", 4), reject("numeric"), reject("inconsistent")]) {
+      expect((await results(ctx, learner, resumed, bad)).status).toBe(400);
+    }
+    expect((await results(ctx, learner, resumed, { games_skipped: 3, games_verified: 1 })).status).toBe(200);
+    expect((await detail(ctx, run.id)).recent_shards[0]).toMatchObject({ status: "consumed", games_skipped: 3 });
+    await playShard(ctx, actor);
+    const numeric = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, numeric);
+    await results(ctx, learner, numeric, reject("numeric", Math.log(50)));
+    expect((await detail(ctx, run.id)).recent_shards[0]).toMatchObject({ status: "quarantined", reason_code: "numeric" });
+    expect((await adminState(ctx, admin.cookie)).nodes.find((n: any) => n.id === actor.nodeId)).toMatchObject({
+      verification_reason: null, evidence: Math.log(50), games_contributed: 1,
+    });
+  });
+
+  it("keeps account evidence when a contributor rotates machines and clears the whole account after review", async () => {
+    const { ctx, node, learner, admin } = await setup();
+    const key = await contributor(ctx, admin.cookie), nodes = [];
+    await learnRound(ctx, learner);
+    for (let i = 0; i < 4; i++) {
+      const n = await node(`rotated-${i}`, ["actor"], [], key); nodes.push(n);
+      await playShard(ctx, n);
+      const l = (await lease(ctx, learner, "learner"))!; await prepareRound(ctx, learner, l);
+      expect((await results(ctx, learner, l, reject("numeric", Math.log(50)))).status).toBe(200);
+      const account = (await adminState(ctx, admin.cookie)).users.find((u: any) => u.email === "actor@tengen.local");
+      expect(account.evidence).toBeCloseTo((i + 1) * Math.log(50));
+      expect(Boolean(account.verification_reason)).toBe(i === 3);
+    }
+    const account = (await adminState(ctx, admin.cookie)).users.find((u: any) => u.email === "actor@tengen.local");
+    expect(account.verification_node).toBe(nodes[3].nodeId);
+    expect(await ctx.env.DB.prepare("SELECT * FROM verification_counts").first()).toEqual({ total: 1, flagged: 1 });
+    await ctx.env.DB.prepare("DELETE FROM worker_nodes WHERE id=?").bind(nodes[3].nodeId).run();
+    const fresh = await node("brand-new", ["actor"], [], key);
+    expect((await ctx.request("/api/v1/tasks/lease", { key, body: { node_id: fresh.nodeId, roles: ["actor"], games: [] } })).status).toBe(403);
+    const reset = await ctx.request(`/api/v1/admin/users/${account.id}/verification/release`, { cookie: admin.cookie, body: {} });
+    expect(reset.status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT SUM(evidence) AS total FROM worker_nodes WHERE user_id=?").bind(account.id).first("total")).toBe(0);
+    expect(await ctx.env.DB.prepare("SELECT evidence FROM user_profiles WHERE user_id=?").bind(account.id).first("evidence")).toBe(0);
+    expect(await lease(ctx, fresh, "actor")).toBeTruthy();
+  });
+
+  it("detects one persistently deviating machine despite nine normal peers on the same account", async () => {
+    const { ctx, learner, node, admin } = await setup({ shards_per_round: 5, max_pending_shards: 12 });
+    await learnRound(ctx, learner);
+    const key = await contributor(ctx, admin.cookie);
+    const nodes = await Promise.all(Array.from({ length: 10 }, (_, i) => node(`box-${i}`, ["actor"], [], key)));
+    for (let round = 0; round < 4; round++) {
+      for (const n of nodes) await playShard(ctx, n);
+      const l = (await lease(ctx, learner, "learner"))!; await prepareRound(ctx, learner, l);
+      const verdicts = l.payload.shards.map((s: any) => verdict(s.shard_id, s.node_id === nodes[0].nodeId
+        ? reject("numeric", Math.log(50)) : { log_e: Math.log(0.5 / 0.99) }));
+      expect(verdicts).toHaveLength(10);
+      expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", resume_sha256: l.resumeHash, shard_verdicts: verdicts })).status).toBe(200);
+    }
+    const state = await adminState(ctx, admin.cookie);
+    const account = state.users.find((u: any) => u.email === "actor@tengen.local");
+    expect(account.verification_node).toBe(nodes[0].nodeId);
+    expect(account.evidence).toBeLessThan(Math.log(2e6));
+    expect(state.nodes.find((n: any) => n.id === nodes[0].nodeId).evidence).toBeGreaterThan(Math.log(2e6));
+    expect(state.gate.opened_at).toBeNull();
+  });
+
+  it("opens the global gate only above half, pauses affected lines, holds later decisions, and releases them individually", async () => {
+    const { ctx, run, learner, node, admin } = await setup({ shards_per_round: 2 });
+    const producers = await Promise.all([0, 1, 2, 3].map((i) => node("box" + i, ["actor"])));
+    await learnRound(ctx, learner);
+    for (const n of producers) await playShard(ctx, n);
+    const l = (await lease(ctx, learner, "learner"))!; await prepareRound(ctx, learner, l);
+    expect((await complete(ctx, learner, l.lease_id, { kind: "learn_done", resume_sha256: l.resumeHash,
+      shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id, producers.slice(0, 2).some((n) => n.nodeId === s.node_id)
+        ? reject("violation") : { outcome: "deferred" })) })).status).toBe(200);
+    let state = await adminState(ctx, admin.cookie);
+    expect(state.gate.opened_at).toBeNull();
+    expect(await ctx.env.DB.prepare("SELECT * FROM verification_counts").first()).toEqual({ flagged: 2, total: 4 });
+    const l2 = (await lease(ctx, learner, "learner"))!; await prepareRound(ctx, learner, l2);
+    expect((await complete(ctx, learner, l2.lease_id, { kind: "learn_done", resume_sha256: l2.resumeHash,
+      shard_verdicts: l2.payload.shards.map((s: any) => verdict(s.shard_id, s.node_id === producers[2].nodeId
+        ? reject("violation") : { outcome: "deferred" })) })).status).toBe(200);
+    state = await adminState(ctx, admin.cookie);
+    expect(state.gate.reason).toContain("4 个提交单位中有 3 个");
+    expect(state.runs.find((r: any) => r.id === run.id).status).toBe("paused");
+    expect(state.nodes.find((n: any) => n.id === producers[2].nodeId)).toMatchObject({ verification_reason: null, verification_review: expect.any(String) });
+    const resume = () => ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { status: "active" } });
+    expect((await resume()).status).toBe(409);
+    await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { game: "go9", arm: "b3c128", shards_per_round: 1 } });
+    await learnRound(ctx, learner);
+    await playShard(ctx, producers[3]);
+    const other = (await lease(ctx, learner, "learner"))!; await prepareRound(ctx, learner, other);
+    expect((await results(ctx, learner, other, reject("numeric", 15))).status).toBe(200);
+    expect((await detail(ctx, other.payload.run.id)).run.status).toBe("active");
+    const released = await ctx.request("/api/v1/admin/verification/release", { cookie: admin.cookie, body: {} });
+    expect(released.status).toBe(200); expect((await released.json() as any).pending_review).toHaveLength(2);
+    expect((await resume()).status).toBe(200);
+    state = await adminState(ctx, admin.cookie);
+    expect(state.nodes.filter((n: any) => n.status === "quarantined")).toHaveLength(2);
+    for (const [i, confirm] of [[2, true], [3, false]] as const) {
+      expect((await ctx.request(`/api/v1/admin/nodes/${producers[i].nodeId}/quarantine`, { cookie: admin.cookie,
+        body: { quarantined: confirm } })).status).toBe(200);
+    }
+    state = await adminState(ctx, admin.cookie);
+    expect(state.nodes.find((n: any) => n.id === producers[2].nodeId).status).toBe("quarantined");
+    expect(state.nodes.find((n: any) => n.id === producers[3].nodeId)).toMatchObject({ verification_review: null, evidence: 0 });
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='system.node.quarantine'").first("n")).toBe(2);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='admin.verification.release'").first("n")).toBe(1);
+  });
+
+  it("prefers a different evaluator after rejection and holds only the milestone after three rejected reports", async () => {
+    const { ctx, run, node, admin, learner } = await setup({ milestone_interval: 1 });
+    const first = await node("eval-A", ["evaluator"], ["katago"]), second = await node("eval-B", ["evaluator"], ["katago"]);
+    await learnRound(ctx, learner);
+    for (const [i, n] of [first, second, first].entries()) {
+      if (i > 0) expect(await lease(ctx, i === 1 ? first : second, "evaluator")).toBeNull();
+      await submitReport(ctx, n, JSON.stringify(report()));
+      const v = (await lease(ctx, learner, "learner"))!;
+      const rep = { kind: "verify_eval_done", milestone: 1, outcome: "rejected", reason_code: "numeric", reason: "偏差 0.01", log_e: Math.log(2), wall_sec: 1 };
+      expect((await complete(ctx, learner, v.lease_id, rep)).status).toBe(200);
+    }
+    expect(await lease(ctx, second, "evaluator")).toBeNull();
+    expect((await detail(ctx, run.id)).evals[0].status).toBe("needs_review");
+    expect((await detail(ctx, run.id)).run.status).toBe("active");
+    const st = await adminState(ctx, admin.cookie);
+    expect(st.nodes.find((n: any) => n.id === first.nodeId).evidence).toBeCloseTo(2 * Math.log(2));
+    expect(st.nodes.find((n: any) => n.id === second.nodeId).evidence).toBeCloseTo(Math.log(2));
+    const retry = `/api/v1/admin/evaluations/${st.blocked_evaluations[0].id}/retry`;
+    expect((await ctx.request(retry, { key: first.key, body: {} })).status).toBe(403);
+    expect((await ctx.request(retry, { cookie: admin.cookie, body: {} })).status).toBe(200);
+    await submitReport(ctx, second, JSON.stringify(report()));
+    const v = (await lease(ctx, learner, "learner"))!;
+    expect((await verify(ctx, learner, v)).status).toBe(200);
+    expect((await detail(ctx, run.id)).evals[0].status).toBe("completed");
+  });
+});
+
+it("stops an administrator's single node at ln(10^6) and needs five shards at a constant log_e of 3", async () => {
+  const { ctx, actor, learner, admin } = await setup();
+  await learnRound(ctx, learner);
+  for (let i = 1; i <= 5; i++) {
+    await playShard(ctx, actor);
+    const l = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, l);
+    expect((await results(ctx, learner, l, { log_e: 3 })).status).toBe(200);
+    const state = await adminState(ctx, admin.cookie);
+    expect(Boolean(state.nodes.find((n: any) => n.id === actor.nodeId).verification_reason)).toBe(i === 5);
+    expect(state.users[0]).toMatchObject({ verification_reason: null, evidence: 0 });
+  }
+  expect(await lease(ctx, learner, "actor")).toBeTruthy();
 });

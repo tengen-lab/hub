@@ -41,7 +41,7 @@ export const complete = (ctx: Ctx, n: TestNode, leaseId: string, report: Record<
   ctx.request(`/api/v1/tasks/${leaseId}/complete`, { key: n.key, body: { node_id: n.nodeId, report } });
 
 export function verdict(shard_id: string, overrides = {}) {
-  return { shard_id, outcome: "ingested", reason: null, outcomes: [], log_e: null, evals_verified: 60, games_verified: 2, ...overrides };
+  return { shard_id, outcome: "ingested", games_skipped: 0, reason: null, outcomes: [], log_e: null, evals_verified: 60, games_verified: 2, ...overrides };
 }
 
 export async function prepareRound(ctx: Ctx, n: TestNode, l: Lease) {

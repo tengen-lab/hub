@@ -49,6 +49,7 @@ export interface UserProfile {
   approval_status: ApprovalStatus;
   can_learn: number;
   can_evaluate: number;
+  verification_reason: string | null;
   invite_code_used: string | null;
   evals_contributed: number;
   games_contributed: number;

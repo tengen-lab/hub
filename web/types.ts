@@ -206,6 +206,7 @@ export interface Me {
     approval_status: ApprovalStatus;
     can_learn: boolean;
     can_evaluate: boolean;
+    verification_reason: string | null;
     allowed_roles: WorkerRole[];
     evals_contributed: number;
     games_contributed: number;
@@ -250,6 +251,9 @@ export interface AdminUser {
   approval_status: ApprovalStatus;
   can_learn: number;
   can_evaluate: number;
+  verification_reason: string | null;
+  verification_review: string | null;
+  verification_node: string | null;
   evals_contributed: number;
   created_at: string;
 }
@@ -258,8 +262,10 @@ export interface AdminState {
   settings: ServiceSettings;
   users: AdminUser[];
   invites: Invite[];
-  runs: Run[];
-  nodes: (ClusterNode & { verification_reason: string | null; self_check_failure: string | null })[];
+  gate: { opened_at: string | null; reason: string | null };
+  blocked_evaluations: { id: number; title: string; milestone: number; rejection_reason: string }[];
+  runs: (Run & { verification_pause_reason: string | null })[];
+  nodes: (ClusterNode & { verification_reason: string | null; verification_review: string | null; self_check_failure: string | null })[];
   comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
   disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
     first_node: string; second_node: string }[];

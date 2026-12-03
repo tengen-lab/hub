@@ -46,3 +46,27 @@ for (const shift of [0.05, 0.10]) {
   found.sort((a, b) => a - b);
   console.log(`Shift ${shift}: ${found.length}/300 detected; games/node at first flag, median=${found[149]}, p90=${found[269]}`);
 }
+
+const exceeded = Math.log(50), within = Math.log(0.5 / 0.99);
+for (const machineCount of [1, 10]) {
+  seed = 20261203;
+  const limit = Math.log(machineCount === 1 ? 1e6 : 2e6);
+  let alarms = 0, over = 0;
+  const observations = 50_000_000;
+  const nodes = Array(machineCount).fill(0);
+  let account = 0;
+  for (let i = 0; i < observations; i++) {
+    const unusual = random() < 0.01;
+    if (unusual) over++;
+    const x = unusual ? exceeded : within;
+    const node = i % machineCount;
+    nodes[node] = Math.max(0, nodes[node]) + x;
+    if (machineCount > 1) account = Math.max(0, account) + x;
+    if (Math.max(nodes[node], account) >= limit) {
+      alarms++;
+      nodes.fill(0);
+      account = 0;
+    }
+  }
+  console.log(`CUSUM (${machineCount} nodes): ${over}/${observations} exceedances; ${alarms} false stops`);
+}

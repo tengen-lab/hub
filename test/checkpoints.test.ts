@@ -42,7 +42,7 @@ describe("local checkpoints and artifact retention", () => {
       expect((await complete(ctx, evaluator, ev.lease_id, { kind: "eval_done", milestone: round, wall_sec: 1 })).status).toBe(200);
       const verify = (await lease(ctx, learner, "learner"))!;
       expect(verify.payload.checkpoint_download.sha256).toBe(ev.payload.checkpoint_download.sha256);
-      expect((await complete(ctx, learner, verify.lease_id, { kind: "verify_eval_done", milestone: round, ok: true, reason: null, wall_sec: 1 })).status).toBe(200);
+      expect((await complete(ctx, learner, verify.lease_id, { kind: "verify_eval_done", milestone: round, outcome: "accepted", log_e: null, reason: null, wall_sec: 1 })).status).toBe(200);
     }
     expect(archives).toEqual([1, 3, 6, 9, 12, 15, 16, 18, 21, 24, 27, 30, 32, 33, 36, 39, 40]);
     expect(milestones).toHaveLength(14);
@@ -192,7 +192,7 @@ describe("local checkpoints and artifact retention", () => {
       { kind: "self_play_done", epoch: 0, model_rounds: [2] })]);
     expect(submitted.status).toBe(200);
     expect(await ctx.env.DB.prepare("SELECT status, verdict FROM selfplay_shards WHERE lease_id=?").bind(actorJob.lease_id).first())
-      .toEqual({ status: "quarantined", verdict: "stale" });
+      .toEqual({ status: "quarantined", verdict: "rejected" });
     expect(restart!.payload.run.epoch).toBe(1);
     await prepareRound(ctx, replacement, restart!);
     expect((await complete(ctx, replacement, restart!.lease_id, learned(restart!))).status).toBe(200);

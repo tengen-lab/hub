@@ -18,7 +18,7 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
          SELECT 1 FROM node_resumes c JOIN worker_nodes n ON n.id = c.node_id JOIN user_profiles p ON p.user_id = n.user_id
          WHERE c.run_id = r.id AND c.sha256 = r.current_resume_sha256 AND n.last_seen_at >= ?5
            AND n.status <> 'quarantined' AND p.approval_status = 'approved' AND (p.role = 'admin' OR p.can_learn)
-           AND (p.role = 'admin' OR NOT EXISTS (SELECT 1 FROM worker_nodes q WHERE q.user_id = p.user_id AND q.verification_reason IS NOT NULL)))
+           AND p.verification_reason IS NULL)
      RETURNING *`,
   ).bind(now, run.id, run.epoch, run.current_round, new Date(Date.parse(now) - 600_000).toISOString()).first<TrainingRunRow>();
   return updated;

@@ -49,7 +49,7 @@ describe("open-ended runs", () => {
     const foreign = await playShard(ctx, actor);
     const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?")
       .bind(foreign.lease_id).first<string>("id");
-    for (const bad of [[verdict(foreignId!, { outcome: "inconsistent" })], [], [verdict(other!.id), verdict(other!.id)]]) {
+    for (const bad of [[verdict(foreignId!, { outcome: "rejected", reason_code: "violation" })], [], [verdict(other!.id), verdict(other!.id)]]) {
       const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", resume_sha256: current.resumeHash, shard_verdicts: bad });
       expect(rejected.status).toBe(400);
     }

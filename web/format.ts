@@ -58,6 +58,7 @@ export const STATUS: Record<string, [string, string]> = {
   completed: ["已完成", "ink"],
   idle: ["空闲", "ink"],
   awaiting_verification: ["待校验", "warn"],
+  needs_review: ["待管理员处理", "warn"],
   disputed: ["有争议", "warn"],
   verifying: ["校验中", "ok"],
   running: ["评测中", "ok"],

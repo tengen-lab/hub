@@ -5,7 +5,15 @@ import { normalizeMatches } from "./strength";
 const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 export const validReason = (v: unknown) => v === null || (typeof v === "string" && [...v].length <= 500);
-export const EVIDENCE_THRESHOLD = Math.log(1_000_000);
+const NODE_THRESHOLD = Math.log(1_000_000);
+const ACCOUNT_THRESHOLD = Math.log(2_000_000);
+type ReasonCode = "corrupt" | "stale" | "numeric" | "violation";
+export function validEvidence(outcome: unknown, code: unknown, logE: unknown, evalTask: boolean) {
+  if (!(logE === null || Number.isFinite(logE))) return false;
+  if (outcome !== "rejected") return code == null;
+  if (code === "corrupt" || (code === "stale" && !evalTask)) return logE === null;
+  return code === "violation" || (code === "numeric" && Number.isFinite(logE));
+}
 
 export interface OfferedShard {
   shard_id: string;
@@ -15,7 +23,9 @@ export interface OfferedShard {
 
 interface Verdict {
   shard_id: string;
-  outcome: "ingested" | "deferred" | "corrupt" | "stale" | "inconsistent";
+  outcome: "ingested" | "deferred" | "rejected";
+  reason_code?: ReasonCode;
+  games_skipped: number;
   reason: string | null;
   log_e: number | null;
   evals_verified: number;
@@ -29,8 +39,9 @@ export function shardVerdicts(raw: unknown, offered: OfferedShard[], rules: stri
   const byId = new Map<string, Verdict>();
   for (const v of raw) {
     if (!object(v) || typeof v.shard_id !== "string" || !ids.has(v.shard_id) ||
-        !["ingested", "deferred", "corrupt", "stale", "inconsistent"].includes(String(v.outcome)) ||
-        !validReason(v.reason) || !(v.log_e === null || Number.isFinite(v.log_e)) ||
+        !["ingested", "deferred", "rejected"].includes(String(v.outcome)) ||
+        !validReason(v.reason) || !validEvidence(v.outcome, v.reason_code, v.log_e, false) ||
+        !(v.games_skipped === undefined && v.outcome !== "ingested" || count(v.games_skipped)) ||
         !count(v.evals_verified) || !count(v.games_verified)) return null;
     const shard = ids.get(v.shard_id)!;
     ids.delete(v.shard_id);
@@ -52,11 +63,25 @@ export function shardVerdicts(raw: unknown, offered: OfferedShard[], rules: stri
   return offered.map((s) => byId.get(s.shard_id)!);
 }
 
-export function stopNode(db: D1Database, node: string, reason: string) {
-  return db.prepare(
-    `UPDATE worker_nodes SET status = 'quarantined', verification_reason = ?,
-       current_role = NULL, current_run_id = NULL WHERE id = ? AND verification_reason IS NULL`,
-  ).bind(reason, node);
+export function assessEvidence(db: D1Database, node: string, run: string, source: string, code: unknown, logE: number | null) {
+  if (code !== "violation" && logE === null) return [];
+  const steps: D1PreparedStatement[] = [];
+  if (logE !== null) {
+    steps.push(db.prepare("UPDATE worker_nodes SET evidence = ? + MAX(0, evidence) WHERE id = ? AND verification_reason IS NULL")
+      .bind(logE, node), db.prepare(
+      `UPDATE user_profiles SET evidence = ? + MAX(0, evidence) WHERE user_id = (SELECT user_id FROM worker_nodes WHERE id = ?)
+       AND role <> 'admin' AND verification_reason IS NULL`,
+    ).bind(logE, node));
+  }
+  steps.push(db.prepare(
+    `INSERT INTO verification_stop_events (run_id, node_id, unit, reason, created_at)
+     SELECT ?1, n.id, u.unit, CASE WHEN ?2 THEN ?3 ELSE printf('%s。节点累积证据 %.9g，账号 %.9g', ?3, n.evidence, p.evidence) END,
+       strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+       JOIN verification_units u ON u.node_id = n.id
+     WHERE n.id = ?4 AND n.verification_reason IS NULL AND p.verification_reason IS NULL AND
+       (?2 OR (p.role = 'admin' AND n.evidence >= ?5) OR (p.role <> 'admin' AND MAX(p.evidence, n.evidence) >= ?6))`,
+  ).bind(run, Number(code === "violation"), source, node, NODE_THRESHOLD, ACCOUNT_THRESHOLD));
+  return steps;
 }
 
 export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string, credited: Set<string>) {
@@ -68,10 +93,10 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
     const status = ingested ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined";
     stmts.push(db.prepare(
       `UPDATE selfplay_shards SET status = ?, consumed_in_round = ?, quarantine_reason = ?,
-         credited = MAX(credited, ?), verdict = ?, verdict_reason = ?, log_e = ?, evals_verified = ?, games_verified = ?
+         credited = MAX(credited, ?), verdict = ?, verdict_reason = ?, reason_code = ?, games_skipped = ?, log_e = ?, evals_verified = ?, games_verified = ?
        WHERE id = ? AND (status = 'pending' OR ? = 'consumed')`,
     ).bind(status, ingested ? round : null, status === "quarantined" ? v.reason ?? v.outcome : null,
-      Number(ingested), v.outcome, v.reason, v.log_e, v.evals_verified, v.games_verified, v.shard_id, status));
+      Number(ingested), v.outcome, v.reason, v.reason_code ?? null, v.games_skipped ?? 0, v.log_e, v.evals_verified, v.games_verified, v.shard_id, status));
     if (ingested && !credited.has(v.shard_id)) {
       stmts.push(db.prepare(
         `UPDATE worker_nodes SET evals_contributed = evals_contributed + ?, games_contributed = games_contributed + ?
@@ -86,16 +111,9 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
          FROM json_each(?3) WHERE true ON CONFLICT(run_id, model_round, rule, node_id) DO UPDATE SET
            first_wins = first_wins + excluded.first_wins, draws = draws + excluded.draws, second_wins = second_wins + excluded.second_wins`,
       ).bind(runId, node, JSON.stringify(v.outcomes)));
-      if (v.log_e !== null) {
-        evidence.push(db.prepare(
-          "UPDATE worker_nodes SET evidence = ? + MAX(0, evidence) WHERE id = ? AND verification_reason IS NULL",
-        ).bind(v.log_e, node), db.prepare(
-          `UPDATE worker_nodes SET status = 'quarantined', verification_reason = printf('分片 %s 的累积证据达到 %.9g', ?, evidence),
-             current_role = NULL, current_run_id = NULL WHERE id = ? AND evidence >= ? AND verification_reason IS NULL`,
-        ).bind(v.shard_id, node, EVIDENCE_THRESHOLD));
-      }
-    } else if (v.outcome === "inconsistent") {
-      evidence.push(stopNode(db, node, `分片 ${v.shard_id} 数据不一致：${v.reason ?? "校验未通过"}`));
+    }
+    if (!credited.has(v.shard_id) && v.outcome !== "deferred") {
+      evidence.push(...assessEvidence(db, node, runId, `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`, v.reason_code, v.log_e));
     }
   }
   // All shards included in this checkpoint are consumed before quarantining the remaining backlog.

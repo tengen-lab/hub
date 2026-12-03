@@ -11,6 +11,7 @@ import {
   handleAdminNodeQuarantine,
   handleAdminPatchRun,
   handleAdminSettingsPatch,
+  releaseVerificationGate, releaseVerifiedAccount, retryEvaluation,
   handleAdminUserApprove,
 } from "./admin";
 import { writeAudit } from "./audit";
@@ -147,7 +148,8 @@ app.get("/api/v1/me", async (c) => {
       approval_status: profile.approval_status,
       can_learn: profile.can_learn === 1 || profile.role === "admin",
       can_evaluate: profile.can_evaluate === 1 || profile.role === "admin",
-      allowed_roles: identity.allowedRoles,
+      verification_reason: profile.verification_reason,
+      allowed_roles: profile.verification_reason ? [] : identity.allowedRoles,
       evals_contributed: profile.evals_contributed,
       games_contributed: profile.games_contributed,
       eval_matches_contributed: profile.eval_matches_contributed,
@@ -350,6 +352,10 @@ app.patch("/api/v1/admin/runs/:id", async (c) =>
 app.post("/api/v1/admin/runs/:id/notices", async (c) =>
   handleAdminCreateNotice(c.env, c.get("identity"), c.req.param("id"), (await readJson(c.req.raw)) ?? {}),
 );
+
+app.post("/api/v1/admin/verification/release", (c) => releaseVerificationGate(c.env, c.get("identity")));
+app.post("/api/v1/admin/users/:id/verification/release", (c) => releaseVerifiedAccount(c.env, c.get("identity"), c.req.param("id")));
+app.post("/api/v1/admin/evaluations/:id/retry", (c) => retryEvaluation(c.env, c.get("identity"), Number(c.req.param("id"))));
 
 app.post("/api/v1/admin/evaluations/:id/resolve", async (c) => {
   const body = await readJson<{ decision?: unknown }>(c.req.raw);

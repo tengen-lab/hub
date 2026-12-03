@@ -9,7 +9,8 @@
 - 授予学习权限：`can_learn: true`，或邀请码的 `grants_learn: true`。有这个权限的账号能改动主力权重。
 - 授予评测权限（`can_evaluate: true`）。
 - 把 `registration_mode` 改成 `open`。
-- 停用账号；归档训练线；裁定有争议的评测。
+- 停用账号、归档或恢复训练线、裁定有争议的评测。
+- 解除自动停用总闸、批准连续三次未通过的评测重新排队。
 
 接口不会拦这些操作，靠调用的人遵守。
 
@@ -40,12 +41,27 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
 | 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 2；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
 | 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |
+| 解除自动停用总闸 | `POST /api/v1/admin/verification/release` | 空对象。返回 `pending_review`，管理员逐项裁定，再用训练线接口恢复受影响的线 |
+| 批准评测重新排队 | `POST /api/v1/admin/evaluations/:id/retry` | 空对象。id 取自 `blocked_evaluations` |
+| 解除普通账号校验限制 | `POST /api/v1/admin/users/:id/verification/release` | 空对象。清零账号与名下所有节点的证据，适用于触发节点已删除的情况 |
 | 建邀请码 | `POST /api/v1/admin/invites` | `note`、`max_uses`（默认 5）、`grants_learn`（默认否）、`code`（不填则自动生成） |
 | 隔离、解除隔离节点 | `POST /api/v1/admin/nodes/:id/quarantine` | `quarantined`：`true` 或 `false` |
 
-`self_check_failure` 显示最近一次设备自查失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
+`self_check_failure` 显示最近一次设备自查或校验方对照失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
 
-节点的 `verification_reason` 记录校验停用原因。非管理员账号名下有节点因校验停用时，所有节点暂停领任务。管理员解除该节点隔离后，其累积证据清零。
+普通账号按人处理。账号的 `verification_reason` 是停用原因，`verification_node` 是触发节点。账号和每台节点分别累积证据，任一达到 ln(2 × 10⁶) 即达到停用条件。管理员按节点处理，阈值为 ln(10⁶)。解除普通账号的校验限制时，账号及名下所有节点的证据一起清零。
+
+| 校验结果 | 数据处理 | 对提交者的处理 |
+|---|---|---|
+| 已吸收，部分棋局重复 | 重复棋局计入 `games_skipped`，其余按确认数记贡献 | 只累积实际检验得到的 `log_e` |
+| 留到下一轮、损坏或过期 | 延后或剔除该分片；旧训练批次按过期处理 | 不计证据 |
+| 数值偏差 | 拒收并记录原因 | 累积 `log_e` |
+| 违反规则或算术 | 拒收并记录原因 | 达到立即停用条件 |
+| 校验方对照失败 | 学习任务失败，分片保持待吸收 | 本次不计证据 |
+
+最近 24 小时内，至少两个提交单位达到停用条件且超过提交单位总数的一半，Hub 会暂停相关训练线和自动停用。普通账号名下的节点合计一个单位，管理员的每台节点各算一个。`gate.reason` 给出触发时的数量。其他训练线继续校验并累积证据，达到条件的节点进入 `verification_review`。解除总闸后重新计时，待复核节点由管理员确认停用或解除限制。
+
+每份拒收的评测报告都会作废。有另一台可用评测节点时由它重测。同一里程碑连续三次被拒后只暂停该次评测，`blocked_evaluations` 列出原因。解除总闸、恢复训练线和批准重排都会写操作记录。
 
 两处容易出错：
 

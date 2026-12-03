@@ -54,7 +54,7 @@ export async function getDashboardOverview(env: Env) {
        FROM user_profiles`,
       ).first<{ total_users: number; total_gpu_seconds: number }>(),
       env.DB.prepare(
-        `SELECT run_id, milestone, status, win_rate, elo_estimate, games_played, completed_at, matches_json,
+        `SELECT run_id, milestone, CASE WHEN rejections >= 3 THEN 'needs_review' ELSE status END AS status, win_rate, elo_estimate, games_played, completed_at, matches_json,
               CASE WHEN matches_json IS NULL THEN summary_json END AS summary_json,
               CASE WHEN matches_json IS NULL THEN json_extract(sample_games_json, '$[0].opponent') END AS sample_opponent
        FROM eval_results WHERE status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')) ORDER BY run_id, milestone ASC`,
@@ -164,7 +164,7 @@ export async function getRunDetail(env: Env, runId: string) {
       .all(),
     env.DB.prepare(
       `SELECT s.id, s.model_round, s.evals_spent, s.games_count, s.rows_count,
-              s.status, s.quarantine_reason, s.consumed_in_round, s.created_at,
+              s.status, s.verdict, s.reason_code, s.games_skipped, s.reason_code AS quarantine_reason, s.consumed_in_round, s.created_at,
               n.node_name
        FROM selfplay_shards s
        LEFT JOIN worker_nodes n ON n.id = s.node_id
@@ -214,7 +214,7 @@ export async function getRunDetail(env: Env, runId: string) {
     metrics: metricsRes.results ?? [],
     evals: evalsRes.results.map((e) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
-      : { id: e.id, milestone: e.milestone, status: e.status, completed_at: null, matches: [] }),
+      : { id: e.id, milestone: e.milestone, status: Number(e.rejections) >= 3 ? "needs_review" : e.status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     notices: noticesRes.results ?? [],

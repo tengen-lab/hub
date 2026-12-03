@@ -4,7 +4,7 @@ import type { Identity } from "./auth";
 import { writeAudit } from "./audit";
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
-import { readEvalReport, recordVerdicts, shardVerdicts, stopNode, validReason, type OfferedShard } from "./verification";
+import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 import { type ArtifactKind, checkUploads, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
@@ -130,7 +130,7 @@ export async function registerNode(
     approval_status: identity.profile.approval_status,
     can_learn: identity.profile.can_learn === 1 || identity.profile.role === "admin",
     can_evaluate: identity.profile.can_evaluate === 1 || identity.profile.role === "admin",
-    allowed_roles: identity.allowedRoles,
+    allowed_roles: identity.profile.verification_reason ? [] : identity.allowedRoles,
   };
 }
 
@@ -212,10 +212,8 @@ export async function leaseNextTask(
     };
   }
 
-  if (identity.profile.role !== "admin" && await env.DB.prepare(
-    "SELECT 1 FROM worker_nodes WHERE user_id = ? AND verification_reason IS NOT NULL LIMIT 1",
-  ).bind(identity.id).first()) {
-    return { status: 403, body: { error: "account_nodes_quarantined" } };
+  if (identity.profile.verification_reason) {
+    return { status: 403, body: { error: "account_nodes_quarantined", reason: identity.profile.verification_reason } };
   }
 
   const allowedSet = new Set(identity.allowedRoles);
@@ -263,7 +261,7 @@ export async function leaseNextTask(
     `SELECT * FROM training_runs
      WHERE status = 'active'
         OR (status = 'completed' AND EXISTS (
-          SELECT 1 FROM eval_results e WHERE e.run_id = training_runs.id AND e.status IN ('pending', 'awaiting_verification')
+          SELECT 1 FROM eval_results e WHERE e.run_id = training_runs.id AND e.rejections < 3 AND e.status IN ('pending', 'awaiting_verification')
         ))
      ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, priority DESC, created_at ASC`,
   ).all<TrainingRunRow>();
@@ -302,7 +300,7 @@ export async function leaseNextTask(
          SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, ?6, ?6, ?7, ?13, ?10
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
          WHERE r.id = ?8 AND r.epoch = json_extract(?5, '$.run.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
-           AND (p.role = 'admin' OR NOT EXISTS (SELECT 1 FROM worker_nodes b WHERE b.user_id = p.user_id AND b.verification_reason IS NOT NULL))
+           AND p.verification_reason IS NULL
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
            AND (?2 <> 'actor' OR (r.current_round = ?3 AND
@@ -310,7 +308,7 @@ export async function leaseNextTask(
              (SELECT COUNT(*) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased') < r.max_pending_shards))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
-           AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.status = ?11
+           AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
              AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.object_key = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND NOT EXISTS
@@ -338,11 +336,20 @@ export async function leaseNextTask(
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.object_key
-         WHERE e.run_id = ?1 AND e.status = ?2 AND (?3 OR e.attempt = 1 OR NOT EXISTS (
+         WHERE e.run_id = ?1 AND e.status = ?2 AND e.rejections < 3 AND
+           (?3 OR e.last_rejected_node IS NOT ?4 OR NOT EXISTS (
+              SELECT 1 FROM eligible_evaluators other WHERE other.id <> ?4 AND other.last_seen_at >= ?5
+                AND (?6 IS NULL OR ?6 IN (SELECT value FROM json_each(other.capabilities_json,'$.external_engines')))
+                AND (COALESCE(json_array_length(other.capabilities_json,'$.supported_games'),0) = 0 OR
+                     ?7 IN (SELECT value FROM json_each(other.capabilities_json,'$.supported_games')))
+                AND (e.attempt = 1 OR other.id <> (SELECT first.node_id FROM eval_results first WHERE first.run_id = e.run_id
+                     AND first.milestone = e.milestone AND first.attempt = 1))))
+           AND (?3 OR e.attempt = 1 OR NOT EXISTS (
            SELECT 1 FROM eval_results original WHERE original.run_id = e.run_id AND original.milestone = e.milestone
            AND original.attempt = 1 AND original.node_id = ?4))
          ORDER BY e.milestone, e.attempt LIMIT 1`,
-      ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id).first<{
+      ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id,
+          new Date(now.getTime() - 180_000).toISOString(), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game).first<{
         id: number;
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
@@ -375,7 +382,7 @@ export async function leaseNextTask(
         if (run.current_round > 0) {
           await env.DB.prepare(
             `UPDATE selfplay_shards
-             SET status = 'quarantined', quarantine_reason = 'stale_model_lag'
+             SET status = 'quarantined', verdict = 'rejected', reason_code = 'stale', quarantine_reason = 'stale_model_lag'
              WHERE run_id = ? AND status = 'pending' AND model_round < ?`,
           )
             .bind(run.id, minModelRound)
@@ -681,8 +688,8 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, lease_id, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, settled_at, verdict
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, settled_at, verdict, reason_code
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -699,7 +706,7 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds), Number(rep.epoch), isStale ? nowIso : null, isStale ? "stale" : null,
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null,
       ),
       up.commit,
       ...timing, releasedNode,
@@ -717,7 +724,8 @@ export async function completeLease(
     const verify = kind === "verify_eval_done";
     const milestone = lease.milestone!;
     if (rep.milestone !== milestone || typeof rep.wall_sec !== "number" || !Number.isFinite(rep.wall_sec) || rep.wall_sec < 0 ||
-        (verify && (typeof rep.ok !== "boolean" || !validReason(rep.reason)))) {
+        (verify && (!["accepted", "rejected"].includes(String(rep.outcome)) || !validReason(rep.reason) ||
+          !validEvidence(rep.outcome, rep.reason_code, rep.log_e, true)))) {
       return { status: 400, body: { error: "invalid_evaluation_result" } };
     }
     const engine = GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine;
@@ -732,6 +740,8 @@ export async function completeLease(
     ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number }>();
     if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
+    let code = "corrupt";
+    let measured: number | null = null;
     const stmts = [...timing, releasedNode, db.prepare(
       "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
     ).bind(rep.wall_sec, nowIso, identity.id)];
@@ -747,14 +757,17 @@ export async function completeLease(
         .bind(evalId));
     } else if (verify && (payload.report_download.sha256 !== submission.sha256 || payload.report_download.size_bytes !== submission.size_bytes)) {
       invalid = "评测报告与校验任务的指纹不符";
-    } else if (verify && !rep.ok) {
+    } else if (verify && rep.outcome === "rejected") {
+      code = String(rep.reason_code);
+      measured = rep.log_e as number | null;
       invalid = (rep.reason as string | null) || "评测校验未通过";
     } else {
       const result = await readEvalReport(env, submission, run.game, milestone, external);
       if (result.error) invalid = result.error;
       else {
+        if (verify) stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));
         stmts.push(db.prepare(
-          `UPDATE eval_results SET status = ?, elo_estimate = ?, win_rate = ?, games_played = ?,
+          `UPDATE eval_results SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL, status = ?, elo_estimate = ?, win_rate = ?, games_played = ?,
              summary_json = ?, sample_games_json = ?, matches_json = ?, completed_at = ?
            WHERE id = ?`,
         ).bind(submission.attempt === 1 ? "completed" : "reviewed", result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
@@ -775,12 +788,12 @@ export async function completeLease(
       }
     }
     if (invalid) {
-      stmts.push(stopNode(db, submission.node_id, `第 ${milestone} 轮评测：${invalid}`),
+      stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测：${invalid}`, code, measured),
         db.prepare("UPDATE uploads SET status = 'issued' WHERE id = ?").bind(submission.id),
         db.prepare(
           `UPDATE eval_results SET status = 'pending', report_key = NULL, node_id = NULL, user_id = NULL,
-             wall_sec = 0 WHERE id = ?`,
-        ).bind(evalId));
+             wall_sec = 0, rejections = rejections + 1, last_rejected_node = ?, rejection_reason = ? WHERE id = ?`,
+        ).bind(submission.node_id, invalid, evalId));
     }
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] });
   }
@@ -831,7 +844,7 @@ export async function completeLease(
     stmts.push(
       env.DB.prepare(
         `UPDATE training_runs
-         SET current_round = ?, status = ?, worker_driver = COALESCE(worker_driver, ?),
+         SET current_round = ?, status = CASE WHEN verification_pause_reason IS NOT NULL THEN 'paused' ELSE ? END, worker_driver = COALESCE(worker_driver, ?),
              total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?,
              latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
              current_resume_sha256 = ?, latest_resume_key = COALESCE(?, latest_resume_key),

@@ -1,4 +1,4 @@
-import { writeAudit } from "./audit";
+import { auditStatement, writeAudit } from "./audit";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
@@ -7,11 +7,11 @@ import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } 
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
-  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, { results: comparisons }, { results: disputes }] =
+  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, { results: comparisons }, { results: disputes }, gate, { results: blockedEvals }] =
     await Promise.all([
       env.DB.prepare(
         `SELECT u.id, u.email, u.name, p.display_name, p.role, p.approval_status,
-                p.can_learn, (p.role = 'admin' OR p.can_evaluate) AS can_evaluate, p.invite_code_used, p.evals_contributed, p.games_contributed,
+                p.evidence, p.verification_reason, p.verification_review, p.verification_node, p.can_learn, (p.role = 'admin' OR p.can_evaluate) AS can_evaluate, p.invite_code_used, p.evals_contributed, p.games_contributed,
                 p.eval_matches_contributed, p.created_at
          FROM "user" u
          JOIN user_profiles p ON p.user_id = u.id
@@ -26,7 +26,7 @@ export async function getAdminState(env: Env) {
       env.DB.prepare(
         `SELECT n.*, p.display_name AS owner_name,
            (SELECT l.error_text FROM task_leases l WHERE l.node_id = n.id AND l.status = 'failed'
-             AND instr(l.error_text, 'device_self_check_failed') = 1 ORDER BY l.completed_at DESC LIMIT 1) AS self_check_failure
+             AND (instr(l.error_text, 'device_self_check_failed') = 1 OR instr(l.error_text, 'verifier_self_test_failed') = 1) ORDER BY l.completed_at DESC LIMIT 1) AS self_check_failure
          FROM worker_nodes n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,
@@ -38,6 +38,11 @@ export async function getAdminState(env: Env) {
          FROM eval_results a JOIN eval_results b ON b.run_id = a.run_id AND b.milestone = a.milestone AND b.attempt = 2
          JOIN training_runs r ON r.id = a.run_id WHERE a.status = 'disputed'`,
       ).all(),
+      env.DB.prepare("SELECT opened_at, reason FROM verification_gate WHERE id = 1").first(),
+      env.DB.prepare(
+        `SELECT e.id, r.title, e.milestone, e.attempt, e.rejections, e.rejection_reason FROM eval_results e
+         JOIN training_runs r ON r.id = e.run_id WHERE e.status = 'pending' AND e.rejections >= 3`,
+      ).all(),
     ]);
 
   return {
@@ -45,7 +50,7 @@ export async function getAdminState(env: Env) {
     users,
     invites,
     runs,
-    nodes, comparisons, disputes,
+    nodes, comparisons, disputes, gate, blocked_evaluations: blockedEvals,
   };
 }
 
@@ -288,17 +293,19 @@ export async function handleAdminPatchRun(
   if (priority !== null && !Number.isFinite(priority)) {
     return Response.json({ error: "priority must be a number" }, { status: 400 });
   }
-  const { meta } = await env.DB.prepare(
-    `UPDATE training_runs
-     SET status = COALESCE(?, status),
-         priority = COALESCE(?, priority),
-         updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(status, priority, new Date().toISOString(), runId)
-    .run();
-  if (!meta.changes) return Response.json({ error: "Run not found" }, { status: 404 });
-  await writeAudit(env.DB, admin, "admin.run.patch", "training_run", runId, body);
+  const [edit] = await env.DB.batch([env.DB.prepare(
+    `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
+        AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
+       verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
+       priority = COALESCE(?2, priority), updated_at = ?3
+     WHERE id = ?4 AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
+       (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
+  ).bind(status, priority, new Date().toISOString(), runId),
+    auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
+  if (!edit.meta.changes) {
+    const exists = await env.DB.prepare("SELECT id FROM training_runs WHERE id=?").bind(runId).first();
+    return exists ? Response.json({ error: "verification_gate_open" }, { status: 409 }) : Response.json({ error: "Run not found" }, { status: 404 });
+  }
   return Response.json({ ok: true });
 }
 
@@ -308,17 +315,20 @@ export async function handleAdminNodeQuarantine(
   nodeId: string,
   quarantine: boolean,
 ) {
-  const { meta } = await env.DB.prepare(
-    `UPDATE worker_nodes SET status = ?1, current_run_id = NULL, current_role = NULL,
-       verification_reason = CASE WHEN ?1 = 'idle' THEN NULL ELSE verification_reason END,
-       evidence = CASE WHEN ?1 = 'idle' THEN 0 ELSE evidence END WHERE id = ?2`,
-  )
-    .bind(quarantine ? "quarantined" : "idle", nodeId)
-    .run();
-  if (!meta.changes) return Response.json({ error: "Node not found" }, { status: 404 });
-  await writeAudit(env.DB, admin, "admin.node.quarantine", "worker_node", nodeId, {
-    quarantined: quarantine,
-  });
+  const db = env.DB;
+  const stmts: D1PreparedStatement[] = [];
+  if (!quarantine) stmts.push(db.prepare(
+    `UPDATE user_profiles SET verification_reason=NULL, verification_review=NULL, verification_node=NULL, evidence=0
+     WHERE role <> 'admin' AND (verification_reason IS NOT NULL OR verification_review IS NOT NULL)
+     AND user_id=(SELECT user_id FROM worker_nodes WHERE id=?)`,
+  ).bind(nodeId));
+  stmts.push(db.prepare(
+    `UPDATE worker_nodes SET status=?1, current_run_id=NULL, current_role=NULL, verification_review=NULL,
+       verification_reason=CASE WHEN ?1='idle' THEN NULL ELSE COALESCE(verification_reason, verification_review) END,
+       evidence=CASE WHEN ?1='idle' THEN 0 ELSE evidence END WHERE id=?2`,
+  ).bind(quarantine ? "quarantined" : "idle", nodeId), auditStatement(db, admin, "admin.node.quarantine", "worker_node", nodeId, { quarantined: quarantine }, true));
+  const rows = await db.batch(stmts);
+  if (!rows.at(-2)!.meta.changes) return Response.json({ error: "Node not found" }, { status: 404 });
   return Response.json({ ok: true });
 }
 
@@ -362,4 +372,37 @@ export async function handleAdminCreateNotice(
     .first();
   await writeAudit(env.DB, admin, "admin.notice.create", "training_run", runId, { kind, round });
   return Response.json({ notice }, { status: 201 });
+}
+
+
+export async function releaseVerificationGate(env: Env, admin: Identity) {
+  const db = env.DB;
+  const [edit, , held] = await db.batch([
+    db.prepare("UPDATE verification_gate SET observed_since=?, opened_at=NULL, reason=NULL WHERE id=1 AND opened_at IS NOT NULL")
+      .bind(new Date().toISOString()),
+    auditStatement(db, admin, "admin.verification.release", "verification_gate", "1", null, true),
+    db.prepare(`SELECT verification_node AS node_id, user_id, verification_review AS reason FROM user_profiles
+                WHERE role <> 'admin' AND verification_review IS NOT NULL UNION ALL
+                SELECT n.id AS node_id, n.user_id, n.verification_review AS reason FROM worker_nodes n JOIN user_profiles p ON p.user_id=n.user_id
+                WHERE p.role='admin' AND n.verification_review IS NOT NULL`),
+  ]);
+  return edit.meta.changes ? Response.json({ pending_review: held.results }) : Response.json({ error: "gate_not_open" }, { status: 409 });
+}
+
+export async function retryEvaluation(env: Env, admin: Identity, id: number) {
+  const [edit] = await env.DB.batch([
+    env.DB.prepare("UPDATE eval_results SET rejections=0 WHERE id=? AND status='pending' AND rejections>=3").bind(id),
+    auditStatement(env.DB, admin, "admin.eval.retry", "evaluation", String(id), null, true),
+  ]);
+  return edit.meta.changes ? Response.json({ ok: true }) : Response.json({ error: "evaluation_not_blocked" }, { status: 409 });
+}
+
+export async function releaseVerifiedAccount(env: Env, admin: Identity, id: string) {
+  const db = env.DB;
+  const [edit] = await db.batch([
+    db.prepare(`UPDATE user_profiles SET verification_reason=NULL, verification_review=NULL, verification_node=NULL, evidence=0
+      WHERE user_id=? AND role <> 'admin' AND (verification_reason IS NOT NULL OR verification_review IS NOT NULL)`).bind(id),
+    auditStatement(db, admin, "admin.account.verification.release", "user", id, null, true),
+  ]);
+  return edit.meta.changes ? Response.json({ ok: true }) : Response.json({ error: "account_not_held" }, { status: 409 });
 }

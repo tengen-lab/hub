@@ -26,12 +26,7 @@ export function scheduleRepeat(db: D1Database, id: number, engine: string, game:
        attempt, status, created_at)
      SELECT run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, 2, 'pending', ?1
      FROM eval_results e WHERE e.id = ?2 AND EXISTS (
-       SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id, service_settings s
-       WHERE n.id <> e.node_id AND n.status IN ('online', 'idle') AND n.last_seen_at >= ?3
-       AND p.approval_status = 'approved' AND (p.role = 'admin' OR p.can_evaluate)
-       AND (p.role = 'admin' OR NOT EXISTS (SELECT 1 FROM worker_nodes q WHERE q.user_id = p.user_id AND q.verification_reason IS NOT NULL))
-       AND COALESCE(json_extract(n.capabilities_json, '$.client_version'), 0) >= s.min_client_version
-       AND 'evaluator' IN (SELECT value FROM json_each(n.roles_json))
+       SELECT 1 FROM eligible_evaluators n WHERE n.id <> e.node_id AND n.last_seen_at >= ?3
        AND ?4 IN (SELECT value FROM json_each(n.capabilities_json, '$.external_engines'))
        AND (COALESCE(json_array_length(n.capabilities_json, '$.supported_games'), 0) = 0 OR
             ?5 IN (SELECT value FROM json_each(n.capabilities_json, '$.supported_games'))))`,

@@ -7,7 +7,7 @@ import { adminQuery, api } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
 import { cnText, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
-import type { AdminState, AdminUser, Me, Run } from "../types";
+import type { AdminState, AdminUser, Me } from "../types";
 import { ActionButton, Ago, Field, Form, Section, Stamp, Status, Table } from "../ui";
 import { setRunStatus } from "./run";
 
@@ -70,14 +70,20 @@ function Users({ list }: { list: AdminUser[] }) {
             <td>
               <Stamp t={u.created_at} />
             </td>
-            <td className="btns">{actions(u)}</td>
+            <td className="btns">{actions(u)}
+              {(u.verification_reason || u.verification_review) && <>
+                <div>{u.verification_reason ? "账号已停用" : "账号待复核"} · {u.verification_node} · {u.verification_reason ?? u.verification_review}</div>
+                <ActionButton confirm="恢复此账号并清零名下所有节点的证据？"
+                  run={() => api(`/api/v1/admin/users/${u.id}/verification/release`, { body: {} })}>解除校验限制</ActionButton>
+              </>}
+            </td>
           </tr>
         ))}
     </Table>
   );
 }
 
-const Runs = ({ list }: { list: Run[] }) =>
+const Runs = ({ list }: { list: AdminState["runs"] }) =>
   list.length ? (
     <Table head={["训练线", "规格", "进度", "状态", ""]}>
       {list.map((r) => (
@@ -94,7 +100,7 @@ const Runs = ({ list }: { list: Run[] }) =>
             {roundText(r)}
           </td>
           <td>
-            <Status s={r.status} />
+            <Status s={r.status} />{r.verification_pause_reason && <div>{r.verification_pause_reason}</div>}
           </td>
           <td className="btns">
             {r.status === "active" && (
@@ -175,6 +181,7 @@ const Nodes = ({ list, comparisons }: { list: AdminState["nodes"]; comparisons: 
             <td>
               <Status s={n.status} />
               {n.verification_reason && <div>{n.verification_reason}</div>}
+              {n.verification_review && <div>待复核 · {n.verification_review}</div>}
               {n.self_check_failure && <div>最近自查失败 · {n.self_check_failure}</div>}
               {comparisons.filter((f) => f.node_id === n.id).map((f) => (
                 <div key={f.run_id}>{f.title} · 胜负分布异常，四倍抽查 · {f.games} 盘 · p={f.p.toExponential(2)}</div>
@@ -192,8 +199,10 @@ const Nodes = ({ list, comparisons }: { list: AdminState["nodes"]; comparisons: 
                   })
                 }
               >
-                {out ? "解除隔离" : "隔离"}
+                {out ? "解除隔离" : n.verification_review ? "确认停用" : "隔离"}
               </ActionButton>
+              {n.verification_review && <ActionButton run={() => api(`/api/v1/admin/nodes/${n.id}/quarantine`,
+                { body: { quarantined: false } })}>解除校验限制</ActionButton>}
             </td>
           </tr>
         );
@@ -233,6 +242,15 @@ export function Admin() {
       </div>
       {d && me && (
         <>
+          {d.gate.opened_at && <Section title="自动停用已暂停" id="a-gate">
+            <p>{d.gate.reason}</p>
+            <ActionButton confirm="恢复自动停用？待复核节点仍需单独处理。"
+              run={() => api("/api/v1/admin/verification/release", { body: {} })}>恢复自动停用</ActionButton>
+          </Section>}
+          {d.blocked_evaluations.length > 0 && <Section title="评测重排" id="a-retry">
+            {d.blocked_evaluations.map((e) => <p key={e.id}>{e.title} · 第 {e.milestone} 轮 · 连续三次未通过 · {e.rejection_reason}{" "}
+              <ActionButton run={() => api(`/api/v1/admin/evaluations/${e.id}/retry`, { body: {} })}>重新排队</ActionButton></p>)}
+          </Section>}
           <Section id="a-version" title="客户端">
             <Form name="minimum-version" className="form row" onSubmit={async (v) => {
               await api("/api/v1/admin/settings", { method: "PATCH", body: { min_client_version: Number(v.version) } });
