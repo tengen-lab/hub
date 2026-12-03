@@ -23,6 +23,7 @@ export type CostCurrency = "CNY" | "USD";
 export interface ServiceSettings {
   registration_mode: RegistrationMode;
   spot_check_prob: number;
+  min_client_version: number;
   /** 每 GPU 小时单价；null 表示管理员尚未设定，页面不得显示花费。 */
   gpu_hour_rate: number | null;
   cost_currency: CostCurrency;
@@ -47,6 +48,7 @@ export interface UserProfile {
   role: UserRole;
   approval_status: ApprovalStatus;
   can_learn: number;
+  can_evaluate: number;
   invite_code_used: string | null;
   evals_contributed: number;
   games_contributed: number;
@@ -61,6 +63,7 @@ export interface TrainingRunRow {
   title: string;
   game: string;
   arm: string;
+  worker_driver: string | null;
   seed: number;
   status: "active" | "paused" | "completed" | "archived";
   priority: number;

@@ -173,7 +173,7 @@ async function main() {
 
     const approveBob = await jsonReq(`/api/v1/admin/users/${bob.user.id}/approve`, {
       cookie: admin.cookie,
-      body: { approval_status: "approved", can_learn: false },
+      body: { approval_status: "approved", can_learn: false, can_evaluate: true },
     });
     assert.equal(approveBob.status, 200);
 
@@ -243,6 +243,9 @@ async function main() {
       ]);
     }
 
+    const beforeLearning = await jsonReq("/api/v1/dashboard/overview");
+    assert.equal(beforeLearning.data.leaderboard.find((u) => u.user_id === bob.user.id).evals_contributed, 0);
+
     // 4. Round 1 -> 2 on Rust Learner (creates milestone=2)
     await runCmd(BIN, [
       "--config", workerCfgAdmin,
@@ -262,6 +265,8 @@ async function main() {
     assert.equal(runDetail.data.metrics.length, 2);
     assert.equal(runDetail.data.evals.length, 1);
     assert.equal(runDetail.data.evals[0].status, "completed");
+    assert.ok(runDetail.data.evals[0].games_played > 0);
+    assert.equal(runDetail.data.recent_shards.filter((s) => s.status === "consumed").length, 2);
 
     const overview = await jsonReq("/api/v1/dashboard/overview");
     assert.equal(overview.status, 200);
@@ -269,6 +274,7 @@ async function main() {
     assert.ok(bobBoard, "BobGPU must appear on leaderboard");
     assert.ok(bobBoard.evals_contributed >= 256);
     assert.ok(bobBoard.eval_matches_contributed >= 8);
+    assert.equal(bobBoard.eval_matches_contributed, runDetail.data.evals[0].games_played);
 
     console.log(
       `[e2e] PASS: run=${runId} rounds=${runDetail.data.run.current_round}/2 ` +

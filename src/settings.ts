@@ -19,7 +19,7 @@ export function shouldBootstrapFirstUserAdmin(env: Env): boolean {
 export async function getServiceSettings(db: D1Database): Promise<ServiceSettings> {
   const row = await db
     .prepare(
-      `SELECT registration_mode, spot_check_prob, gpu_hour_rate, cost_currency, cost_basis, updated_at
+      `SELECT registration_mode, spot_check_prob, min_client_version, gpu_hour_rate, cost_currency, cost_basis, updated_at
        FROM service_settings WHERE id = 1`,
     )
     .first<ServiceSettings>();
@@ -27,6 +27,7 @@ export async function getServiceSettings(db: D1Database): Promise<ServiceSetting
     row ?? {
       registration_mode: "approval",
       spot_check_prob: 0.05,
+      min_client_version: 2,
       gpu_hour_rate: null,
       cost_currency: "CNY",
       cost_basis: "",
@@ -40,6 +41,7 @@ export async function updateServiceSettings(
   patch: {
     registration_mode?: RegistrationMode;
     spot_check_prob?: number;
+    min_client_version?: number;
     gpu_hour_rate?: number | null;
     cost_currency?: CostCurrency;
     cost_basis?: string;
@@ -54,13 +56,14 @@ export async function updateServiceSettings(
   await db
     .prepare(
       `UPDATE service_settings
-       SET registration_mode = ?, spot_check_prob = ?, gpu_hour_rate = ?,
+       SET registration_mode = ?, spot_check_prob = ?, min_client_version = COALESCE(?, min_client_version), gpu_hour_rate = ?,
            cost_currency = ?, cost_basis = ?, updated_at = ?
        WHERE id = 1`,
     )
     .bind(
       nextMode,
       nextProb,
+      patch.min_client_version ?? null,
       patch.gpu_hour_rate !== undefined ? patch.gpu_hour_rate : cur.gpu_hour_rate,
       patch.cost_currency ?? cur.cost_currency,
       patch.cost_basis ?? cur.cost_basis,

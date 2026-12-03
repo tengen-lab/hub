@@ -7,8 +7,9 @@
 以下操作要先得到站长本人同意，再调用：
 
 - 授予学习权限：`can_learn: true`，或邀请码的 `grants_learn: true`。有这个权限的账号能改动主力权重。
+- 授予评测权限（`can_evaluate: true`）。
 - 把 `registration_mode` 改成 `open`。
-- 停用账号；归档训练线。
+- 停用账号；归档训练线；裁定有争议的评测。
 
 接口不会拦这些操作，靠调用的人遵守。
 
@@ -31,19 +32,24 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 
 | 操作 | 请求 | 字段 |
 |---|---|---|
-| 看全部状态 | `GET /api/v1/admin/state` | 返回设置、用户、邀请码、训练线、节点 |
-| 看操作记录 | `GET /api/v1/admin/audit` | `limit` 1 到 200，默认 50；翻页用 `before=<上一页最后一条的 id>`。`actor_key_name` 为空表示本人在网页上操作 |
-| 审批、停用用户 | `POST /api/v1/admin/users/:id/approve` | `approval_status`：`pending`、`approved`、`rejected`、`suspended`；`can_learn` 可选 |
+| 看全部状态 | `GET /api/v1/admin/state` | 返回设置、用户、邀请码、训练线、节点；`comparisons` 为需四倍抽查的节点，`disputes` 列出有争议的两份成绩及其报告 |
+| 看操作记录 | `GET /api/v1/admin/audit` | `limit` 1 到 200，默认 50；翻页用 `before=<上一页最后一条的 id>`。系统停用节点的操作为 `system.node.quarantine`，详情中 `source` 为 `system` |
+| 审批、停用用户 | `POST /api/v1/admin/users/:id/approve` | `approval_status`：`pending`、`approved`、`rejected`、`suspended`；`can_learn`、`can_evaluate` 可选 |
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
 | 暂停、恢复、归档、调优先级 | `PATCH /api/v1/admin/runs/:id` | `status`：`active`、`paused`、`completed`、`archived`；`priority` 整数，大的先派 |
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
-| 准入方式、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`spot_check_prob`：0 到 1，目前只保存，调度还没有用到。只改传了的字段 |
+| 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 2；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
+| 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |
 | 建邀请码 | `POST /api/v1/admin/invites` | `note`、`max_uses`（默认 5）、`grants_learn`（默认否）、`code`（不填则自动生成） |
 | 隔离、解除隔离节点 | `POST /api/v1/admin/nodes/:id/quarantine` | `quarantined`：`true` 或 `false` |
 
+`self_check_failure` 显示最近一次设备自查失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
+
+节点的 `verification_reason` 记录校验停用原因。非管理员账号名下有节点因校验停用时，所有节点暂停领任务。管理员解除该节点隔离后，其累积证据清零。
+
 两处容易出错：
 
-- 审批接口不传 `approval_status` 时按 `approved` 处理。只想改学习权限时，也要把账号当前的状态一起传上。
+- 审批接口不传 `approval_status` 时按 `approved` 处理。只想改学习或评测权限时，也要把账号当前的状态一起传上。
 - 公告发布后不能改也不能删，写错了只能再发一条更正。公告会公开显示，写给外行看：发生了什么、为什么、现在怎么样。
 
 ## 建训练线
@@ -72,7 +78,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 
 新训练线建好就是 `active`，有节点在线会立刻开始派任务。
 
-评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。
+评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。同一条线使用同一种驱动。
 
 ## 出错时
 

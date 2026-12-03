@@ -22,7 +22,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     });
     expect(blockedKey.status).toBe(403);
 
-    // Admin approves Bob (actor/evaluator only, can_learn=false)
+    // Approval alone grants self-play.
     const appRes = await ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, {
       cookie: admin.cookie,
       body: { approval_status: "approved", can_learn: false },
@@ -43,13 +43,16 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
         node_name: "bob-4090",
         machine_fingerprint: "fp-bob-1",
         roles: ["actor", "evaluator"],
-        capabilities: { gpu_name: "RTX 4090", cpu_cores: 16, python_available: true, supported_games: ["go9"] },
+        capabilities: { client_version: 2, gpu_name: "RTX 4090", cpu_cores: 16, python_available: true, supported_games: ["go9"] },
       },
     });
     expect(regBob.status).toBe(200);
     const bobNode = (await regBob.json()) as { node_id: string; allowed_roles: string[]; can_learn: boolean };
     expect(bobNode.can_learn).toBe(false);
-    expect(bobNode.allowed_roles).toEqual(["actor", "evaluator"]);
+    expect(bobNode.allowed_roles).toEqual(["actor"]);
+    expect((await ctx.request("/api/v1/tasks/lease", { key: bobKey,
+      body: { node_id: bobNode.node_id, roles: ["evaluator"], games: [] },
+    })).status).toBe(403);
 
     // Bob trying to lease as learner gets 403
     const forbiddenLease = await ctx.request("/api/v1/tasks/lease", {
@@ -113,6 +116,10 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     });
     const workerUser = await ctx.signupAndLogin("actor@tengen.local", { name: "SpinActor" });
 
+    expect((await ctx.request(`/api/v1/admin/users/${workerUser.user.id}/approve`, {
+      cookie: admin.cookie, body: { can_evaluate: true },
+    })).status).toBe(200);
+
     // Device authorization flow -> key exchange
     const dcRes = await ctx.request("/api/auth/device/code", {
       body: { client_id: "tengen-worker", scope: "worker:all" },
@@ -167,12 +174,12 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Register Learner + Actor nodes
     const learnerNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
       key: learnKey,
-      body: { node_name: "a100-learner", machine_fingerprint: "fp-l", roles: ["learner"], capabilities: { gpu_name: "A100", cpu_cores: 16 } },
+      body: { node_name: "a100-learner", machine_fingerprint: "fp-l", roles: ["learner"], capabilities: { client_version: 2, gpu_name: "A100", cpu_cores: 16 } },
     })).json()) as { node_id: string }).node_id;
 
     const actorNodeId = ((await (await ctx.request("/api/v1/nodes/register", {
       key: actorKey,
-      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { gpu_name: "2080 Ti", cpu_cores: 16, external_engines: ["katago"] } },
+      body: { node_name: "2080ti-actor", machine_fingerprint: "fp-a", roles: ["actor", "evaluator"], capabilities: { client_version: 2, gpu_name: "2080 Ti", cpu_cores: 16, external_engines: ["katago"] } },
     })).json()) as { node_id: string }).node_id;
 
     // Before r=1 exists, Actor gets null lease
@@ -212,8 +219,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           loss_policy: 1.0,
           loss_value: 0.4,
           wall_sec: 1.2,
-          ingested_shard_ids: [],
-          rejected_shard_ids: [],
+          shard_verdicts: [],
         },
       },
     });
@@ -233,7 +239,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           node_id: actorNodeId,
           report: {
             kind: "self_play_done",
-            model_round: 1,
+            model_round: 1, model_rounds: [1],
             evals_spent: 320,
             games_count: 6,
             rows_count: 90,
@@ -244,6 +250,11 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       });
       expect(spComp.status).toBe(200);
     }
+
+    const preLearn = (await (await ctx.request("/api/v1/dashboard/overview")).json()) as any;
+    expect(preLearn.leaderboard.find((u: any) => u.display_name === "SpinActor")).toMatchObject({
+      evals_contributed: 0, games_contributed: 0,
+    });
 
     // Learner leases round 1 -> 2 (milestone_interval=2 -> is a milestone)
     const l2Resp = (await (await ctx.request("/api/v1/tasks/lease", {
@@ -274,8 +285,8 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
           loss_policy: 0.75,
           loss_value: 0.3,
           wall_sec: 1.0,
-          ingested_shard_ids: shardIds,
-          rejected_shard_ids: [],
+          shard_verdicts: shardIds.map((shard_id: string) => ({ shard_id, outcome: "ingested", reason: null,
+            outcomes: [], log_e: null, evals_verified: 300, games_verified: 5 })),
         },
       },
     });
@@ -289,22 +300,12 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(evLease.lease.payload.kind).toBe("eval_milestone");
     expect(evLease.lease.payload.milestone).toBe(2);
 
-    await upload(ctx, actor, evLease.lease.lease_id, "report", '{"win_rate":0.75}');
+    await upload(ctx, actor, evLease.lease.lease_id, "report", JSON.stringify({
+      milestone: 2, game: "go9", win_rate: 0.75, games_played: 8, elo_estimate: 190.9, wins: 6, draws: 0, losses: 2,
+      sample_games: [{ game_id: "g1", opponent: "base", rule: "tromp_taylor", result: "win", tengen_color: "black", moves: [40, 20, 41], moves_uci: ["E5", "C3", "F5"] }],
+    }));
     const evComp = await ctx.request(`/api/v1/tasks/${evLease.lease.lease_id}/complete`, {
-      key: actorKey,
-      body: {
-        node_id: actorNodeId,
-        report: {
-          kind: "eval_done",
-          milestone: 2,
-          elo_estimate: 190.9,
-          win_rate: 0.75,
-          games_played: 8,
-          wall_sec: 0.5,
-          summary_json: { wins: 6, losses: 2 },
-          sample_games: [{ game_id: "g1", opponent: "base", rule: "tromp_taylor", result: "win", tengen_color: "black", moves: [40, 20, 41], moves_uci: ["E5", "C3", "F5"] }],
-        },
-      },
+      key: actorKey, body: { node_id: actorNodeId, report: { kind: "eval_done", milestone: 2, wall_sec: 0.5 } },
     });
     expect(evComp.status).toBe(200);
 
@@ -317,7 +318,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(detail.evals).toHaveLength(1);
     expect(detail.evals[0].win_rate).toBeCloseTo(0.75);
     expect(detail.evals[0].matches).toEqual([
-      { anchor: "base", kind: "internal", our_budget: null, anchor_budget: null, rule: null, games: 8, wins: 6, draws: null, losses: 2, score: 0.75 },
+      { anchor: "base", kind: "internal", our_budget: null, anchor_budget: null, rule: null, games: 8, wins: 6, draws: 0, losses: 2, score: 0.75 },
     ]);
     // Rows written before migration 0002 have no matches_json and are normalised on read
     await ctx.env.DB.exec("UPDATE eval_results SET matches_json = NULL");
@@ -329,8 +330,8 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     ]);
     expect(ov.latest_sample).toMatchObject({ run_id: runId, game: "go9", record: { moves: [40, 20, 41] } });
     const spinEntry = ov.leaderboard.find((u) => u.display_name === "SpinActor");
-    expect(spinEntry.evals_contributed).toBe(640);
-    expect(spinEntry.games_contributed).toBe(12);
+    expect(spinEntry.evals_contributed).toBe(600);
+    expect(spinEntry.games_contributed).toBe(10);
     expect(spinEntry.eval_matches_contributed).toBe(8);
   });
 
@@ -403,7 +404,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(ttlDays).toBeLessThan(91);
     const workerKey = ((await (await mint(admin.cookie, { name: "gpu" })).json()) as { key: string }).key;
 
-    const node = { node_name: "n", machine_fingerprint: "f", roles: ["actor"], capabilities: {} };
+    const node = { node_name: "n", machine_fingerprint: "f", roles: ["actor"], capabilities: { client_version: 2 } };
     const nodeId = ((await (await ctx.request("/api/v1/nodes/register", { key: workerKey, body: node })).json()) as { node_id: string })
       .node_id;
 

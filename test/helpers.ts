@@ -99,7 +99,7 @@ type Ctx = Pick<ReturnType<typeof createTestEnv>, "request">;
 export async function requestUpload(ctx: Ctx, node: TestNode, leaseId: string, kind: string, content: string, extra = {}) {
   return ctx.request(`/api/v1/tasks/${leaseId}/uploads`, {
     key: node.key,
-    body: { node_id: node.nodeId, kind, size_bytes: content.length, sha256: await sha256(content), ...extra },
+    body: { node_id: node.nodeId, kind, size_bytes: new TextEncoder().encode(content).length, sha256: await sha256(content), ...extra },
   });
 }
 

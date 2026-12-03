@@ -1,0 +1,66 @@
+import { expect } from "vitest";
+import { createTestEnv, type TestNode, upload } from "./helpers";
+
+export type Ctx = ReturnType<typeof createTestEnv>;
+export interface Lease {
+  lease_id: string;
+  payload: Record<string, any>;
+}
+
+/** 一个管理员账号，带一台学习节点和一台对弈 + 评测节点。 */
+export async function setup(run: Record<string, unknown> = {}) {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+  const keyRes = await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "k" } });
+  const key = ((await keyRes.json()) as { key: string }).key;
+  const node = async (name: string, roles: string[], external_engines: string[] = [], workerKey = key): Promise<TestNode> => {
+    const res = await ctx.request("/api/v1/nodes/register", {
+      key: workerKey,
+      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { client_version: 2, external_engines } },
+    });
+    return { key: workerKey, nodeId: ((await res.json()) as { node_id: string }).node_id };
+  };
+  const created = await ctx.request("/api/v1/admin/runs", {
+    cookie: admin.cookie,
+    body: { title: "t", game: "go9", arm: "b3c128", shards_per_round: 1, milestone_interval: 2, ...run },
+  });
+  const runRow = ((await created.json()) as { run: { id: string; target_rounds: number } }).run;
+  return { ctx, node, admin, run: runRow, learner: await node("learner", ["learner"]), actor: await node("actor", ["actor", "evaluator"]) };
+}
+
+export async function lease(ctx: Ctx, n: TestNode, role: string, driver = "pytorch") {
+  const res = await ctx.request("/api/v1/tasks/lease", {
+    key: n.key,
+    body: { node_id: n.nodeId, roles: [role], games: [], driver },
+  });
+  return ((await res.json()) as { lease: Lease | null }).lease;
+}
+
+export const complete = (ctx: Ctx, n: TestNode, leaseId: string, report: Record<string, unknown>) =>
+  ctx.request(`/api/v1/tasks/${leaseId}/complete`, { key: n.key, body: { node_id: n.nodeId, report } });
+
+export function verdict(shard_id: string, overrides = {}) {
+  return { shard_id, outcome: "ingested", reason: null, outcomes: [], log_e: null, evals_verified: 60, games_verified: 2, ...overrides };
+}
+
+export async function prepareRound(ctx: Ctx, n: TestNode, l: Lease) {
+  for (const kind of ["actor_model", "resume", ...(l.payload.is_milestone ? ["milestone"] : [])]) {
+    await upload(ctx, n, l.lease_id, kind, `${kind}_${l.payload.target_round}`);
+  }
+}
+
+export async function learnRound(ctx: Ctx, n: TestNode) {
+  const l = (await lease(ctx, n, "learner"))!;
+  await prepareRound(ctx, n, l);
+  const res = await complete(ctx, n, l.lease_id, { kind: "learn_done", shard_verdicts: l.payload.shards.map((s: any) => verdict(s.shard_id)) });
+  expect(res.status).toBe(200);
+  return l;
+}
+
+export async function playShard(ctx: Ctx, n: TestNode) {
+  const l = (await lease(ctx, n, "actor"))!;
+  await upload(ctx, n, l.lease_id, "shard", `shard_${l.lease_id}`);
+  expect((await complete(ctx, n, l.lease_id, { kind: "self_play_done", model_rounds: [l.payload.model_round], evals_spent: 64 })).status).toBe(200);
+  return l;
+}
+

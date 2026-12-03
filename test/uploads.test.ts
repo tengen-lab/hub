@@ -3,60 +3,7 @@ import worker from "../src/index";
 import { sweepArtifacts } from "../src/uploads";
 import { createTestEnv, putBlob, requestUpload, type TestNode, upload } from "./helpers";
 
-type Ctx = ReturnType<typeof createTestEnv>;
-interface Lease {
-  lease_id: string;
-  payload: Record<string, any>;
-}
-
-/** 一个管理员账号，带一台学习节点和一台对弈 + 评测节点。 */
-async function setup(run: Record<string, unknown> = {}) {
-  const ctx = createTestEnv();
-  const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
-  const keyRes = await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "k" } });
-  const key = ((await keyRes.json()) as { key: string }).key;
-  const node = async (name: string, roles: string[], external_engines: string[] = []): Promise<TestNode> => {
-    const res = await ctx.request("/api/v1/nodes/register", {
-      key,
-      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { external_engines } },
-    });
-    return { key, nodeId: ((await res.json()) as { node_id: string }).node_id };
-  };
-  const created = await ctx.request("/api/v1/admin/runs", {
-    cookie: admin.cookie,
-    body: { title: "t", game: "go9", arm: "b3c128", shards_per_round: 1, milestone_interval: 2, ...run },
-  });
-  const runRow = ((await created.json()) as { run: { id: string; target_rounds: number } }).run;
-  return { ctx, node, run: runRow, learner: await node("learner", ["learner"]), actor: await node("actor", ["actor", "evaluator"]) };
-}
-
-async function lease(ctx: Ctx, n: TestNode, role: string, driver = "pytorch") {
-  const res = await ctx.request("/api/v1/tasks/lease", {
-    key: n.key,
-    body: { node_id: n.nodeId, roles: [role], games: [], driver },
-  });
-  return ((await res.json()) as { lease: Lease | null }).lease;
-}
-
-const complete = (ctx: Ctx, n: TestNode, leaseId: string, report: Record<string, unknown>) =>
-  ctx.request(`/api/v1/tasks/${leaseId}/complete`, { key: n.key, body: { node_id: n.nodeId, report } });
-
-async function learnRound(ctx: Ctx, n: TestNode, ingest: (l: Lease) => string[] = (l) => l.payload.shards.map((s: any) => s.shard_id)) {
-  const l = (await lease(ctx, n, "learner"))!;
-  for (const kind of ["actor_model", "resume", ...(l.payload.is_milestone ? ["milestone"] : [])]) {
-    await upload(ctx, n, l.lease_id, kind, `${kind}_${l.payload.target_round}`);
-  }
-  const res = await complete(ctx, n, l.lease_id, { kind: "learn_done", ingested_shard_ids: ingest(l), rejected_shard_ids: [] });
-  expect(res.status).toBe(200);
-  return l;
-}
-
-async function playShard(ctx: Ctx, n: TestNode) {
-  const l = (await lease(ctx, n, "actor"))!;
-  await upload(ctx, n, l.lease_id, "shard", `shard_${l.lease_id}`);
-  expect((await complete(ctx, n, l.lease_id, { kind: "self_play_done", evals_spent: 64 })).status).toBe(200);
-  return l;
-}
+import { setup, lease, complete, verdict, prepareRound, learnRound, playShard, type Ctx } from "./training";
 
 const runState = (ctx: Ctx, id: string) =>
   ctx.env.DB.prepare("SELECT current_round, status FROM training_runs WHERE id = ?").bind(id).first();
@@ -97,7 +44,18 @@ describe("open-ended runs", () => {
     await learnRound(ctx, learner);
     const l = await playShard(ctx, actor);
     const other = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?").bind(l.lease_id).first<{ id: string }>();
-    await learnRound(ctx, learner, () => ["shard_not_offered"]);
+    const current = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, current);
+    const foreign = await playShard(ctx, actor);
+    const foreignId = await ctx.env.DB.prepare("SELECT id FROM selfplay_shards WHERE lease_id = ?")
+      .bind(foreign.lease_id).first<string>("id");
+    for (const bad of [[verdict(foreignId!, { outcome: "inconsistent" })], [], [verdict(other!.id), verdict(other!.id)]]) {
+      const rejected = await complete(ctx, learner, current.lease_id, { kind: "learn_done", shard_verdicts: bad });
+      expect(rejected.status).toBe(400);
+    }
+    expect((await complete(ctx, learner, current.lease_id, {
+      kind: "learn_done", shard_verdicts: [verdict(other!.id, { outcome: "deferred" })],
+    })).status).toBe(200);
     const row = await ctx.env.DB.prepare("SELECT status FROM selfplay_shards WHERE id = ?").bind(other!.id).first();
     expect(row).toEqual({ status: "pending" });
 
@@ -152,6 +110,7 @@ describe("artifact uploads", () => {
     const done = async () => {
       const res = await complete(ctx, learner, l.lease_id, {
         kind: "learn_done",
+        shard_verdicts: [],
         actor_model: { object_key: "runs/other/model.pt", sha256: "x", size_bytes: 1 },
       });
       return [res.status, await res.json()];
@@ -182,7 +141,7 @@ describe("artifact uploads", () => {
   });
 
   it("sweeps abandoned files, consumed shards and old checkpoints but keeps milestones and current weights", async () => {
-    const { ctx, learner, actor } = await setup();
+    const { ctx, learner, actor } = await setup({ max_model_lag_rounds: 4 });
     await learnRound(ctx, learner);
     for (let i = 0; i < 5; i++) {
       await playShard(ctx, actor);
@@ -202,7 +161,7 @@ describe("artifact uploads", () => {
       ).results;
     await sweepArtifacts(ctx.env, Date.now() + 2 * day);
     expect(await rows()).toEqual([
-      { kind: "actor_model", rounds: "4,5,6" },
+      { kind: "actor_model", rounds: "2,3,4,5,6" },
       { kind: "milestone", rounds: "2,4,6" },
       { kind: "resume", rounds: "4,5,6" },
       { kind: "shard", rounds: "1,2,3,4,5" },
@@ -210,6 +169,6 @@ describe("artifact uploads", () => {
     await worker.scheduled({} as ScheduledController, ctx.env);
     await sweepArtifacts(ctx.env, Date.now() + 8 * day);
     expect((await rows()).map((r) => r.kind)).toEqual(["actor_model", "milestone", "resume"]);
-    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(9);
+    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(11);
   });
 });

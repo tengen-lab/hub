@@ -7,11 +7,11 @@ import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } 
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
-  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }] =
+  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, { results: comparisons }, { results: disputes }] =
     await Promise.all([
       env.DB.prepare(
         `SELECT u.id, u.email, u.name, p.display_name, p.role, p.approval_status,
-                p.can_learn, p.invite_code_used, p.evals_contributed, p.games_contributed,
+                p.can_learn, (p.role = 'admin' OR p.can_evaluate) AS can_evaluate, p.invite_code_used, p.evals_contributed, p.games_contributed,
                 p.eval_matches_contributed, p.created_at
          FROM "user" u
          JOIN user_profiles p ON p.user_id = u.id
@@ -24,10 +24,19 @@ export async function getAdminState(env: Env) {
         `SELECT * FROM training_runs ORDER BY priority DESC, created_at DESC`,
       ).all(),
       env.DB.prepare(
-        `SELECT n.*, p.display_name AS owner_name
+        `SELECT n.*, p.display_name AS owner_name,
+           (SELECT l.error_text FROM task_leases l WHERE l.node_id = n.id AND l.status = 'failed'
+             AND instr(l.error_text, 'device_self_check_failed') = 1 ORDER BY l.completed_at DESC LIMIT 1) AS self_check_failure
          FROM worker_nodes n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,
+      ).all(),
+      env.DB.prepare("SELECT f.*, r.title FROM node_comparison_flags f JOIN training_runs r ON r.id = f.run_id").all(),
+      env.DB.prepare(
+        `SELECT a.id, r.title, a.milestone, a.repeat_p, a.matches_json AS first_matches, b.matches_json AS second_matches,
+            a.report_key AS first_report, b.report_key AS second_report, a.node_id AS first_node, b.node_id AS second_node
+         FROM eval_results a JOIN eval_results b ON b.run_id = a.run_id AND b.milestone = a.milestone AND b.attempt = 2
+         JOIN training_runs r ON r.id = a.run_id WHERE a.status = 'disputed'`,
       ).all(),
     ]);
 
@@ -36,7 +45,7 @@ export async function getAdminState(env: Env) {
     users,
     invites,
     runs,
-    nodes,
+    nodes, comparisons, disputes,
   };
 }
 
@@ -67,6 +76,7 @@ export async function handleAdminSettingsPatch(
   body: {
     registration_mode?: unknown;
     spot_check_prob?: unknown;
+    min_client_version?: number;
     gpu_hour_rate?: unknown;
     cost_currency?: unknown;
     cost_basis?: unknown;
@@ -76,6 +86,11 @@ export async function handleAdminSettingsPatch(
   if (mode !== undefined && mode !== "approval" && mode !== "invite" && mode !== "open") {
     return Response.json({ error: "Invalid registration_mode" }, { status: 400 });
   }
+  if (body.min_client_version !== undefined && (!Number.isSafeInteger(body.min_client_version) || body.min_client_version < 0)) {
+    return Response.json({ error: "min_client_version must be a non-negative integer" }, { status: 400 });
+  }
+  if (body.spot_check_prob !== undefined && (typeof body.spot_check_prob !== "number" || !Number.isFinite(body.spot_check_prob) ||
+      body.spot_check_prob < 0 || body.spot_check_prob > 1)) return Response.json({ error: "spot_check_prob must be in 0..1" }, { status: 400 });
   const rate = body.gpu_hour_rate;
   if (
     rate !== undefined &&
@@ -89,6 +104,7 @@ export async function handleAdminSettingsPatch(
     return Response.json({ error: "cost_currency must be CNY or USD" }, { status: 400 });
   }
   await updateServiceSettings(env.DB, {
+    min_client_version: body.min_client_version,
     registration_mode: mode as RegistrationMode | undefined,
     spot_check_prob:
       body.spot_check_prob !== undefined ? Number(body.spot_check_prob) : undefined,
@@ -105,26 +121,31 @@ export async function handleAdminUserApprove(
   env: Env,
   admin: Identity,
   userId: string,
-  body: { approval_status?: ApprovalStatus; can_learn?: boolean },
+  body: { approval_status?: ApprovalStatus; can_learn?: boolean; can_evaluate?: boolean },
 ) {
   const status: ApprovalStatus = body.approval_status ?? "approved";
   if (!["pending", "approved", "rejected", "suspended"].includes(status)) {
     return Response.json({ error: "Invalid approval_status" }, { status: 400 });
   }
+  if (body.can_evaluate !== undefined && typeof body.can_evaluate !== "boolean") {
+    return Response.json({ error: "can_evaluate must be boolean" }, { status: 400 });
+  }
+  const canEvaluate = body.can_evaluate === undefined ? null : Number(body.can_evaluate);
   const canLearn = body.can_learn === undefined ? null : body.can_learn ? 1 : 0;
   const { meta } = await env.DB.prepare(
     `UPDATE user_profiles
      SET approval_status = ?,
-         can_learn = COALESCE(?, can_learn),
+         can_learn = COALESCE(?, can_learn), can_evaluate = COALESCE(?, can_evaluate),
          updated_at = ?
      WHERE user_id = ?`,
   )
-    .bind(status, canLearn, new Date().toISOString(), userId)
+    .bind(status, canLearn, canEvaluate, new Date().toISOString(), userId)
     .run();
   if (!meta.changes) return Response.json({ error: "User not found" }, { status: 404 });
   await writeAudit(env.DB, admin, "admin.user.update", "user", userId, {
     approval_status: status,
     can_learn: canLearn,
+    can_evaluate: canEvaluate,
   });
   return Response.json({ ok: true });
 }
@@ -288,7 +309,9 @@ export async function handleAdminNodeQuarantine(
   quarantine: boolean,
 ) {
   const { meta } = await env.DB.prepare(
-    `UPDATE worker_nodes SET status = ?, current_run_id = NULL, current_role = NULL WHERE id = ?`,
+    `UPDATE worker_nodes SET status = ?1, current_run_id = NULL, current_role = NULL,
+       verification_reason = CASE WHEN ?1 = 'idle' THEN NULL ELSE verification_reason END,
+       evidence = CASE WHEN ?1 = 'idle' THEN 0 ELSE evidence END WHERE id = ?2`,
   )
     .bind(quarantine ? "quarantined" : "idle", nodeId)
     .run();

@@ -330,8 +330,10 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   const summary = useMemo(() => summarize(d.evals, anchor), [d.evals, anchor]);
   const spec = useMemo(() => strengthSpec(summary, metric), [summary, metric]);
   const { groups, group, latest, strongest } = summary;
-  const running = d.evals.find((e) => e.status === "running" || e.status === "pending");
-  const wait = running && <p className="ev-wait num">第 {running.milestone} 轮等待评测结果</p>;
+  const pending = d.evals.filter((e) => e.status !== "completed");
+  const wait = pending.length ? pending.map((e) => (
+    <p key={e.milestone} className="ev-wait num">第 {e.milestone} 轮<Status s={e.status} /></p>
+  )) : null;
   if (!group || !latest) return wait || <p className="quiet">还没有评测结果。</p>;
   const p = group.points.find((x) => x.milestone === picked) ?? strongest ?? latest;
   return (

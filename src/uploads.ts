@@ -55,16 +55,16 @@ export async function requestUpload(
   body: { node_id?: unknown; kind?: unknown; size_bytes?: unknown; sha256?: unknown },
 ): Promise<Response> {
   const lease = await env.DB.prepare(
-    `SELECT id, run_id, role, model_round, milestone, status FROM task_leases
+    `SELECT id, run_id, role, model_round, milestone, status, json_extract(payload_json, '$.kind') AS task_kind FROM task_leases
      WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, String(body.node_id ?? ""), identity.id)
-    .first<LeaseRef & { status: string }>();
+    .first<LeaseRef & { status: string; task_kind: string }>();
   if (!lease) return fail(404, "lease_not_found");
   if (lease.status !== "leased") return fail(409, `lease_not_active_${lease.status}`);
 
   const kind = body.kind as ArtifactKind;
-  if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || !allowed(kind, lease)) {
+  if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || !allowed(kind, lease) || lease.task_kind === "verify_eval") {
     return fail(400, "artifact_kind_not_expected");
   }
   const size = body.size_bytes;
@@ -91,11 +91,16 @@ export async function requestUpload(
     .bind(lease.id, kind)
     .first<{ sha256: string; size_bytes: number }>();
   // 链接只允许写入不存在的文件；内容变了就先删掉上一次传的
-  if (old && (old.sha256 !== sha256 || old.size_bytes !== size)) await env.ARTIFACT_BUCKET.delete(key);
-  await env.DB.prepare(
+  if (old && (old.sha256 !== sha256 || old.size_bytes !== size)) {
+    if (kind === "report") return fail(409, "report_already_registered");
+    await env.ARTIFACT_BUCKET.delete(key);
+  }
+  const grant = await env.DB.prepare(
     `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, object_key, sha256, size_bytes, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (lease_id, kind) DO UPDATE SET sha256 = excluded.sha256, size_bytes = excluded.size_bytes`,
+     ON CONFLICT (lease_id, kind) DO UPDATE SET sha256 = excluded.sha256, size_bytes = excluded.size_bytes
+       WHERE uploads.status = 'issued' AND (uploads.kind <> 'report' OR
+         (uploads.sha256 = excluded.sha256 AND uploads.size_bytes = excluded.size_bytes))`,
   )
     .bind(
       `up_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
@@ -110,6 +115,7 @@ export async function requestUpload(
       new Date(now).toISOString(),
     )
     .run();
+  if (!grant.meta.changes) return fail(409, "artifact_already_registered");
   return Response.json(await issueBlobUpload(env, origin, { key, size, sha256 }), { status: 201 });
 }
 
@@ -157,6 +163,7 @@ export async function sweepArtifacts(env: Env, now = Date.now()): Promise<number
         OR (u.status = 'committed' AND u.kind = 'shard' AND u.created_at < ?2 AND s.status IN ('consumed', 'quarantined'))
         OR (u.status = 'committed' AND u.kind IN ('resume', 'actor_model') AND u.created_at < ?1
             AND u.round <= r.current_round - ?3
+            AND (u.kind = 'resume' OR u.round < r.current_round - r.max_model_lag_rounds)
             AND u.object_key IS NOT r.latest_resume_key AND u.object_key IS NOT r.latest_actor_model_key)
      LIMIT 500`,
   )

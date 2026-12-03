@@ -1,3 +1,5 @@
+import { resolveEvaluation } from "./eval-comparisons";
+import { compareNodes } from "./node-comparisons";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import {
@@ -144,6 +146,7 @@ app.get("/api/v1/me", async (c) => {
       role: profile.role,
       approval_status: profile.approval_status,
       can_learn: profile.can_learn === 1 || profile.role === "admin",
+      can_evaluate: profile.can_evaluate === 1 || profile.role === "admin",
       allowed_roles: identity.allowedRoles,
       evals_contributed: profile.evals_contributed,
       games_contributed: profile.games_contributed,
@@ -255,7 +258,8 @@ app.post("/api/v1/nodes/register", async (c) => {
   if (!body?.node_name || !body?.machine_fingerprint) {
     return c.json({ error: "node_name and machine_fingerprint required" }, 400);
   }
-  return c.json(await registerNode(c.env, c.get("identity"), body));
+  const registered = await registerNode(c.env, c.get("identity"), body);
+  return "error" in registered ? c.json(registered, 426) : c.json(registered);
 });
 
 app.post("/api/v1/tasks/lease", async (c) => {
@@ -323,7 +327,7 @@ app.patch("/api/v1/admin/settings", async (c) =>
 );
 
 app.post("/api/v1/admin/users/:id/approve", async (c) => {
-  const body = await readJson<{ approval_status?: ApprovalStatus; can_learn?: boolean }>(c.req.raw);
+  const body = await readJson<{ approval_status?: ApprovalStatus; can_learn?: boolean; can_evaluate?: boolean }>(c.req.raw);
   return handleAdminUserApprove(c.env, c.get("identity"), c.req.param("id"), body ?? {});
 });
 
@@ -346,6 +350,11 @@ app.post("/api/v1/admin/runs/:id/notices", async (c) =>
   handleAdminCreateNotice(c.env, c.get("identity"), c.req.param("id"), (await readJson(c.req.raw)) ?? {}),
 );
 
+app.post("/api/v1/admin/evaluations/:id/resolve", async (c) => {
+  const body = await readJson<{ decision?: unknown }>(c.req.raw);
+  return resolveEvaluation(c.env.DB, c.get("identity"), Number(c.req.param("id")), body?.decision);
+});
+
 app.post("/api/v1/admin/nodes/:id/quarantine", async (c) => {
   const body = await readJson<{ quarantined?: boolean }>(c.req.raw);
   return handleAdminNodeQuarantine(c.env, c.get("identity"), c.req.param("id"), body?.quarantined ?? true);
@@ -361,7 +370,7 @@ app.notFound((c) => c.env.ASSETS.fetch(c.req.raw));
 export default {
   fetch: app.fetch,
   async scheduled(_event, env) {
-    const deleted = await sweepArtifacts(env);
+    const [deleted] = await Promise.all([sweepArtifacts(env), compareNodes(env.DB)]);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
   },
 } satisfies ExportedHandler<Env>;

@@ -30,11 +30,12 @@ export interface Throttled {
 }
 
 export function rolesForProfile(
-  profile: Pick<UserProfile, "role" | "approval_status" | "can_learn">,
+  profile: Pick<UserProfile, "role" | "approval_status" | "can_learn" | "can_evaluate">,
   permissionsRaw?: unknown,
 ): WorkerRole[] {
   if (profile.approval_status !== "approved") return [];
-  const baseAllowed = new Set<WorkerRole>(["actor", "evaluator"]);
+  const baseAllowed = new Set<WorkerRole>(["actor"]);
+  if (profile.role === "admin" || profile.can_evaluate === 1) baseAllowed.add("evaluator");
   if (profile.role === "admin" || profile.can_learn === 1) {
     baseAllowed.add("learner");
   }
@@ -61,12 +62,8 @@ export function rolesForProfile(
   return out;
 }
 
-export function profilePermissions(profile: Pick<UserProfile, "role" | "can_learn">): Record<string, string[]> {
-  const roles = ["actor", "evaluator"];
-  if (profile.role === "admin" || profile.can_learn === 1) {
-    roles.push("learner");
-  }
-  return { worker: roles };
+export function profilePermissions(profile: UserProfile): Record<string, string[]> {
+  return { worker: rolesForProfile(profile) };
 }
 
 export const ADMIN_KEY_PERMISSIONS: Record<string, string[]> = { admin: ["manage"] };

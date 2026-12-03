@@ -57,7 +57,7 @@ export async function getDashboardOverview(env: Env) {
         `SELECT run_id, milestone, status, win_rate, elo_estimate, games_played, completed_at, matches_json,
               CASE WHEN matches_json IS NULL THEN summary_json END AS summary_json,
               CASE WHEN matches_json IS NULL THEN json_extract(sample_games_json, '$[0].opponent') END AS sample_opponent
-       FROM eval_results ORDER BY run_id, milestone ASC`,
+       FROM eval_results WHERE status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')) ORDER BY run_id, milestone ASC`,
       ).all<Record<string, unknown>>(),
       env.DB.prepare(
         `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
@@ -84,7 +84,7 @@ export async function getDashboardOverview(env: Env) {
       milestone: e.milestone,
       status: e.status,
       completed_at: e.completed_at,
-      elo_estimate: e.elo_estimate,
+      elo_estimate: e.status === "completed" ? e.elo_estimate : null,
       matches: matchesForRow(e),
     });
   }
@@ -157,7 +157,7 @@ export async function getRunDetail(env: Env, runId: string) {
       `SELECT e.*, p.display_name AS evaluator_owner
        FROM eval_results e
        LEFT JOIN user_profiles p ON p.user_id = e.user_id
-       WHERE e.run_id = ?
+       WHERE e.run_id = ? AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
        ORDER BY e.milestone ASC`,
     )
       .bind(runId)
@@ -212,7 +212,9 @@ export async function getRunDetail(env: Env, runId: string) {
   return {
     run,
     metrics: metricsRes.results ?? [],
-    evals: (evalsRes.results ?? []).map((e) => ({ ...e, matches: matchesForRow(e) })),
+    evals: evalsRes.results.map((e) => e.status === "completed"
+      ? { ...e, matches: matchesForRow(e) }
+      : { id: e.id, milestone: e.milestone, status: e.status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     notices: noticesRes.results ?? [],

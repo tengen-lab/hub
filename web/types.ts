@@ -204,6 +204,7 @@ export interface Me {
     role: UserRole;
     approval_status: ApprovalStatus;
     can_learn: boolean;
+    can_evaluate: boolean;
     allowed_roles: WorkerRole[];
     evals_contributed: number;
     games_contributed: number;
@@ -247,6 +248,7 @@ export interface AdminUser {
   role: UserRole;
   approval_status: ApprovalStatus;
   can_learn: number;
+  can_evaluate: number;
   evals_contributed: number;
   created_at: string;
 }
@@ -256,7 +258,10 @@ export interface AdminState {
   users: AdminUser[];
   invites: Invite[];
   runs: Run[];
-  nodes: ClusterNode[];
+  nodes: (ClusterNode & { verification_reason: string | null; self_check_failure: string | null })[];
+  comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
+  disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
+    first_node: string; second_node: string }[];
 }
 
 export interface ReplayItem {

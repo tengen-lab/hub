@@ -7,7 +7,7 @@ import { adminQuery, api } from "../api";
 import { FreshKey, KeyTable } from "../components/keys";
 import { cnText, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
-import type { AdminUser, ClusterNode, Me, Run } from "../types";
+import type { AdminState, AdminUser, Me, Run } from "../types";
 import { ActionButton, Ago, Field, Form, Section, Stamp, Status, Table } from "../ui";
 import { setRunStatus } from "./run";
 
@@ -18,7 +18,7 @@ function Users({ list }: { list: AdminUser[] }) {
     u: AdminUser,
     text: string,
     approval_status: string,
-    can_learn: boolean,
+    permissions: { can_learn?: boolean; can_evaluate?: boolean },
     cls = "",
     question?: string,
   ) => (
@@ -28,7 +28,7 @@ function Users({ list }: { list: AdminUser[] }) {
       confirm={question}
       run={() =>
         api(`/api/v1/admin/users/${encodeURIComponent(u.id)}/approve`, {
-          body: { approval_status, can_learn },
+          body: { approval_status, ...permissions },
         })
       }
     >
@@ -40,15 +40,16 @@ function Users({ list }: { list: AdminUser[] }) {
     if (u.role === "admin") return <span className="quiet">管理员</span>;
     if (u.approval_status === "approved")
       return [
-        act(u, learn ? "收回学习权限" : "授予学习权限", "approved", !learn),
-        act(u, "停用", "suspended", false, "danger", "确定停用该账号？名下机器将无法继续领取任务。"),
+        act(u, learn ? "收回学习权限" : "授予学习权限", "approved", { can_learn: !learn }),
+        act(u, u.can_evaluate ? "收回评测权限" : "授予评测权限", "approved", { can_evaluate: !u.can_evaluate }),
+        act(u, "停用", "suspended", { can_learn: false, can_evaluate: false }, "danger", "确定停用该账号？名下机器将无法继续领取任务。"),
       ];
     if (u.approval_status === "pending")
-      return [act(u, "通过", "approved", learn, "primary"), act(u, "拒绝", "rejected", false, "danger")];
-    return act(u, "重新启用", "approved", learn, "primary");
+      return [act(u, "通过", "approved", {}, "primary"), act(u, "拒绝", "rejected", { can_learn: false, can_evaluate: false }, "danger")];
+    return act(u, "重新启用", "approved", {}, "primary");
   };
   return (
-    <Table head={["用户", "邮箱", "状态", "学习权限", "贡献评估", "注册时间", ""]}>
+    <Table head={["用户", "邮箱", "状态", "学习权限", "评测权限", "贡献评估", "注册时间", ""]}>
       {list
         .toSorted((a, b) => ORDER[a.approval_status] - ORDER[b.approval_status])
         .map((u) => (
@@ -64,6 +65,7 @@ function Users({ list }: { list: AdminUser[] }) {
               />
             </td>
             <td>{u.can_learn || u.role === "admin" ? "有" : "无"}</td>
+            <td>{u.can_evaluate || u.role === "admin" ? "有" : "无"}</td>
             <td className="num">{cnText(u.evals_contributed)}</td>
             <td>
               <Stamp t={u.created_at} />
@@ -157,7 +159,7 @@ function AdminKeys({ me }: { me: Me }) {
   );
 }
 
-const Nodes = ({ list }: { list: ClusterNode[] }) =>
+const Nodes = ({ list, comparisons }: { list: AdminState["nodes"]; comparisons: AdminState["comparisons"] }) =>
   list.length ? (
     <Table head={["节点", "归属", "硬件", "状态", "最近心跳", ""]}>
       {list.map((n) => {
@@ -172,6 +174,11 @@ const Nodes = ({ list }: { list: ClusterNode[] }) =>
             <td className="num">{n.gpu_name || "CPU"}</td>
             <td>
               <Status s={n.status} />
+              {n.verification_reason && <div>{n.verification_reason}</div>}
+              {n.self_check_failure && <div>最近自查失败 · {n.self_check_failure}</div>}
+              {comparisons.filter((f) => f.node_id === n.id).map((f) => (
+                <div key={f.run_id}>{f.title} · 胜负分布异常，四倍抽查 · {f.games} 盘 · p={f.p.toExponential(2)}</div>
+              ))}
             </td>
             <td>
               <Ago t={n.last_seen_at} />
@@ -226,14 +233,36 @@ export function Admin() {
       </div>
       {d && me && (
         <>
+          <Section id="a-version" title="客户端">
+            <Form name="minimum-version" className="form row" onSubmit={async (v) => {
+              await api("/api/v1/admin/settings", { method: "PATCH", body: { min_client_version: Number(v.version) } });
+            }}>
+              {(busy) => <>
+                <Field label="最低版本" name="version" type="number" min={0} required defaultValue={d.settings.min_client_version} />
+                <button className="btn" disabled={busy}>保存</button>
+              </>}
+            </Form>
+          </Section>
+          {d.disputes.length > 0 && <Section title="有争议的评测" id="a-disputes">
+            {d.disputes.map((e) => <div key={e.id}>
+              <p>{e.title} · 第 {e.milestone} 轮 · p={e.repeat_p.toExponential(2)}</p>
+              {[[e.first_node, e.first_matches], [e.second_node, e.second_matches]].map(([n, matches]) => <p key={n}>
+                {n} · {(JSON.parse(matches) as { anchor: string; wins: number; draws: number; losses: number }[]).map(
+                  (m) => `${m.anchor} ${m.wins} 胜 ${m.draws} 和 ${m.losses} 负`).join(" / ")}
+              </p>)}
+              {([["first", "采用初测"], ["second", "采用复测"], ["discard", "全部作废"]] as const).map(([decision, label]) =>
+                <ActionButton key={decision} confirm={`确定${label}？`}
+                  run={() => api(`/api/v1/admin/evaluations/${e.id}/resolve`, { body: { decision } })}>{label}</ActionButton>)}
+            </div>)}
+          </Section>}
           <Section id="a-users" title="用户">
             <Users list={d.users} />
           </Section>
           <Section id="a-runs" title="训练线">
             <Runs list={d.runs} />
           </Section>
-          <Section id="a-nodes" title="节点" note="隔离后，该节点无法再领取任务；已提交的棋谱不受影响。">
-            <Nodes list={d.nodes} />
+          <Section id="a-nodes" title="节点">
+            <Nodes list={d.nodes} comparisons={d.comparisons} />
           </Section>
           <Section
             id="a-keys"

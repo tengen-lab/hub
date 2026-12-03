@@ -7,7 +7,7 @@
   - 页面：React 19 + TanStack Router + TanStack Query
   - 构建与测试：Vite + `@cloudflare/vite-plugin`，Vitest + `@cloudflare/vitest-plugin`（接口测试在 workerd 里用真实 D1 / R2 绑定运行）
 - **支持三种注册准入**：管理员后台可实时切换 `approval`（审批制）/ `invite`（邀请码）/ `open`（开放注册）。
-- **角色权限分级**：普通审批通过节点可运行 `Actor`（自对弈产谱）与 `Evaluator`（里程碑评测）；`Learner`（吸收分片、更新并发布主力权重）仅限管理员或授权账号。
+- **角色权限分级**：审批通过的账号可运行 `Actor`（自对弈产谱）。`Evaluator`（里程碑评测）与 `Learner`（校验数据、更新权重）分别需要评测权限和学习权限，管理员拥有全部权限。
 
 ## 本地开发与联调
 
