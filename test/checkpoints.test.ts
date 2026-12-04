@@ -755,4 +755,35 @@ describe("resident learning and artifact retention", () => {
     ).bind(`runs/${run.id}/checkpoints/r1_${r1.lease_id}/${"b".repeat(64)}.pt.zst`, r1.lease_id, run.id, r1.lease_id, "b".repeat(64),
       new Date().toISOString(), Date.now(), new Date().toISOString()).run()).rejects.toThrow(/lease_not_active/);
   });
+
+  it("drops unarchived milestone evaluations on rollback so re-reaching the milestone succeeds", async () => {
+    const { ctx, run, node, learner, actor } = await setup({ milestone_interval: 2 });
+    const evaluator = await node("katago", ["evaluator"], ["katago"]);
+    await learnRound(ctx, learner); // round 1 saved with resume (latest_resume_round = 1)
+    await playShard(ctx, actor);
+
+    // Complete milestone round 2 asynchronously BEFORE its resume upload commits.
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    expect(r2.payload).toMatchObject({ target_round: 2, is_milestone: true, upload_resume: true });
+    r2.sessionId = r2.payload.session_id!;
+    learner.sessions = [{ run_id: run.id, session_id: r2.sessionId, epoch: 0, round: 2 }];
+    await upload(ctx, learner, r2.lease_id, "actor_model", "actor_model_2_epoch0");
+    expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
+    const evLease = (await lease(ctx, evaluator, "evaluator"))!;
+    expect(evLease.payload.milestone).toBe(2);
+
+    // Learner restarts before uploading r2's resume -> rolls back to round 1 (epoch 1).
+    learner.sessions = [];
+    const replayed = (await lease(ctx, learner, "learner"))!;
+    expect(replayed.payload).toMatchObject({ run: { epoch: 1 }, from_round: 1, target_round: 2, is_milestone: true });
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM eval_results WHERE run_id=?").bind(run.id).first("n")).toBe(0);
+    expect(await ctx.env.DB.prepare("SELECT status FROM task_leases WHERE id=?").bind(evLease.lease_id).first("status")).toBe("cancelled");
+
+    // Re-completing milestone round 2 in epoch 1 succeeds cleanly and enqueues fresh evaluation.
+    await prepareRound(ctx, learner, replayed);
+    expect((await complete(ctx, learner, replayed.lease_id, learned(replayed))).status).toBe(200);
+    const freshEval = (await lease(ctx, evaluator, "evaluator"))!;
+    expect(freshEval.payload.milestone).toBe(2);
+    expect(freshEval.payload.checkpoint_download.sha256).toBe(await sha256("actor_model_2"));
+  });
 });
