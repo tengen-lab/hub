@@ -831,7 +831,9 @@ function Usage({ d, demo }: { d: RunDetail; demo: boolean }) {
         <h3>任务用时与花费</h3>
         <Facts items={[
           ["累计任务用时", <Measure value={hours(u.lease_seconds)} unit="小时" />],
-          ["估算花费", u.cost.estimated === null ? "未设单价" : money(u.cost.estimated, u.cost.currency)],
+          ["估算花费", u.cost.estimated === null
+            ? "未设单价"
+            : <>{money(u.cost.estimated, u.cost.currency)}{u.cost.unpriced_seconds ? <span className="quiet">（另有 {hours(u.cost.unpriced_seconds)} 小时未定价）</span> : null}</>],
           ["失败与超时", <><Measure value={int(wasted.reduce((a, b) => a + b.leases, 0))} unit="次" /> · <Measure value={hours(wasted.reduce((a, b) => a + b.seconds, 0))} unit="小时" /></>],
           ["累计计算量", <Measure value={fmtP(r.total_flops / 1e15)} unit="PFLOPs" />],
         ]} />
@@ -857,6 +859,22 @@ function Usage({ d, demo }: { d: RunDetail; demo: boolean }) {
         ]} />
       </div>
       <RoundTiming d={d} demo={demo} />
+      {!!u.by_gpu?.length && (
+        <div>
+          <h4>按显卡用时与花费{u.cost.basis ? <span className="quiet"> · {u.cost.basis}</span> : null}</h4>
+          <Table head={["显卡", numeric("任务数"), numeric("时长（小时）"), numeric("单价 / 时"), numeric("估算花费")]}>
+            {u.by_gpu.map((g) => (
+              <tr key={g.gpu_name || "__unknown__"}>
+                <td>{g.gpu_name || "历史未分卡"}</td>
+                <td className="num r">{int(g.leases)}</td>
+                <td className="num r">{hours(g.seconds)}</td>
+                <td className="num r">{g.rate === null ? "未设" : money(g.rate, u.cost.currency)}</td>
+                <td className="num r">{g.estimated === null ? "—" : money(g.estimated, u.cost.currency)}</td>
+              </tr>
+            ))}
+          </Table>
+        </div>
+      )}
       <div className="two">
         <div>
           <h4>按任务类型</h4>

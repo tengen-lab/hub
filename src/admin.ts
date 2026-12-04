@@ -4,6 +4,7 @@ import { actorBackend } from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
+import { validateGpuRates } from "./cost";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
@@ -86,6 +87,7 @@ export async function handleAdminSettingsPatch(
     spot_check_prob?: unknown;
     min_client_version?: number;
     gpu_hour_rate?: unknown;
+    gpu_rates?: unknown;
     cost_currency?: unknown;
     cost_basis?: unknown;
   },
@@ -107,6 +109,12 @@ export async function handleAdminSettingsPatch(
   ) {
     return Response.json({ error: "gpu_hour_rate must be null or a number in 0..10000" }, { status: 400 });
   }
+  let gpuRates: Record<string, number> | undefined;
+  if (body.gpu_rates !== undefined) {
+    const validated = validateGpuRates(body.gpu_rates);
+    if (!validated.ok) return Response.json({ error: validated.error }, { status: 400 });
+    gpuRates = validated.value;
+  }
   const currency = body.cost_currency;
   if (currency !== undefined && currency !== "CNY" && currency !== "USD") {
     return Response.json({ error: "cost_currency must be CNY or USD" }, { status: 400 });
@@ -117,6 +125,7 @@ export async function handleAdminSettingsPatch(
     spot_check_prob:
       body.spot_check_prob !== undefined ? Number(body.spot_check_prob) : undefined,
     gpu_hour_rate: rate as number | null | undefined,
+    gpu_rates: gpuRates,
     cost_currency: currency as CostCurrency | undefined,
     cost_basis:
       body.cost_basis !== undefined ? String(body.cost_basis).trim().slice(0, 200) : undefined,

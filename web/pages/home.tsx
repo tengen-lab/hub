@@ -88,12 +88,14 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
               <Measure value={hours(s.total_gpu_seconds)} unit="小时" />
             </dd>
           </div>
-          {estimated !== null && rate !== null && (
+          {estimated !== null && (
             <div>
               <dt>估算花费</dt>
               <dd className="num">{money(estimated, currency)}</dd>
               <dd className="fig-note">
-                {money(rate, currency)} / GPU 小时{basis && `，${basis}`}
+                {rate !== null
+                  ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
+                  : basis || "按卡型折算"}
               </dd>
             </div>
           )}

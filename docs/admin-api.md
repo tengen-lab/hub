@@ -42,7 +42,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
 | 暂停、恢复、归档、调优先级或评测间隔 | `PATCH /api/v1/admin/runs/:id` | `status` 可取 `active`、`paused`、`completed`、`archived`。`priority` 为整数，数值大的先派。`milestone_interval` 为正整数，从后续派出的学习任务起生效。修改会写入操作记录 |
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
-| 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_hour_rate`：数字，`null` 表示不显示花费；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
+| 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_rates`：按显卡型号（支持精确或子串匹配）映射每小时单价的对象，如 `{"NVIDIA A100-SXM4-40GB":8,"NVIDIA L4":2.5}`；`gpu_hour_rate`：未匹配卡型的兜底每小时单价，`null` 表示不兜底；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
 | 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |
 | 解除自动停用总闸 | `POST /api/v1/admin/verification/release` | 空对象。返回 `pending_review`，管理员逐项裁定，再用训练线接口恢复受影响的线 |
 | 批准评测重新排队 | `POST /api/v1/admin/evaluations/:id/retry` | 空对象。id 取自 `blocked_evaluations` |

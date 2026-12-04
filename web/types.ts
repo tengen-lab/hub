@@ -39,6 +39,15 @@ export interface CostEstimate {
   currency: CostCurrency;
   basis: string;
   estimated: number | null;
+  unpriced_seconds?: number;
+}
+
+export interface GpuUsageRow {
+  gpu_name: string;
+  leases: number;
+  seconds: number;
+  rate: number | null;
+  estimated: number | null;
 }
 
 /** 接口返回整行；这里只列出页面用到的字段。 */
@@ -207,6 +216,7 @@ export interface RunDetail {
   usage: {
     lease_seconds: number;
     breakdown: { role: WorkerRole; status: string; leases: number; seconds: number }[];
+    by_gpu?: GpuUsageRow[];
     cost: CostEstimate;
   };
 }

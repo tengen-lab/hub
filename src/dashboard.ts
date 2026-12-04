@@ -5,9 +5,10 @@ import type { TrainingRunRow } from "./domain";
 import { GAME_CATALOG } from "./games";
 import { onlineSince } from "./timing";
 import { sampledMetrics } from "./metrics";
+import { estimateCostFromGpus } from "./cost";
 import { getServiceSettings } from "./settings";
 import { IDLE_OPPONENT, matchesForRow, samplesForRow } from "./strength";
-import type { Env, ServiceSettings } from "./types";
+import type { Env } from "./types";
 
 const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
   WHEN e.status IN ('running','verifying') AND NOT EXISTS(SELECT 1 FROM task_leases t WHERE t.run_id=e.run_id
@@ -15,21 +16,9 @@ const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
     AND t.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')) THEN CASE WHEN e.status='running' THEN 'pending' ELSE 'awaiting_verification' END
   ELSE e.status END`;
 
-function estimateCost(settings: ServiceSettings, seconds: number) {
-  return {
-    gpu_hour_rate: settings.gpu_hour_rate,
-    currency: settings.cost_currency,
-    basis: settings.cost_basis,
-    estimated:
-      settings.gpu_hour_rate === null
-        ? null
-        : Math.round((seconds / 3600) * settings.gpu_hour_rate * 100) / 100,
-  };
-}
-
 export async function getDashboardOverview(env: Env) {
   const since = onlineSince();
-  const [settings, runsRes, runTotals, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow] =
+  const [settings, runsRes, runTotals, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow, gpuUsageRes] =
     await Promise.all([
       getServiceSettings(env.DB),
       env.DB.prepare(
@@ -100,6 +89,17 @@ export async function getDashboardOverview(env: Env) {
        WHERE r.status <> 'archived' AND e.status = 'completed' AND EXISTS (SELECT 1 FROM json_each(e.sample_games_json) g WHERE g.value->>'$.opponent' IS NOT ?1)
        ORDER BY e.completed_at DESC LIMIT 1`,
       ).bind(IDLE_OPPONENT).first<Record<string, unknown> & { record_json: string }>(),
+      env.DB.prepare(
+        `SELECT gpu_name, SUM(leases) AS leases, SUM(seconds) AS seconds FROM (
+           SELECT gpu_name, leases, seconds FROM run_usage
+           UNION ALL
+           SELECT COALESCE(NULLIF(TRIM(w.gpu_name), ''), 'CPU') AS gpu_name, 1,
+             MAX(0, (julianday(l.heartbeat_at) - julianday(l.leased_at)) * 86400)
+           FROM task_leases l
+           LEFT JOIN worker_nodes w ON w.id = l.node_id
+           WHERE l.status = 'leased'
+         ) GROUP BY gpu_name`,
+      ).all<{ gpu_name: string; leases: number; seconds: number }>(),
     ]);
 
   const ratingsByRun = new Map<string, unknown[]>();
@@ -138,7 +138,7 @@ export async function getDashboardOverview(env: Env) {
       registration_mode: settings.registration_mode,
       board_url: env.BOARD_URL || null,
       total_gpu_seconds: gpuSeconds,
-      cost: estimateCost(settings, gpuSeconds),
+      cost: estimateCostFromGpus(settings, gpuUsageRes.results ?? [], gpuSeconds).cost,
       server_time: new Date().toISOString(),
     },
     runs,
@@ -213,16 +213,42 @@ export async function getRunDetail(env: Env, runId: string) {
       .all(),
     // 按租约计时，失败和超时的也算：过期租约只算到最后一次心跳。
     env.DB.prepare(
-      `SELECT role,status,SUM(leases) AS leases,SUM(seconds) AS seconds FROM (
-        SELECT role,status,leases,seconds FROM run_usage WHERE run_id=?1
-        UNION ALL SELECT role,CASE WHEN expires_at<=?2 THEN 'expired' ELSE 'leased' END,1,
-          MAX(0,(julianday(heartbeat_at)-julianday(leased_at))*86400) FROM task_leases WHERE run_id=?1 AND status='leased'
-       ) GROUP BY role,status`,
+      `SELECT gpu_name,role,status,SUM(leases) AS leases,SUM(seconds) AS seconds FROM (
+        SELECT gpu_name,role,status,leases,seconds FROM run_usage WHERE run_id=?1
+        UNION ALL SELECT COALESCE(NULLIF(TRIM(w.gpu_name), ''), 'CPU') AS gpu_name,
+          l.role,CASE WHEN l.expires_at<=?2 THEN 'expired' ELSE 'leased' END,1,
+          MAX(0,(julianday(l.heartbeat_at)-julianday(l.leased_at))*86400)
+          FROM task_leases l LEFT JOIN worker_nodes w ON w.id=l.node_id WHERE l.run_id=?1 AND l.status='leased'
+       ) GROUP BY gpu_name,role,status`,
     ).bind(runId,new Date().toISOString())
-      .all<{ role: string; status: string; leases: number; seconds: number }>(),
+      .all<{ gpu_name: string; role: string; status: string; leases: number; seconds: number }>(),
   ]);
-  const usage = usageRes.results ?? [];
-  const leaseSeconds = usage.reduce((a, u) => a + Number(u.seconds ?? 0), 0);
+  const rawUsage = usageRes.results ?? [];
+  const byRoleStatus = new Map<string, { role: string; status: string; leases: number; seconds: number }>();
+  const byGpuMap = new Map<string, { gpu_name: string; leases: number; seconds: number }>();
+  for (const row of rawUsage) {
+    const leases = Number(row.leases ?? 0);
+    const seconds = Number(row.seconds ?? 0);
+    const rsKey = `${row.role}\0${row.status}`;
+    const prevRs = byRoleStatus.get(rsKey);
+    if (prevRs) {
+      prevRs.leases += leases;
+      prevRs.seconds += seconds;
+    } else {
+      byRoleStatus.set(rsKey, { role: row.role, status: row.status, leases, seconds });
+    }
+    const gpuKey = row.gpu_name ?? "";
+    const prevGpu = byGpuMap.get(gpuKey);
+    if (prevGpu) {
+      prevGpu.leases += leases;
+      prevGpu.seconds += seconds;
+    } else {
+      byGpuMap.set(gpuKey, { gpu_name: gpuKey, leases, seconds });
+    }
+  }
+  const usage = [...byRoleStatus.values()];
+  const leaseSeconds = usage.reduce((a, u) => a + u.seconds, 0);
+  const { cost, byGpu } = estimateCostFromGpus(settings, [...byGpuMap.values()]);
 
   const { session_id: _session, ...publicRun } = run;
   const recentRounds = metricsRes.filter(m => Number(m.round) > run.current_round - 10);
@@ -247,6 +273,6 @@ export async function getRunDetail(env: Env, runId: string) {
     evaluation_machines,
     notices: noticesRes.results ?? [],
     supply: (await runSupply(env.DB, run, Date.now())).supply,
-    usage: { lease_seconds: leaseSeconds, breakdown: usage, cost: estimateCost(settings, leaseSeconds) },
+    usage: { lease_seconds: leaseSeconds, breakdown: usage, by_gpu: byGpu, cost },
   };
 }

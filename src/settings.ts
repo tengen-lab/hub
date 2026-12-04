@@ -1,3 +1,4 @@
+import { parseGpuRates } from "./cost";
 import type { CostCurrency, Env, RegistrationMode, ServiceSettings } from "./types";
 
 function adminEmails(env: Env): string[] {
@@ -16,24 +17,38 @@ export function shouldBootstrapFirstUserAdmin(env: Env): boolean {
   return (env.BOOTSTRAP_FIRST_USER_ADMIN ?? "").toLowerCase() === "true";
 }
 
+interface ServiceSettingsRow {
+  registration_mode: RegistrationMode;
+  spot_check_prob: number;
+  min_client_version: number;
+  gpu_hour_rate: number | null;
+  gpu_rates_json: string | null;
+  cost_currency: CostCurrency;
+  cost_basis: string;
+  updated_at: string;
+}
+
 export async function getServiceSettings(db: D1Database): Promise<ServiceSettings> {
   const row = await db
     .prepare(
-      `SELECT registration_mode, spot_check_prob, min_client_version, gpu_hour_rate, cost_currency, cost_basis, updated_at
+      `SELECT registration_mode, spot_check_prob, min_client_version, gpu_hour_rate, gpu_rates_json, cost_currency, cost_basis, updated_at
        FROM service_settings WHERE id = 1`,
     )
-    .first<ServiceSettings>();
-  return (
-    row ?? {
+    .first<ServiceSettingsRow>();
+  if (!row) {
+    return {
       registration_mode: "approval",
       spot_check_prob: 0.05,
       min_client_version: 3,
       gpu_hour_rate: null,
+      gpu_rates: {},
       cost_currency: "CNY",
       cost_basis: "",
       updated_at: new Date().toISOString(),
-    }
-  );
+    };
+  }
+  const { gpu_rates_json, ...rest } = row;
+  return { ...rest, gpu_rates: parseGpuRates(gpu_rates_json) };
 }
 
 export async function updateServiceSettings(
@@ -43,6 +58,7 @@ export async function updateServiceSettings(
     spot_check_prob?: number;
     min_client_version?: number;
     gpu_hour_rate?: number | null;
+    gpu_rates?: Record<string, number>;
     cost_currency?: CostCurrency;
     cost_basis?: string;
   },
@@ -57,7 +73,7 @@ export async function updateServiceSettings(
     .prepare(
       `UPDATE service_settings
        SET registration_mode = ?, spot_check_prob = ?, min_client_version = COALESCE(?, min_client_version), gpu_hour_rate = ?,
-           cost_currency = ?, cost_basis = ?, updated_at = ?
+           gpu_rates_json = ?, cost_currency = ?, cost_basis = ?, updated_at = ?
        WHERE id = 1`,
     )
     .bind(
@@ -65,6 +81,7 @@ export async function updateServiceSettings(
       nextProb,
       patch.min_client_version ?? null,
       patch.gpu_hour_rate !== undefined ? patch.gpu_hour_rate : cur.gpu_hour_rate,
+      JSON.stringify(patch.gpu_rates !== undefined ? patch.gpu_rates : cur.gpu_rates),
       patch.cost_currency ?? cur.cost_currency,
       patch.cost_basis ?? cur.cost_basis,
       new Date().toISOString(),

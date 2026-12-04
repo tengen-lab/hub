@@ -379,6 +379,69 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(s.registration_mode).toBe("open"); // price change leaves other settings alone
     expect((await price({ gpu_hour_rate: null })).status).toBe(200);
     expect((await overview()).summary.cost.estimated).toBeNull();
+
+    // Per-GPU pricing: validates input, matches exact/longest substring, tracks unpriced hours
+    expect((await price({ gpu_rates: "bad" })).status).toBe(400);
+    expect((await price({ gpu_rates: { "NVIDIA L4": -1 } })).status).toBe(400);
+    expect(
+      (
+        await price({
+          gpu_rates: {
+            "NVIDIA A100-SXM4-40GB": 8,
+            "NVIDIA L4": 2.5,
+            "RTX 4070 Ti": 1.2,
+            "RTX 4070 Ti SUPER": 1.5,
+          },
+          cost_currency: "CNY",
+          cost_basis: "国内云租参考价",
+        })
+      ).status,
+    ).toBe(200);
+
+    // Insert three nodes with distinct GPUs and finish leases so the trigger populates run_usage by gpu_name
+    const now = "2026-12-05T01:00:00.000Z";
+    const oneHourLater = "2026-12-05T02:00:00.000Z";
+    const twoHoursLater = "2026-12-05T03:00:00.000Z";
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(
+        `INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, gpu_name, roles_json, capabilities_json, last_seen_at, created_at)
+         VALUES ('n-a100', ?1, 'a100', 'fp-a100', 'NVIDIA A100-SXM4-40GB', '["learner"]', '{}', ?2, ?2),
+                ('n-4070s', ?1, '4070s', 'fp-4070s', 'NVIDIA GeForce RTX 4070 Ti SUPER', '["actor"]', '{}', ?2, ?2),
+                ('n-3090', ?1, '3090', 'fp-3090', 'NVIDIA GeForce RTX 3090', '["actor"]', '{}', ?2, ?2)`,
+      ).bind(admin.user.id, now),
+      ctx.env.DB.prepare(
+        `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, payload_json, leased_at, heartbeat_at, expires_at)
+         VALUES ('l-a100', ?1, 'n-a100', ?2, 'learner', 'leased', '{}', ?3, ?4, ?4),
+                ('l-4070s', ?1, 'n-4070s', ?2, 'actor', 'leased', '{}', ?3, ?5, ?5),
+                ('l-3090', ?1, 'n-3090', ?2, 'actor', 'leased', '{}', ?3, ?4, ?4)`,
+      ).bind(runId, admin.user.id, now, oneHourLater, twoHoursLater),
+    ]);
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`UPDATE task_leases SET status = 'completed', completed_at = ?1 WHERE id IN ('l-a100', 'l-3090')`).bind(oneHourLater),
+      ctx.env.DB.prepare(`UPDATE task_leases SET status = 'completed', completed_at = ?1 WHERE id = 'l-4070s'`).bind(twoHoursLater),
+    ]);
+
+    const runDetail = await detail();
+    // 1h A100 @ 8 + 2h 4070 Ti SUPER @ 1.5 = 11.0 CNY; 1h 3090 unpriced
+    expect(runDetail.usage.cost).toEqual({
+      gpu_hour_rate: null,
+      currency: "CNY",
+      basis: "国内云租参考价",
+      estimated: 11,
+      unpriced_seconds: 3600,
+    });
+    expect(runDetail.usage.by_gpu).toEqual([
+      { gpu_name: "NVIDIA A100-SXM4-40GB", leases: 1, seconds: expect.closeTo(3600, 1), rate: 8, estimated: 8 },
+      { gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER", leases: 1, seconds: expect.closeTo(7200, 1), rate: 1.5, estimated: 3 },
+      { gpu_name: "NVIDIA GeForce RTX 3090", leases: 1, seconds: expect.closeTo(3600, 1), rate: null, estimated: null },
+    ]);
+    expect((await overview()).summary.cost).toEqual({
+      gpu_hour_rate: null,
+      currency: "CNY",
+      basis: "国内云租参考价",
+      estimated: 11,
+      unpriced_seconds: 3600,
+    });
   });
 
   it("lets admin keys manage but never run tasks or mint keys, and records which key acted", async () => {

@@ -24,8 +24,10 @@ export interface ServiceSettings {
   registration_mode: RegistrationMode;
   spot_check_prob: number;
   min_client_version: number;
-  /** 每 GPU 小时单价；null 表示管理员尚未设定，页面不得显示花费。 */
+  /** 兜底每 GPU 小时单价；null 表示未设兜底价。 */
   gpu_hour_rate: number | null;
+  /** 按显卡型号（支持精确或子串匹配）设定的每小时单价。 */
+  gpu_rates: Record<string, number>;
   cost_currency: CostCurrency;
   cost_basis: string;
   updated_at: string;
