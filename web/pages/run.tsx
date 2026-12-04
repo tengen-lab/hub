@@ -9,7 +9,7 @@ import { GameSummary } from "../components/game-summary";
 import { collectKifu, KifuCard } from "../components/kifu";
 import { NoticeList } from "../components/notices";
 import { demoData, isDemoId } from "../demo";
-import { cnText, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
+import { cnText, fmtP, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
 import { checkpointHistory, ladderPools } from "../ladder";
@@ -27,9 +27,6 @@ import type { RoundMetric, RunDetail, SampleGame } from "../types";
 import { ActionButton, Ago, DataTable, DemoChip, Facts, Measure, numeric, Seg, Stamp, Status, Table } from "../ui";
 
 // ---------------------------------------------------------------- 曲线设置
-
-const fmtP = (v: number) =>
-  v >= 1e5 ? cnText(v) : v >= 100 ? int(v) : v === 0 ? "0" : Number(v.toPrecision(3)).toString();
 
 interface Axis {
   name: string;

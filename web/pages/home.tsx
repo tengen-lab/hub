@@ -6,7 +6,7 @@ import { Board } from "../components/board";
 import { GameSummary } from "../components/game-summary";
 import { NoticeList } from "../components/notices";
 import { Spark } from "../components/rating";
-import { cn, hours, int, money, pct, ROLE, roundText } from "../format";
+import { cn, fmtP, int, money, pct, ROLE, roundText } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
 import { replay } from "../store";
@@ -83,20 +83,22 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
             </dd>
           </div>
           <div>
-            <dt>GPU 用时</dt>
+            <dt>累计计算量</dt>
             <dd className="num">
-              <Measure value={hours(s.total_gpu_seconds)} unit="小时" />
+              <Measure value={fmtP(s.total_flops / 1e15)} unit="PFLOPs" />
             </dd>
           </div>
           {estimated !== null && (
             <div>
               <dt>估算花费</dt>
               <dd className="num">{money(estimated, currency)}</dd>
-              <dd className="fig-note">
-                {rate !== null
-                  ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
-                  : basis || "按卡型折算"}
-              </dd>
+              {(rate !== null || basis) && (
+                <dd className="fig-note">
+                  {rate !== null
+                    ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
+                    : basis}
+                </dd>
+              )}
             </div>
           )}
         </dl>

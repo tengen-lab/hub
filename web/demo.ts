@@ -775,6 +775,7 @@ export function demoData(): DemoData {
       live_sps: nodes.reduce((a, n) => a + (n.actor_sps ?? 0), 0),
       total_evals: allRuns.reduce((a, r) => a + r.total_evals, 0),
       total_games: allRuns.reduce((a, r) => a + r.total_games, 0),
+      total_flops: allRuns.reduce((a, r) => a + r.total_flops, 0),
       registration_mode: "invite",
       board_url: null,
       total_gpu_seconds: seconds,

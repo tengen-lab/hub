@@ -130,6 +130,7 @@ export interface Overview {
     live_sps: number;
     total_evals: number;
     total_games: number;
+    total_flops: number;
     registration_mode: RegistrationMode;
     board_url: string | null;
     total_gpu_seconds: number;

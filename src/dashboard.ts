@@ -33,9 +33,10 @@ export async function getDashboardOverview(env: Env) {
       ).all(),
       env.DB.prepare(
         `SELECT COUNT(*) AS total_runs, COALESCE(SUM(total_evals), 0) AS total_evals,
-                COALESCE(SUM(total_games), 0) AS total_games, MIN(created_at) AS streaming_since
+                COALESCE(SUM(total_games), 0) AS total_games, COALESCE(SUM(total_flops), 0) AS total_flops,
+                MIN(created_at) AS streaming_since
          FROM training_runs`,
-      ).first<{ total_runs: number; total_evals: number; total_games: number; streaming_since: string | null }>(),
+      ).first<{ total_runs: number; total_evals: number; total_games: number; total_flops: number; streaming_since: string | null }>(),
       env.DB.prepare(
         `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
               n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<?1 THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,

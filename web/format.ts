@@ -13,6 +13,8 @@ export function cn(n: number | null | undefined): [string, string] {
 }
 export const cnText = (n: number | null | undefined) => cn(n).join("");
 export const int = (n: number | null | undefined) => Math.round(Number(n || 0)).toLocaleString("en-US");
+export const fmtP = (v: number) =>
+  v >= 1e5 ? cnText(v) : v >= 100 ? int(v) : v === 0 ? "0" : Number(v.toPrecision(3)).toString();
 export const pct = (p: number, d = 1) => `${(100 * p).toFixed(d)}%`;
 export const nodeHardware = (node: Pick<ClusterNode, "gpu_name" | "actor_backend">) =>
   [node.gpu_name, node.actor_backend].filter(Boolean).join(" · ") || "CPU";
