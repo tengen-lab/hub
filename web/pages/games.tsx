@@ -1,6 +1,6 @@
 // 棋谱库：天元对其他引擎的对局，和历代权重之间的样局。筛选条件写在网址里，可以直接分享。
 import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useMemo } from "react";
 import { type LibraryFilter, libraryQuery } from "../api";
 import { buildTimeline, gameSpec, sideName } from "../boards";
@@ -94,8 +94,8 @@ function Library({ games }: { games: string[] }) {
   return (
     <>
       <nav className="tabs lad-tabs" aria-label="棋谱类别">
-        <Link to="/games" search={{ game: search.game }} aria-current={checkpoints ? undefined : "page"}>对其他引擎</Link>
-        <Link to="/games" search={{ game: search.game, kind: "checkpoints" }} aria-current={checkpoints ? "page" : undefined}>历代权重内战</Link>
+        <button type="button" aria-pressed={!checkpoints} onClick={() => go({ kind: undefined, result: undefined, opponent: undefined })}>对其他引擎</button>
+        <button type="button" aria-pressed={checkpoints} onClick={() => go({ kind: "checkpoints", result: undefined, opponent: undefined })}>历代权重内战</button>
       </nav>
       {data && <Record data={data} />}
       <div className="controls lib-controls">

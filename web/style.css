@@ -2203,7 +2203,8 @@ input[type="radio"] {
   border-bottom: 1px solid var(--ink);
   margin: 10px 0 26px;
 }
-.lad-tabs a {
+.lad-tabs a,
+.lad-tabs button {
   margin-bottom: -1px;
 }
 .standing {
