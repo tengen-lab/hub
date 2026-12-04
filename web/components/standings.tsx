@@ -310,7 +310,7 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       <Section id="terms" title="比赛条件">
         <dl className="terms">
           <div><dt>开局</dt><dd>从 {c.openings} 个双方接近均势的开局出发，同一开局红黑各下一盘。</dd></div>
-          <div><dt>算力</dt><dd>每步的计算量固定，不限时间。引擎只用一个线程，能设哈希的用 {c.hash_mb} MB，跑在 {c.cpu} 上{c.gpu && <>；天元用 {c.gpu}</>}。</dd></div>
+          <div><dt>算力</dt><dd>每步的计算量固定，不限时间。引擎只用一个线程，能设哈希的用 {c.hash_mb} MB，跑在 {c.cpu} 上{c.gpu && <>；天元用 {c.gpu}</>}。每步用时是对局中实测的平均值，天元几盘棋共用一块显卡，算上了排队。</dd></div>
           <div><dt>裁判</dt><dd>胜负、长将、长捉和自然限着由同一套规则程序判定。引擎认输或走出违规着法判负。</dd></div>
           <div><dt>配对</dt><dd>每两名选手至少下一组，之后棋力越接近、误差越大的下得越多。</dd></div>
         </dl>

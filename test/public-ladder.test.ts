@@ -64,7 +64,7 @@ it("rejects malformed results without saving any game", async () => {
   const ok = game("a@n10", "b@n10", 0, 1);
   const send = (over: object) => post({ game: "xiangqi", conditions, players, games: [ok], ...over });
   for (const over of [
-    { game: "chess" }, { conditions: null }, { players: [player("", {})] }, { players: [player("a@n10", { details: [] })] },
+    { game: "chess" }, { conditions: null }, { conditions: { ...conditions, cpu: { name: "x" } } }, { games: [{ ...ok, moves: [99_999] }] }, { games: [{ ...ok, opening: 50 }] }, { players: [player("", {})] }, { players: [player("a@n10", { details: [] })] },
     { games: [ok, { ...ok, first_score: 0.7 }] }, { games: [{ ...ok, moves: [] }] }, { games: [{ ...ok, moves: [1, -2] }] },
     { games: [{ ...ok, second: "a@n10" }] }, { games: [{ ...ok, second: "missing@n1" }] }, { games: [{ ...ok, played_at: "yesterday" }] },
     { games: Array(101).fill(ok) }, { games: [ok, ok] },

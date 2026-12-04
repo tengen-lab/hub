@@ -69,7 +69,10 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
     game: unknown; conditions: LadderConditions; players: LadderPlayer[]; games: LadderGame[];
   };
   if (!isGame(game)) return bad("unknown_game");
-  if (!object(conditions) || JSON.stringify(conditions).length > 2000) return bad("invalid_conditions");
+  if (!object(conditions) || !text(conditions.cpu, 80) || !(conditions.gpu === null || text(conditions.gpu, 80)) ||
+      ![conditions.threads, conditions.hash_mb, conditions.openings].every(count)) return bad("invalid_conditions");
+  const { cpu, gpu, threads, hash_mb, openings } = conditions;
+  const actions = GAME_CATALOG.find((g) => g.game_id === game)!.n_actions;
   if (!Array.isArray(players) || players.length > MAX_PLAYERS || !Array.isArray(games) || games.length > MAX_GAMES) return bad("too_many_items");
   for (const p of players) {
     if (!object(p) || !text(p.id, 120) || !text(p.engine, 80) || !text(p.name, 80) || !text(p.version, 80) || !text(p.search_limit, 40) ||
@@ -78,7 +81,7 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
   }
   for (const g of games) {
     if (!object(g) || !text(g.first, 120) || !text(g.second, 120) || g.first === g.second || !count(g.opening) ||
-        ![0, 0.5, 1].includes(g.first_score) || !text(g.ending, 40) || !Array.isArray(g.moves) || !g.moves.length || g.moves.length > MAX_MOVES || !g.moves.every(count) ||
+        ![0, 0.5, 1].includes(g.first_score) || !text(g.ending, 40) || !Array.isArray(g.moves) || !g.moves.length || g.moves.length > MAX_MOVES || !g.moves.every((m) => count(m) && m < actions) || g.opening >= openings ||
         !ms(g.first_ms) || !ms(g.second_ms) || !text(g.played_at, 40) || Number.isNaN(Date.parse(g.played_at))) return bad("invalid_game");
   }
   const db = env.DB;
@@ -114,7 +117,7 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
     ).bind(g.first, g.second, g.opening, g.first_score, g.ending, JSON.stringify(g.moves), g.first_ms, g.second_ms, g.played_at)),
     db.prepare(`INSERT INTO ladder_pools (game, conditions_json, updated_at) VALUES (?,?,?)
       ON CONFLICT (game) DO UPDATE SET conditions_json=excluded.conditions_json, updated_at=excluded.updated_at`)
-      .bind(game, JSON.stringify(conditions), now),
+      .bind(game, JSON.stringify({ cpu, gpu, threads, hash_mb, openings }), now),
   ]);
   return Response.json({ ok: true, added: fresh.length });
 }
