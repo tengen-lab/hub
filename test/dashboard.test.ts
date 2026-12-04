@@ -1,14 +1,14 @@
 import { expect, it } from "vitest";
 import { createTestEnv } from "./helpers";
 
-it("excludes archived runs and routine system notices from the public overview", async () => {
+it("keeps lifetime totals when a run is archived and removes its public entries", async () => {
   const ctx = createTestEnv();
   const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
   const db = ctx.env.DB;
   await db.batch([
     db.prepare(`INSERT INTO training_runs (id, title, game, arm, status, total_evals, total_games, created_at, updated_at)
       VALUES ('current','Current','xiangqi','XQ_b6c512','active',80,2,'2026-10-02','2026-10-02'),
-             ('old','Old','xiangqi','XQ_b6c512','archived',900,9,'2026-10-01','2026-10-01')`),
+             ('old','Old','xiangqi','XQ_b6c512','active',900,9,'2026-10-01','2026-10-01')`),
     db.prepare(`INSERT INTO eval_results (run_id, milestone, status, games_played, sample_games_json, completed_at, created_at)
       VALUES ('current',640,'completed',1,'[{"game_id":"current-game"}]','2026-10-02','2026-10-02'),
              ('old',624,'completed',1,'[{"game_id":"old-game"}]','2026-10-03','2026-10-03')`),
@@ -21,9 +21,21 @@ it("excludes archived runs and routine system notices from the public overview",
       SELECT 'current','restart','Automatic restart','2026-10-05','2026-10-05' FROM sequence`),
   ]);
 
-  const overview = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  const fetchOverview = async () => (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  const before = await fetchOverview();
+  expect(before.latest_sample.run_id).toBe("old");
+  expect(before.runs.map((r: { id: string }) => r.id)).toHaveLength(2);
+  expect(before.notices.map((n: { body: string }) => n.body)).toEqual(["New openings", "Archived note", "Manual note"]);
+  const archive = await ctx.request("/api/v1/admin/runs/old", {
+    method: "PATCH", cookie: admin.cookie, body: { status: "archived" },
+  });
+  expect(archive.status).toBe(200);
+
+  const overview = await fetchOverview();
   expect(overview.runs.map((r: { id: string }) => r.id)).toEqual(["current"]);
-  expect(overview.summary).toMatchObject({ total_runs: 1, total_evals: 80, total_games: 2, streaming_since: "2026-10-02" });
+  const lifetime = { total_runs: 2, total_evals: 980, total_games: 11, streaming_since: "2026-10-01" };
+  expect(before.summary).toMatchObject({ ...lifetime, active_runs: 2 });
+  expect(overview.summary).toMatchObject({ ...lifetime, active_runs: 1 });
   expect(overview.latest_sample).toMatchObject({ run_id: "current", record: { game_id: "current-game" } });
   expect(overview.notices.map((n: { body: string }) => n.body)).toEqual(["New openings", "Manual note"]);
 

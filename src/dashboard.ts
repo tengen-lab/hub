@@ -29,7 +29,7 @@ function estimateCost(settings: ServiceSettings, seconds: number) {
 
 export async function getDashboardOverview(env: Env) {
   const since = onlineSince();
-  const [settings, runsRes, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow] =
+  const [settings, runsRes, runTotals, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow] =
     await Promise.all([
       getServiceSettings(env.DB),
       env.DB.prepare(
@@ -42,6 +42,11 @@ export async function getDashboardOverview(env: Env) {
        WHERE r.status <> 'archived'
        ORDER BY CASE WHEN r.status = 'active' THEN 0 WHEN r.status = 'paused' THEN 1 ELSE 2 END, r.priority DESC, r.updated_at DESC`,
       ).all(),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS total_runs, COALESCE(SUM(total_evals), 0) AS total_evals,
+                COALESCE(SUM(total_games), 0) AS total_games, MIN(created_at) AS streaming_since
+         FROM training_runs`,
+      ).first<{ total_runs: number; total_evals: number; total_games: number; streaming_since: string | null }>(),
       env.DB.prepare(
         `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
               n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<?1 THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
@@ -114,7 +119,6 @@ export async function getDashboardOverview(env: Env) {
     ratings: ratingsByRun.get(String(r.id)) ?? [],
   }));
   const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
-  const startedAt = runs.map((r) => String(r.created_at)).sort()[0] ?? null;
   const nodes: Record<string, unknown>[] = nodesRes.results.map(n => ({ ...n, actor_backend: actorBackend(n.actor_backend) }));
   const onlineNodes = nodes.filter(
     (n: Record<string, unknown>) => n.status === "online" || n.status === "idle",
@@ -123,30 +127,18 @@ export async function getDashboardOverview(env: Env) {
     (acc, n) => acc + Number(n.actor_sps ?? 0),
     0,
   );
-  const totalEvals = runs.reduce(
-    (acc: number, r: Record<string, unknown>) => acc + Number(r.total_evals ?? 0),
-    0,
-  );
-  const totalGames = runs.reduce(
-    (acc: number, r: Record<string, unknown>) => acc + Number(r.total_games ?? 0),
-    0,
-  );
-
   return {
     summary: {
+      ...runTotals!,
       active_runs: runs.filter((r: Record<string, unknown>) => r.status === "active").length,
-      total_runs: runs.length,
       online_nodes: onlineNodes.length,
       total_nodes: nodes.length,
       approved_contributors: latestMetricsRes?.total_users ?? 0,
       live_sps: Math.round(liveSps * 10) / 10,
-      total_evals: totalEvals,
-      total_games: totalGames,
       registration_mode: settings.registration_mode,
       board_url: env.BOARD_URL || null,
       total_gpu_seconds: gpuSeconds,
       cost: estimateCost(settings, gpuSeconds),
-      streaming_since: startedAt,
       server_time: new Date().toISOString(),
     },
     runs,

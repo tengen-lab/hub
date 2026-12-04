@@ -293,7 +293,7 @@ export function demoData(): DemoData {
     to,
     games: 100,
   });
-  const runs = [
+  const allRuns = [
     makeRun({
       id: "demo-gm15",
       seed: 41,
@@ -631,7 +631,8 @@ export function demoData(): DemoData {
       notices: [{ kind: "note", round: 2, body: "这条流程验证线已归档。" }],
       leases: [],
     }),
-  ].filter((r) => r.status !== "archived");
+  ];
+  const runs = allRuns.filter((r) => r.status !== "archived");
 
   const node = (
     id: number,
@@ -767,13 +768,13 @@ export function demoData(): DemoData {
   const overview: Overview = {
     summary: {
       active_runs: runs.filter((r) => r.status === "active").length,
-      total_runs: runs.length,
+      total_runs: allRuns.length,
       online_nodes: online.length,
       total_nodes: nodes.length,
       approved_contributors: leaderboard.length,
       live_sps: nodes.reduce((a, n) => a + (n.actor_sps ?? 0), 0),
-      total_evals: runs.reduce((a, r) => a + r.total_evals, 0),
-      total_games: runs.reduce((a, r) => a + r.total_games, 0),
+      total_evals: allRuns.reduce((a, r) => a + r.total_evals, 0),
+      total_games: allRuns.reduce((a, r) => a + r.total_games, 0),
       registration_mode: "invite",
       board_url: null,
       total_gpu_seconds: seconds,
@@ -783,7 +784,7 @@ export function demoData(): DemoData {
         basis: "示例单价",
         estimated: Math.round((seconds / 3600) * 2.2),
       },
-      streaming_since: runs.map((r) => r.created_at).sort()[0],
+      streaming_since: allRuns.map((r) => r.created_at).sort()[0],
       server_time: new Date(now).toISOString(),
     },
     runs,
