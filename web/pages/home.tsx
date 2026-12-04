@@ -61,39 +61,42 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
             </p>
           </>
         ) : (
-          <dl className="figs">
-            <div className="fig-main">
-              <dt>自对弈棋局</dt>
-              <dd className="num">
-                <Measure value={<b>{games}</b>} unit={`${gamesUnit}盘`} />
-              </dd>
-            </div>
-            <div>
-              <dt>推演局面</dt>
-              <dd className="num">
-                <Measure value={evals} unit={`${evalsUnit}次`} />
-              </dd>
-            </div>
-            <div>
-              <dt>累计计算量</dt>
-              <dd className="num">
-                <Measure value={fmtP(s.total_flops / 1e15)} unit="PFLOPs" />
-              </dd>
-            </div>
-            {estimated !== null && (
-              <div>
-                <dt>估算花费</dt>
-                <dd className="num">{money(estimated, currency)}</dd>
-                {(rate !== null || basis) && (
-                  <dd className="fig-note">
-                    {rate !== null
-                      ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
-                      : basis}
-                  </dd>
-                )}
+          <>
+            <dl className="figs">
+              <div className="fig-main">
+                <dt>自对弈棋局</dt>
+                <dd className="num">
+                  <Measure value={<b>{games}</b>} unit={`${gamesUnit}盘`} />
+                </dd>
               </div>
-            )}
-          </dl>
+              <div>
+                <dt>推演局面</dt>
+                <dd className="num">
+                  <Measure value={evals} unit={`${evalsUnit}次`} />
+                </dd>
+              </div>
+              <div>
+                <dt>累计计算量</dt>
+                <dd className="num">
+                  <Measure value={fmtP(s.total_flops / 1e15)} unit="PFLOPs" />
+                </dd>
+              </div>
+              {estimated !== null && (
+                <div>
+                  <dt>估算花费</dt>
+                  <dd className="num">{money(estimated, currency)}</dd>
+                  {(rate !== null || basis) && (
+                    <dd className="fig-note">
+                      {rate !== null
+                        ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
+                        : basis}
+                    </dd>
+                  )}
+                </div>
+              )}
+            </dl>
+            <Ticker ov={ov} />
+          </>
         )}
       </div>
       {sample && sampleRun && tl && <LatestGame s={sample} tl={tl} arm={sampleRun.arm} demo={demo} />}
@@ -116,7 +119,7 @@ function Ticker({ ov }: { ov: Overview }) {
       <div className="tk">
         <dt>当前自对弈速度</dt>
         <dd className="num">
-          {actors.length && !measured ? "等待实测" : <Measure value={<b>{int(s.live_sps)}</b>} unit="次评估/秒" />}
+          {actors.length && !measured ? "等待实测" : <Measure value={<b>{int(s.live_sps)}</b>} unit="次推演/秒" />}
           {measured > 0 && measured < actors.length && <small>（<Measure value={`${measured}/${actors.length}`} unit="台" />已实测）</small>}
         </dd>
       </div>
@@ -256,12 +259,9 @@ export function Home() {
     <>
       <Hero ov={ov} demo={demo} />
       {ov.summary.total_runs > 0 && (
-        <>
-          <Ticker ov={ov} />
-          <Section id="runs" title="训练线">
-            <Runs ov={ov} />
-          </Section>
-        </>
+        <Section id="runs" title="训练线">
+          <Runs ov={ov} />
+        </Section>
       )}
       {ov.notices.length > 0 && (
         <Section id="notices" title="公告">

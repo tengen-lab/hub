@@ -364,10 +364,10 @@ main {
 /* ---------- 首屏：文字在左，棋盘压在网格上 ---------- */
 .hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 440px);
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 376px);
   gap: 24px clamp(32px, 6vw, 96px);
   align-items: center;
-  padding: 52px 0 44px;
+  padding: 36px 0 32px;
   position: relative;
 }
 .hero::before {
@@ -541,17 +541,15 @@ main {
 
 /* ---------- 观测条 ---------- */
 .ticker {
+  margin-top: 30px;
+  padding-top: 22px;
   display: grid;
-  grid-template-columns: 1fr 2fr;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px clamp(24px, 3.2vw, 48px);
   border-top: 1px solid var(--rule);
 }
 .tk {
-  padding: 12px 20px 13px;
-  border-left: 1px solid var(--rule);
-}
-.tk:first-child {
-  padding-left: 0;
-  border-left: 0;
+  padding: 0;
 }
 .tk dt {
   font-size: 12.5px;
@@ -623,6 +621,7 @@ main {
 .tab-h + .table-wrap .ledger {
   border-top: 0;
 }
+.hero + .sec,
 .ticker + .sec {
   padding-top: 14px;
 }
