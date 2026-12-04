@@ -135,6 +135,13 @@ export function demoData(): DemoData {
         wall_sec: c.wall * (0.94 + r() * 0.12) * stall,
         shards_ingested: Math.max(1, c.shards + Math.round(gauss(r) * 0.8)),
         created_at: iso(hourAt(i)),
+        ...(c.id === "demo-gm15" && i > c.round - 10 ? { telemetry: {
+          phases: { wait: 0, verify: 12, train: 57, transfer: 8, other: 2 },
+          machines: [
+            { node_id: "node_demo1", role: "learner", rate: 24, busy_pct: 100, wait_sec: 0, wait_reason: null },
+            { node_id: "node_demo2", role: "actor", rate: 9820, busy_pct: 78 + i % 7, wait_sec: 4 + i % 7, wait_reason: "enough_workers" },
+          ],
+        } } : {}),
       });
     }
 
@@ -333,6 +340,7 @@ export function demoData(): DemoData {
       leases: [
         {
           id: "lease_demo1",
+          node_id: "node_demo1",
           role: "learner",
           status: "leased",
           model_round: 189,
@@ -346,6 +354,7 @@ export function demoData(): DemoData {
         },
         {
           id: "lease_demo2",
+          node_id: "node_demo2",
           role: "actor",
           status: "leased",
           model_round: 188,
@@ -481,6 +490,7 @@ export function demoData(): DemoData {
       leases: [
         {
           id: "lease_demo3",
+          node_id: "node_demo4",
           role: "evaluator",
           status: "leased",
           model_round: null,

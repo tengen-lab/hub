@@ -10,7 +10,8 @@ import { NoticeList } from "../components/notices";
 import { resultText } from "../components/theater";
 import { demoData, isDemoId } from "../demo";
 import { cnText, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
-import { useMe, usePoll, useTitle } from "../hooks";
+import { useMe, useOverview, usePoll, useTitle } from "../hooks";
+import { recentMachines } from "../machine-timing";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
@@ -588,12 +589,13 @@ const LEASE_END: Record<string, string> = {
 const roundStages = [
   ["wait","等棋谱","s1"],["verify","校验","s2"],["train","学习","train"],["transfer","压缩传输","transfer"],["other","其他","other"],
 ] as const;
-function RoundTiming({metrics}:{metrics:RoundMetric[]}) {
-  const points=metrics.filter(m=>m.telemetry?.phases);
-  const machines=new Map<string,NonNullable<RoundMetric["telemetry"]>["machines"][number]>();
-  for(const m of metrics) for(const n of m.telemetry?.machines??[]) machines.set(n.node_id+n.role,n);
-  const waits:Record<string,string>={waiting_for_work:"等待任务",enough_workers:"算力已够",no_active_runs:"没有训练线",too_many_active_leases:"租约已满"};
-  if(!points.length && !machines.size)return null;
+function RoundTiming({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const { overview } = useOverview();
+  const points = d.metrics.filter(m => m.telemetry?.phases);
+  const machines = recentMachines(d, (import.meta.env.DEV && demo ? demoData().overview : overview)?.nodes ?? []);
+  const waits: Record<string, string> = {waiting_for_work:"暂时没有任务",enough_workers:"已有足够机器",no_active_runs:"没有训练线运行",too_many_active_leases:"同时执行的任务已满"};
+  const units = { actor: "评估", learner: "步", evaluator: "盘" };
+  if (!points.length && !machines.length) return null;
   const bases=points.map(()=>0);
   return <>
     {points.length>0 && <Panel id="round-timings" title="每轮用时" spec={{
@@ -605,15 +607,20 @@ function RoundTiming({metrics}:{metrics:RoundMetric[]}) {
         const v=points.find(m=>m.round===x)!.telemetry!.phases![k];return {cls,name,value:v===null?"—":duration(v)};
       }),
     }}/>}
-    {machines.size>0 && <Table head={["节点","任务","最近速度","忙碌比例","上次等待"]}>
-      {[...machines.values()].map(n=><tr key={n.node_id+n.role}><td>{n.node_id}</td><td>{n.role==="actor"?"对弈":"学习"}</td>
-        <td>{n.rate===null?"—":`${Number(n.rate.toPrecision(3))} ${n.role==="actor"?"评估":"步"}/秒`}</td>
-        <td>{n.busy_pct===null?"—":`${n.busy_pct.toFixed(1)}%`}</td><td>{waits[n.wait_reason??""]??"—"}</td></tr>)}
+    {machines.length > 0 && <Table head={["机器", "当前任务", "最近速度", "近十轮平均忙碌时间占比", "近十轮等待"]}>
+      {machines.map(n => <tr key={n.id}>
+        <td>{n.name}</td>
+        <td>{n.task ?? (n.role ? `${n.active ? "" : "最近："}${ROLE[n.role]}` : "—")}</td>
+        <td>{n.rate === null || !n.role ? "—" : `${Number(n.rate.toPrecision(3))} ${units[n.role]}/秒`}</td>
+        <td>{n.busy === null ? "—" : `${n.busy.toFixed(1)}%`}</td>
+        <td>{n.waitSec === null ? "暂无记录" : n.waitSec === 0 ? "没有等待" :
+          `${duration(n.waitSec)}${n.busy === null ? "" : `（${(100 - n.busy).toFixed(1)}%）`} · ${waits[n.reason ?? ""] ?? "原因未记录"}`}</td>
+      </tr>)}
     </Table>}
   </>;
 }
 
-function Usage({ d }: { d: RunDetail }) {
+function Usage({ d, demo }: { d: RunDetail; demo: boolean }) {
   const { run: r, usage: u } = d;
   const newRows=r.total_rows-(r.import_rows??0), newSamples=r.total_samples_trained-(r.import_samples??0);
   const wasted = u.breakdown.filter((b) => b.status === "failed" || b.status === "expired");
@@ -646,7 +653,7 @@ function Usage({ d }: { d: RunDetail }) {
           ["档案编号", r.id],
         ]}
       />
-      <RoundTiming metrics={d.metrics} />
+      <RoundTiming d={d} demo={demo} />
       <div className="two">
         <div>
           <h4>按任务类型</h4>
@@ -822,7 +829,7 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
           <Games d={d} demo={demo} />
         ) : tab === "usage" ? (
           <>
-            <Usage d={d} />
+            <Usage d={d} demo={demo} />
             <h2 className="tab-h">最近的棋谱分片</h2>
             <Shards d={d} />
           </>

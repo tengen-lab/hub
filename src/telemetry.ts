@@ -294,26 +294,32 @@ export function overviewTelemetry(raw: string | null) {
   return {
     phases,
     machines: [
-      {
-        node_id: learner.node_id,
-        role: "learner",
-        rate: t?.train && t.steps !== undefined ? t.steps / t.train : null,
-        busy_pct:
-          t?.total !== undefined &&
-          t.wait_before !== undefined &&
-          t.total + t.wait_before > 0
-            ? (100 * t.total) / (t.total + t.wait_before)
-            : null,
-        wait_reason: learner.wait_reason,
-      },
+      machineTiming(learner, "learner"),
       ...actors.map((a) => ({
         node_id: a.node_id,
-        role: "actor",
+        role: "actor" as const,
         rate: a.evals_per_sec,
         busy_pct: a.busy_pct,
+        wait_sec: a.seconds.wait_before ?? null,
         wait_reason: a.wait_reason,
       })),
     ],
+  };
+}
+
+export function machineTiming(task: TaskTelemetry, role: "learner" | "evaluator") {
+  const t = task.timings;
+  const work = role === "learner" ? t?.train : t?.run;
+  const units = role === "learner" ? t?.steps : t?.games;
+  const total = t?.total;
+  const wait = t?.wait_before;
+  return {
+    node_id: task.node_id,
+    role,
+    rate: work && units !== undefined ? units / work : null,
+    busy_pct: total !== undefined && wait !== undefined && total + wait > 0 ? 100 * total / (total + wait) : null,
+    wait_sec: wait ?? null,
+    wait_reason: task.wait_reason,
   };
 }
 

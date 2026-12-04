@@ -1,4 +1,4 @@
-import { actorBackend, overviewTelemetry } from "./telemetry";
+import { actorBackend, machineTiming, overviewTelemetry } from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
@@ -166,9 +166,10 @@ export async function getRunDetail(env: Env, runId: string) {
     getServiceSettings(env.DB),
     sampledMetrics(env.DB, runId,run.import_round!==null),
     env.DB.prepare(
-      `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner
+      `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner, report.created_at AS evaluated_at
        FROM eval_results e
        LEFT JOIN user_profiles p ON p.user_id = e.user_id
+       LEFT JOIN uploads report ON report.id = e.report_key
        WHERE e.run_id = ? AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
        ORDER BY e.milestone ASC`,
     )
@@ -187,7 +188,7 @@ export async function getRunDetail(env: Env, runId: string) {
       .bind(runId)
       .all(),
     env.DB.prepare(
-      `SELECT l.id, l.role, l.status, l.model_round, l.milestone,
+      `SELECT l.id, l.node_id, l.role, l.task_kind, l.status, l.model_round, l.milestone,
               l.last_evals_done, l.last_games_done, l.last_sps,
               l.leased_at, l.heartbeat_at, n.node_name
        FROM task_leases l
@@ -221,14 +222,26 @@ export async function getRunDetail(env: Env, runId: string) {
   const leaseSeconds = usage.reduce((a, u) => a + Number(u.seconds ?? 0), 0);
 
   const { session_id: _session, ...publicRun } = run;
+  const recentRounds = metricsRes.filter(m => Number(m.round) > run.current_round - 10);
+  const previous = metricsRes.filter(m => Number(m.round) <= run.current_round - 10).at(-1);
+  const evaluation_machines = evalsRes.results.flatMap(e => {
+    if (typeof e.eval_telemetry !== "string") return [];
+    const completed = typeof e.evaluated_at === "string" ? e.evaluated_at : typeof e.completed_at === "string" ? e.completed_at : null;
+    if (completed && previous && completed <= String(previous.created_at)) return [];
+    const round = completed
+      ? Number(recentRounds.find(m => String(m.created_at) >= completed)?.round ?? run.current_round)
+      : Number(e.milestone);
+    return round > run.current_round - 10 ? [{ round, ...machineTiming(JSON.parse(e.eval_telemetry), "evaluator") }] : [];
+  });
   return {
     run: publicRun,
     metrics: metricsRes.map(({telemetry_json,...m})=>({...m,telemetry:overviewTelemetry(telemetry_json as string|null)})),
-    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,...e}) => e.status === "completed"
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,...e}) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
+    evaluation_machines,
     notices: noticesRes.results ?? [],
     supply: (await runSupply(env.DB, run, Date.now())).supply,
     usage: { lease_seconds: leaseSeconds, breakdown: usage, cost: estimateCost(settings, leaseSeconds) },

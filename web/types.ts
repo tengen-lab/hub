@@ -176,7 +176,9 @@ export interface ShardRow {
 
 export interface LeaseRow {
   id: string;
+  node_id: string;
   role: WorkerRole;
+  task_kind?: string | null;
   status: string;
   model_round: number | null;
   milestone: number | null;
@@ -195,6 +197,7 @@ export interface RunDetail {
   evals: EvalRow[];
   recent_shards: ShardRow[];
   active_leases: LeaseRow[];
+  evaluation_machines?: ({ round: number } & ReturnType<typeof import("../src/telemetry").machineTiming>)[];
   notices: Notice[];
   usage: {
     lease_seconds: number;
