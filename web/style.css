@@ -1689,15 +1689,11 @@ input[type="radio"] {
 }
 .bd-river {
   fill: var(--wood-line);
-  font-family: "Kaiti SC", STKaiti, KaiTi, var(--serif);
-  letter-spacing: 0.15em;
 }
 .bd-from {
   fill: none;
   stroke: #b5341f;
   stroke-width: 1.6;
-  stroke-dasharray: 6 14;
-  stroke-dashoffset: 3;
 }
 .bd-disc {
   fill: var(--disc);
@@ -1706,10 +1702,6 @@ input[type="radio"] {
 .bd-ring {
   fill: none;
   stroke-width: 1.1;
-}
-.bd-glyph {
-  font-family: "Kaiti SC", STKaiti, KaiTi, var(--serif);
-  font-weight: 700;
 }
 .is-red .bd-ring {
   stroke: #ad2c18;

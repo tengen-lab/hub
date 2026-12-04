@@ -3,6 +3,7 @@ import { Link, Outlet, useLocation } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { queryClient } from "./api";
 import { Theater } from "./components/theater";
+import { GlyphDefs } from "./components/board";
 import { agoText } from "./format";
 import { useDemo, useMe, useRealOverview } from "./hooks";
 import { autoRefresh, demoMode, replay, theme, useNow, useStore, useToast } from "./store";
@@ -181,6 +182,7 @@ export function Shell() {
           {import.meta.env.DEV && <DemoToggle className="link" />}
         </nav>
       </footer>
+      <GlyphDefs />
       <Theater />
       <div className={toast ? "toast on" : "toast"} role="status" aria-live="polite">
         {toast}

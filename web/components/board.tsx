@@ -1,6 +1,7 @@
 // 四种棋盘的 SVG 绘制。
 import { memo, type ReactNode, useId } from "react";
 import { type Cell, CN, type Frame, type GameSpec, GO_LETTERS, isRed, LETTERS, XQ_FACE } from "../boards";
+import { GLYPHS } from "../glyphs";
 
 const C = 40; // 格距
 const BLACK = 1;
@@ -35,6 +36,15 @@ const Label = ({
     {children}
   </text>
 );
+/** 全页共用的象棋字形，棋盘里用 <use> 引用，一页几十张棋盘也不重复 */
+export const GlyphDefs = () => (
+  <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
+    <defs>
+      {Object.entries(GLYPHS).map(([char, d]) => <path key={char} id={`glyph-${char}`} d={d} transform="scale(.01)" />)}
+    </defs>
+  </svg>
+);
+const Glyph = ({ char, x, y, cls }: { char: string; x: number; y: number; cls: string }) => <use className={cls} href={`#glyph-${char}`} x={x} y={y} />;
 const seq = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 export function boardSize(spec: GameSpec, coords: boolean) {
@@ -115,12 +125,9 @@ function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
             }),
           ),
       )}
-      <Label x={X(2)} y={Y(4) + C / 2} cls="bd-river" size={22}>
-        楚　河
-      </Label>
-      <Label x={X(6)} y={Y(4) + C / 2} cls="bd-river" size={22}>
-        漢　界
-      </Label>
+      {[..."楚河漢界"].map((char, i) => (
+        <Glyph key={char} char={char} x={X([1.5, 2.5, 5.5, 6.5][i])} y={Y(4) + C / 2} cls="bd-river" />
+      ))}
       {coords &&
         seq(9).map((c) => (
           <g key={c}>
@@ -133,13 +140,7 @@ function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
           </g>
         ))}
       {frame.from !== undefined && (
-        <rect
-          className="bd-from"
-          x={X(frame.from % 9) - 13}
-          y={rank(frame.from) - 13}
-          width={26}
-          height={26}
-        />
+        <path className="bd-from" transform={`translate(${X(frame.from % 9)} ${rank(frame.from)})`} d="M-13 -7V-13H-7M7 -13H13V-7M13 7V13H7M-7 13H-13V7" />
       )}
       {frame.cells.map((pc, sq) => {
         if (!pc) return null;
@@ -150,9 +151,7 @@ function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
             <circle className="bd-shadow" cx={x + 1.2} cy={y + 2.4} r={17.6} />
             <circle className="bd-disc" cx={x} cy={y} r={17.4} />
             <circle className="bd-ring" cx={x} cy={y} r={14.2} />
-            <Label x={x} y={y + 0.5} cls="bd-glyph" size={20}>
-              {XQ_FACE[pc]}
-            </Label>
+            <Glyph char={XQ_FACE[pc]} x={x} y={y} cls="bd-glyph" />
             {sq === frame.last && <circle className="bd-last-ring" cx={x} cy={y} r={18.4} />}
           </g>
         );

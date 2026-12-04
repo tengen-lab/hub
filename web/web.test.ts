@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { normalizeMatches } from "../src/strength";
 import games from "../test/fixtures/worker_games.json";
-import { buildTimeline, decodeXiangqi, goPlay, xiangqiMoveTable } from "./boards";
+import { XQ_FACE, buildTimeline, decodeXiangqi, goPlay, xiangqiMoveTable } from "./boards";
+import { GLYPHS } from "./glyphs";
 import { DEMO_GAMES } from "./demo-games";
 import { nodeHardware } from "./format";
 import { demoData } from "./demo";
@@ -97,6 +98,10 @@ describe("board replay follows engine/crates/tengen-games", () => {
       }
     }
   });
+});
+
+it("has a drawn glyph for every xiangqi piece and the river", () => {
+  expect([...Object.values(XQ_FACE), ..."楚河漢界"].filter((char) => !GLYPHS[char])).toEqual([]);
 });
 
 describe("strength reading", () => {
