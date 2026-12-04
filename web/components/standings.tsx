@@ -5,6 +5,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ladderGamesQuery } from "../api";
 import { sideName } from "../boards";
 import { int, pct } from "../format";
+import { endingText } from "../game-record";
 import {
   buildPublicBoard, expected, type Family, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, sum, type Tally, tallyText, thinkTime, versionText,
 } from "../public-ladder";
@@ -203,8 +204,6 @@ function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b:
 
 // ---------------------------------------------------------------- 两家之间的棋谱
 
-const ENDING: Record<string, string> = { resign: "对方认输", illegal_move: "对方走了违规着法" };
-
 function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: RatedPlayer; onClose(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { data, error } = useQuery(ladderGamesQuery(a.id, b.id));
@@ -226,16 +225,17 @@ function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: Rated
             const first = g.first === a.id ? a : b;
             const second = first === a ? b : a;
             const won = g.first_score === 1 ? first : g.first_score === 0 ? second : null;
+            const ending = endingText(g.ending, "对方");
             return (
               <li key={`${g.opening}-${g.first}`}>
                 <button type="button" onClick={() => replay.set({
                   game, arm: "", milestone: 0, at: g.played_at, demo: false, players: [label(first), label(second)],
-                  record: { game_id: `${g.first}|${g.second}|${g.opening}`, opponent: second.name, rule: "standard", tengen_color: "black", moves: g.moves,
+                  record: { game_id: `${g.first}|${g.second}|${g.opening}`, opponent: second.name, rule: "standard", tengen_color: "black", moves: g.moves, ending: g.ending,
                     result: g.first_score === 1 ? "win" : g.first_score === 0 ? "loss" : "draw" },
                 })}>
                   <span className="num">开局 {g.opening + 1}</span>
                   <span>{sideName(game, true)} {first.name}</span>
-                  <span className={won ? "pair-won" : undefined}>{won ? `${won.name} 胜` : "和棋"}{ENDING[g.ending] && <small>{ENDING[g.ending]}</small>}</span>
+                  <span className={won ? "pair-won" : undefined}>{won ? `${won.name} 胜` : "和棋"}{ending && <small>{ending}</small>}</span>
                   <Measure value={String(g.moves.length)} unit="手" />
                 </button>
               </li>

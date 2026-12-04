@@ -123,7 +123,7 @@ it("lists our games against other engines, filtered in the path and scored from 
   ])).run();
   const read = async (path: string) => (await ctx.request(`/api/v1/ladder/library/xiangqi/${path}`)).json<any>();
 
-  const all = await read("rivals/all/all/1");
+  const all = await read("rivals/all/all/all/1");
   expect(all.games.map((g: any) => [g.opponent, g.search_limit, g.milestone, g.first, g.score, g.arm, g.moves])).toEqual([
     ["b@n10", "nodes 10", 800, false, 1, "XQ_b6c512", [1, 2, 3]], ["象眼", "nodes 10", 800, false, 0, "XQ_b6c512", [1, 2, 3]],
     ["象眼", "nodes 10", 800, true, 1, "XQ_b6c512", [1, 2, 3]], ["Pikafish", "nodes 100", 816, false, 0.5, "XQ_b6c512", [4]],
@@ -132,12 +132,12 @@ it("lists our games against other engines, filtered in the path and scored from 
     { opponent: "象眼", wins: 1, draws: 0, losses: 1 }, { opponent: "Pikafish", wins: 0, draws: 1, losses: 0 }, { opponent: "b@n10", wins: 1, draws: 0, losses: 0 },
   ];
   expect(all.tally).toEqual(tally);
-  const wins = await read(`rivals/win/${encodeURIComponent("象眼")}/1`);
+  const wins = await read(`rivals/win/all/${encodeURIComponent("象眼")}/1`);
   expect(wins.games.map((g: any) => g.id)).toEqual(["r:r800@e64|a@n10|0"]);
   expect(wins.tally).toEqual(tally);
-  expect((await read("rivals/all/all/2")).games).toEqual([]);
-  expect((await read("checkpoints/all/all/1")).games.map((g: any) => [g.opponent, g.search_limit, g.score])).toEqual([["Checkpoint r800", null, 0]]);
-  for (const path of ["other/all/all/1", "rivals/won/all/1", "rivals/all/all/0", "rivals/all/all/x"])
+  expect((await read("rivals/all/all/all/2")).games).toEqual([]);
+  expect((await read("checkpoints/all/all/all/1")).games.map((g: any) => [g.opponent, g.search_limit, g.score])).toEqual([["Checkpoint r800", null, 0]]);
+  for (const path of ["other/all/all/all/1", "rivals/won/all/all/1", "rivals/all/won/all/1", "rivals/all/all/all/0", "rivals/all/all/all/x"])
     expect((await ctx.request(`/api/v1/ladder/library/xiangqi/${path}`)).status).toBe(400);
 });
 
@@ -151,8 +151,25 @@ it("takes an archived run off the ladder and out of the library but keeps its ga
     game("old:r16@e64", "a@n10", 0, 1), game("a@n10", "live:r16@e64", 0, 1),
   ] });
   expect((await (await read()).json<any>()).players.map((p: any) => p.id).sort()).toEqual(["a@n10", "live:r16@e64"]);
-  const library = await (await ctx.request("/api/v1/ladder/library/xiangqi/rivals/all/all/1")).json<any>();
+  const library = await (await ctx.request("/api/v1/ladder/library/xiangqi/rivals/all/all/all/1")).json<any>();
   expect(library.games.map((g: any) => g.run_id)).toEqual(["live"]);
   expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(2);
   expect((await (await ctx.request("/api/v1/ladder-runner/checkpoints/xiangqi", { key })).json<any>()).archived).toEqual(["old"]);
+});
+
+it("records how a decisive game ended and can list only those won on the board", async () => {
+  const { ctx, post } = await setup();
+  await ctx.env.DB.prepare("INSERT INTO training_runs (id, title, game, arm, created_at, updated_at) VALUES ('r','R','xiangqi','XQ_b6c512','2026-12-04','2026-12-04')").run();
+  const ours = player("r:r800@e64", { engine: "r", run_id: "r", milestone: 800, search_limit: "evals 64" });
+  const [mateScore, mate] = [0, [10, 586, 421, 1438, 512, 1355, 31, 29, 1367, 421]];
+  const [foulScore, foul] = [0, [421, 160, 31, 179, 0, 377, 160, 773, 35, 323, 512, 1601, 1355, 1525, 1289, 114, 1361, 279, 1289, 114, 1361, 279]];
+  await post({ game: "xiangqi", conditions, players: [ours, player("a@n10")], games: [
+    { ...game(ours.id, "a@n10", 0, mateScore), moves: mate }, { ...game(ours.id, "a@n10", 1, foulScore), moves: foul },
+    { ...game(ours.id, "a@n10", 2, 1), ending: "resign" },
+  ] });
+  const read = async (ending: string) => (await (await ctx.request(`/api/v1/ladder/library/xiangqi/rivals/all/${ending}/all/1`)).json<any>());
+  expect((await read("all")).games.map((g: any) => g.ending).sort()).toEqual(["mate", "perpetual_check", "resign"]);
+  const board = await read("board");
+  expect(board.games.map((g: any) => g.ending)).toEqual(["mate"]);
+  expect(board.tally.map((t: any) => t.wins + t.draws + t.losses)).toEqual([1]);
 });

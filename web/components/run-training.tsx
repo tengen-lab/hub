@@ -67,15 +67,39 @@ function Kpis({ d, ms }: { d: RunDetail; ms: RoundMetric[] }) {
 
 // ---------------------------------------------------------------- 图
 
+const ABOUT: Record<string, string> = {
+  "t-ladder": "和历代权重混战排出的分数，最能说明有没有变强。浅色带是误差。",
+  "t-loss": "猜着法和猜胜负的总误差。损失走平而天梯分还在涨，不用担心；两个都走平才要查。",
+  "t-policy": "猜下一手的误差，越低越好。棋谱变难时会暂时回升。",
+  "t-value": "猜胜负的误差，越低越好。棋风突然变化时会鼓起来，再学回去。",
+  "t-fresh-policy": "新棋谱学之前先测一次，和学过的比。差距越拉越大，就是在死记硬背。",
+  "t-top1": "网络第一眼选的着法，和搜索之后的首选一样的比例。",
+  "t-value-acc": "只看一眼局面，猜中这盘胜、和、负的比例。",
+  "t-grad": "每一步想改动多大。底色是平时水平的一半到两倍，范围外标红。",
+  "t-lr": "每一步实际迈多大，按计划慢慢变小，应该是平滑的曲线。",
+  "t-weights": "网络参数的总量，应该缓慢平滑地变化，突然跳一下才有问题。",
+  "t-steps": "每轮学习更新多少步，应该一直不变。掉到 0 标红，说明那一轮什么都没学。",
+  "t-results": "自对弈里先手胜、和、后手胜各占多少。一方突然占绝大多数，或和棋猛增，要查。",
+  "t-length": "自对弈平均一盘多少手。刚开始乱走会很长，会收官后变短。",
+  "t-reuse": "最近 10 轮平均。底色是计划的一半到计划值：高于它容易死记硬背，低于它是棋谱用不完。",
+  "t-rows": "每轮收到多少新局面。忽多忽少是因为几台机器交棋谱的时间不同。",
+  "t-age": "这一轮的棋谱是几轮以前的模型下的，越小越新鲜。底色是正常范围。",
+  "t-search": "每走一步推演多少个局面，设置不变时应该是平的。",
+  "t-deviation": "学习机抽查重算，和上报的数差多少。到 100% 就退回那批棋谱。底色是正常范围。",
+  "t-sources": "每段时间里，各台机器交的棋谱占多少。",
+};
+
 interface Cursor {
   at: number | null;
   set(x: number | null): void;
 }
 
 /** 标题右边是读数：指着哪一轮就是哪一轮，没有指着就是最新。 */
-function Plot({ id, title, spec, cursor, height = 150, full, read }: {
+function Plot({ id, title, about, spec, cursor, height = 150, full, read }: {
   id: string;
   title: ReactNode;
+  /** 停在标题上显示的一句解释 */
+  about?: string;
   spec: Omit<ChartSpec, "tip" | "label" | "empty"> & { label?: string };
   cursor: Cursor;
   height?: number;
@@ -88,7 +112,7 @@ function Plot({ id, title, spec, cursor, height = 150, full, read }: {
   const x = cursor.at === null ? Math.max(...xs) : xs.reduce((a, b) => (Math.abs(b - cursor.at!) < Math.abs(a - cursor.at!) ? b : a));
   return (
     <figure className={full ? "plot full" : "plot"}>
-      <figcaption><h4>{title}</h4><span className="num">{read(x)}</span></figcaption>
+      <figcaption><h4>{about ? <button type="button" className="about" aria-label={`${typeof title === "string" ? title : ""}。${about}`} data-about={about}>{title}</button> : title}</h4><span className="num">{read(x)}</span></figcaption>
       <Chart id={id} height={height} cursor={cursor} spec={{ label: typeof title === "string" ? title : id, empty: "", tip: () => [], ...spec }} />
     </figure>
   );
@@ -166,6 +190,9 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
     const total = ms.map((m) => m.loss_total);
     const times = reuse(ms);
     const steps = learn("steps");
+    const grad = learn("grad_norm");
+    const measured = grad.filter((v) => v !== undefined).sort((a, b) => a - b);
+    const usual = measured[measured.length >> 1] ?? 0;
     const lr = learn("lr").map((v) => v && v * 1e4);
     const length = learn("avg_game_length");
     const [p10, p90] = [learn("game_length_p10"), learn("game_length_p90")];
@@ -209,10 +236,10 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         pair("t-fresh-policy", "策略损失：新棋谱对旧棋谱", ms.map((m) => m.loss_policy), fresh, f3, num3),
         pair("t-top1", "猜中搜索首选", learn("policy_top1"), learn("fresh_policy_top1"), percent, percent),
         one("t-value-acc", "猜中胜负", learn("fresh_value_accuracy"), percent, { yFmt: percent }),
-        one("t-grad", "梯度", learn("grad_norm"), num3, { yMin: 0 }),
+        one("t-grad", "梯度", grad, num3, { yMin: 0, normal: { lo: usual / 2, hi: usual * 2, alert: true } }),
         one("t-lr", "学习率 × 10⁻⁴", lr, (v) => v.toFixed(2), {}, false),
         one("t-weights", "权重大小", learn("weight_norm"), int, { yFmt: int }, false),
-        one("t-steps", "每轮更新", steps, (v) => <Measure value={int(v)} unit="步" />, { yMin: 0, yFmt: int }, false),
+        one("t-steps", "每轮更新", steps, (v) => <Measure value={int(v)} unit="步" />, { yMin: 0, yFmt: int, normal: { lo: 1, hi: Infinity, alert: true } }, false),
       ],
       data: [
         stacked("t-results", "对局结果", [
@@ -223,22 +250,22 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         one("t-length", "每盘手数", length, int, p10.some((v) => v != null) ? {
           yMin: 0, yFmt: int, series: [{ cls: "ink", band: true, points: xs.map((x, i) => ({ x, y: length[i] ?? null, lo: p10[i], hi: p90[i] })) }],
         } : { yFmt: int }),
-        one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, refLine: { y: d.run.reuse, text: "" } }, false),
+        one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, normal: { lo: d.run.reuse / 2, hi: d.run.reuse } }, false),
         one("t-rows", "每轮新局面", ms.map((m) => m.rows_added), (v) => cnText(v), { yMin: 0, yFmt: tickCn }),
-        one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0 }),
+        one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0, normal: { lo: 0, hi: d.run.max_model_lag_rounds / 4 } }),
         one("t-search", "每步搜索", ms.map((m, i) => (length[i] && m.games_added ? m.evals_added / m.games_added / length[i]! : null)), (v) => <Measure value={v.toFixed(1)} unit="次评估" />, { yMin: 0 }),
-        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent }),
+        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 0.5, alert: true } }),
         shown.length > 1 ? { ...stacked("t-sources", "来自哪台机器", [
           ...shown.map((id, i) => ({ name: names.get(id)!, cls: COLORS[i], of: (m: RoundMetric) => rowsOf(m, id) })),
           ...(others.length ? [{ name: "其他", cls: "other", of: (m: RoundMetric) => others.reduce((a, id) => a + rowsOf(m, id), 0) }] : []),
         ])!, full: true } : null,
       ],
     };
-  }, [ms, key, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse]);
+  }, [ms, key, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
 
   if (!plots) return <p className="quiet">学习节点完成第 1 轮后，这里会出现曲线。</p>;
-  const draw = (list: (Parameters<typeof Plot>[0] | Omit<Parameters<typeof Plot>[0], "cursor"> | null)[]) =>
-    list.map((p) => p && <Plot key={p.id} {...p} cursor={cursor} />);
+  const draw = (list: (Omit<Parameters<typeof Plot>[0], "cursor" | "about"> | null)[]) =>
+    list.map((p) => p && <Plot key={p.id} {...p} about={ABOUT[p.id]} cursor={cursor} />);
   return (
     <div className="res train" onPointerLeave={() => setAt(null)}>
       <Kpis d={d} ms={ms} />

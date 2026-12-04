@@ -3,6 +3,7 @@
 //   围棋 / 五子棋 / 黑白棋：动作 = 行 * 列数 + 列，第 0 行在棋盘上方；停一手 = 格子数。
 //   象棋：动作是“以行棋方为视角”的 2062 个 (起点, 终点) 对，黑方着法需要旋转 180° 才是真实坐标。
 
+import { xiangqiMoveTable, xiangqiStart } from "../src/xiangqi";
 import type { SampleGame } from "./types";
 
 export type GameKind = "go" | "gomoku" | "xiangqi" | "othello";
@@ -73,53 +74,9 @@ export function sideName(gameId: string, first: boolean) {
   return first ? "黑方" : "白方";
 }
 
-// ---------------------------------------------------------------- 象棋着法表
+// ---------------------------------------------------------------- 象棋
 
-let moveTable: { src: number[]; dst: number[] } | null = null;
-
-export function xiangqiMoveTable() {
-  if (moveTable) return moveTable;
-  const advisors = (sq: number) => {
-    const r = Math.floor(sq / 9);
-    const c = sq % 9;
-    return r <= 2 && c >= 3 && c <= 5 && (r + c) % 2 === 1;
-  };
-  const bishops = new Set([2, 6, 18, 22, 26, 38, 42]);
-  const src: number[] = [];
-  const dst: number[] = [];
-  for (let s = 0; s < 90; s++) {
-    for (let t = 0; t < 90; t++) {
-      if (s === t) continue;
-      const dr = Math.abs(Math.floor(t / 9) - Math.floor(s / 9));
-      const dc = Math.abs((t % 9) - (s % 9));
-      const orth = dr === 0 || dc === 0;
-      const knight = (dr === 2 && dc === 1) || (dr === 1 && dc === 2);
-      const adv = dr === 1 && dc === 1 && advisors(s) && advisors(t);
-      const bish = dr === 2 && dc === 2 && bishops.has(s) && bishops.has(t);
-      if (orth || knight || adv || bish) {
-        src.push(s);
-        dst.push(t);
-      }
-    }
-  }
-  moveTable = { src, dst };
-  return moveTable;
-}
-
-const XQ_START = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR";
-
-/** 下标 = 横线 * 9 + 纵线，横线 0 是红方底线，与引擎一致。 */
-function xiangqiStart(): Cell[] {
-  const cells = new Array<Cell>(90).fill(EMPTY);
-  XQ_START.split("/").forEach((row, i) => {
-    let f = 0;
-    for (const ch of row) {
-      if (/\d/.test(ch)) f += Number(ch);
-      else cells[(9 - i) * 9 + f++] = ch;
-    }
-  });
-  return cells;
-}
+export { xiangqiMoveTable };
 
 export const isRed = (pc: Cell) => typeof pc === "string" && pc === pc.toUpperCase();
 

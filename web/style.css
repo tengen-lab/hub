@@ -1881,6 +1881,7 @@ input[type="radio"] {
   border-block: 1px solid var(--rule);
   padding: 8px 0;
 }
+.check,
 .th-opts label {
   display: inline-flex;
   gap: 7px;
@@ -2031,6 +2032,48 @@ input[type="radio"] {
 .plot-key b {
   font-weight: 600;
   color: var(--ink);
+}
+.c-normal {
+  fill: var(--celadon);
+  opacity: 0.09;
+}
+.c-alert {
+  fill: var(--cinnabar);
+}
+.plot h4 {
+  position: relative;
+}
+.about {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: help;
+}
+.about::after {
+  content: attr(data-about);
+  position: absolute;
+  z-index: 5;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: max-content;
+  max-width: min(320px, 78vw);
+  padding: 8px 12px;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 13px;
+  line-height: 1.6;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s;
+  pointer-events: none;
+}
+.about:hover::after,
+.about:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
 }
 .c-at {
   font: 11.5px var(--mono);
@@ -3237,6 +3280,10 @@ input[type="radio"] {
 .lib-meta {
   font-size: 12.5px;
   color: var(--ink-3);
+}
+.lib-text .foul,
+.kifu .foul {
+  color: var(--ochre);
 }
 .pager {
   display: flex;

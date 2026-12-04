@@ -7,6 +7,7 @@ import { buildTimeline, gameSpec, sideName } from "../boards";
 import { Board } from "../components/board";
 import { collectKifu, KifuCard } from "../components/kifu";
 import { demoData } from "../demo";
+import { endingText, ON_BOARD } from "../game-record";
 import { gameStampText, int, pct, utcText } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { limitText, scoreOf, sum, tallyText } from "../public-ladder";
@@ -15,7 +16,6 @@ import type { GameLibrary, LibraryGame, ReplayItem } from "../types";
 import { Measure, Seg } from "../ui";
 
 const RESULT = { win: "胜", draw: "和", loss: "负" } as const;
-const ENDING: Record<string, string> = { resign: "认输", illegal_move: "违规着法判负" };
 const resultOf = (g: LibraryGame) => (g.score === 1 ? "win" : g.score === 0 ? "loss" : "draw");
 const roundOf = (opponent: string) => /^Checkpoint r(\d+)$/.exec(opponent)?.[1];
 
@@ -26,7 +26,7 @@ function toReplay(game: string, g: LibraryGame): ReplayItem {
   const them = round ? `${arm} · 第${round}轮` : [g.opponent, g.search_limit && limitText(g.search_limit)].filter(Boolean).join(" · ");
   return {
     game, arm, milestone: g.milestone, at: g.at, demo: false, players: g.first ? [us, them] : [them, us],
-    record: { game_id: g.id, opponent: g.opponent, rule: g.rule, tengen_color: g.first ? "black" : "white", result: resultOf(g), moves: g.moves },
+    record: { game_id: g.id, opponent: g.opponent, rule: g.rule, tengen_color: g.first ? "black" : "white", result: resultOf(g), moves: g.moves, ending: g.ending },
   };
 }
 
@@ -36,6 +36,7 @@ function GameCard({ game, g }: { game: string; g: LibraryGame }) {
   if (!tl) return null;
   const result = resultOf(g);
   const round = roundOf(g.opponent);
+  const ending = endingText(g.ending, g.score === 1 ? "对方" : "自己");
   return (
     <li>
       <button type="button" className="lib-card" onClick={() => replay.set(item)}
@@ -45,8 +46,9 @@ function GameCard({ game, g }: { game: string; g: LibraryGame }) {
           <span className="lib-title"><i className={`lib-result ${result}`}>{RESULT[result]}</i><b>{round ? `第${round}轮` : g.opponent}</b></span>
           {g.search_limit && <span className="unit-text">{limitText(g.search_limit)}</span>}
           <span><span className="num">第{int(g.milestone)}轮</span> 执{sideName(game, g.first).replace("方", "")}{!round && g.arm && <small>{g.arm}</small>}</span>
+          {ending && <span className={ON_BOARD.has(g.ending) ? "lib-meta" : "lib-meta foul"}>{ending}</span>}
           <span className="lib-meta">
-            <Measure value={String(g.moves.length)} unit="手" />{ENDING[g.ending] && <> · {ENDING[g.ending]}</>}{g.opening !== null && <> · 开局 {g.opening + 1}</>}
+            <Measure value={String(g.moves.length)} unit="手" />{g.opening !== null && <> · 开局 {g.opening + 1}</>}
           </span>
           <time className="lib-meta num" dateTime={g.at} title={utcText(g.at)}>{gameStampText(g.at)}</time>
         </span>
@@ -76,7 +78,7 @@ function Library({ games }: { games: string[] }) {
   const navigate = useNavigate();
   const filter: LibraryFilter = {
     game: games.includes(search.game ?? "") ? search.game! : games[0],
-    kind: search.kind ?? "rivals", result: search.result ?? "all", opponent: search.opponent ?? "all", page: Number(search.page ?? 1),
+    kind: search.kind ?? "rivals", result: search.result ?? "all", ending: search.ending ?? "all", opponent: search.opponent ?? "all", page: Number(search.page ?? 1),
   };
   const { data, error, isPlaceholderData } = useQuery(libraryQuery(filter));
   const go = (patch: Partial<typeof search>) => void navigate({ to: "/games", search: { ...search, page: undefined, ...patch }, resetScroll: "page" in patch });
@@ -94,8 +96,8 @@ function Library({ games }: { games: string[] }) {
   return (
     <>
       <nav className="tabs lad-tabs" aria-label="棋谱类别">
-        <button type="button" aria-pressed={!checkpoints} onClick={() => go({ kind: undefined, result: undefined, opponent: undefined })}>对其他引擎</button>
-        <button type="button" aria-pressed={checkpoints} onClick={() => go({ kind: "checkpoints", result: undefined, opponent: undefined })}>历代权重内战</button>
+        <button type="button" aria-pressed={!checkpoints} onClick={() => go({ kind: undefined, result: undefined, ending: undefined, opponent: undefined })}>对其他引擎</button>
+        <button type="button" aria-pressed={checkpoints} onClick={() => go({ kind: "checkpoints", result: undefined, ending: undefined, opponent: undefined })}>历代权重内战</button>
       </nav>
       {data && <Record data={data} />}
       <div className="controls lib-controls">
@@ -110,6 +112,12 @@ function Library({ games }: { games: string[] }) {
             : [option("all", "全部"), option("win", "天元赢"), option("draw", "和棋"), option("loss", "天元输")]}
           onChange={(r) => go({ result: r === "all" ? undefined : r })}
         />
+        {gameSpec(filter.game)?.kind === "xiangqi" && (
+          <label className="check">
+            <input type="checkbox" checked={filter.ending === "board"} onChange={(ev) => go({ ending: ev.target.checked ? "board" : undefined })} />
+            只看将死、困毙
+          </label>
+        )}
         {data && data.tally.length > 1 && (
           <label className="field inline">
             对手
@@ -140,7 +148,7 @@ function Library({ games }: { games: string[] }) {
       ) : (
         <div className="empty">
           <h3>没有符合条件的棋谱</h3>
-          <p>{counts.all ? "换一个结果或对手看看。" : checkpoints ? "下一次评测完成后，这里会留下几盘历代权重之间的对局。" : "天元参加公开天梯后，这里会列出全部对局。"}</p>
+          <p>{counts.all ? "换一个条件看看。" : checkpoints ? "下一次评测完成后，这里会留下几盘历代权重之间的对局。" : "天元参加公开天梯后，这里会列出全部对局。"}</p>
         </div>
       )}
     </>

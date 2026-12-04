@@ -27,6 +27,7 @@ interface GamesSearch {
   game?: string;
   kind?: "checkpoints";
   result?: "win" | "draw" | "loss";
+  ending?: "board";
   opponent?: string;
   page?: string;
 }
@@ -57,6 +58,7 @@ const routeTree = root.addChildren([
       ...(typeof s.game === "string" ? { game: s.game } : {}),
       ...(s.kind === "checkpoints" ? { kind: s.kind } : {}),
       ...(s.result === "win" || s.result === "draw" || s.result === "loss" ? { result: s.result } : {}),
+      ...(s.ending === "board" ? { ending: s.ending } : {}),
       ...(typeof s.opponent === "string" ? { opponent: s.opponent } : {}),
       ...(Number(s.page) > 1 ? { page: String(Math.floor(Number(s.page))) } : {}),
     }),

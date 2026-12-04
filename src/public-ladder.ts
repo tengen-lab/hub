@@ -4,6 +4,7 @@ import type { LadderConditions, LadderGame, LadderPair, LadderPlayer, PublicLadd
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import type { Env } from "./types";
+import { xiangqiEnding } from "./xiangqi";
 
 const MAX_PLAYERS = 100;
 const MAX_GAMES = 100;
@@ -119,7 +120,7 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
     ...fresh.map((g) => db.prepare(
       `INSERT INTO ladder_games (first, second, opening, first_score, ending, moves_json, first_ms, second_ms, played_at)
        VALUES (?,?,?,?,?,?,?,?,?)`,
-    ).bind(g.first, g.second, g.opening, g.first_score, g.ending, JSON.stringify(g.moves), g.first_ms, g.second_ms, g.played_at)),
+    ).bind(g.first, g.second, g.opening, g.first_score, g.ending === "rules" && game === "xiangqi" ? xiangqiEnding(g.moves, g.first_score) : g.ending, JSON.stringify(g.moves), g.first_ms, g.second_ms, g.played_at)),
     db.prepare(`INSERT INTO ladder_pools (game, conditions_json, updated_at) VALUES (?,?,?)
       ON CONFLICT (game) DO UPDATE SET conditions_json=excluded.conditions_json, updated_at=excluded.updated_at`)
       .bind(game, JSON.stringify({ cpu, gpu, threads, hash_mb, openings }), now),

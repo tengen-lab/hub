@@ -27,6 +27,8 @@ export interface SampleGame {
   tengen_color: string;
   moves: number[];
   moves_uci?: string[];
+  /** 象棋：怎么结束的，含义见 LadderGame.ending */
+  ending?: string;
 }
 
 export interface Rating {

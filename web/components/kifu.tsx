@@ -2,7 +2,7 @@
 import { useMemo } from "react";
 import { buildTimeline } from "../boards";
 import { parseJson } from "../format";
-import { gameRecord } from "../game-record";
+import { endingText, gameRecord, ON_BOARD } from "../game-record";
 import { replay } from "../store";
 import type { RunDetail, SampleGame } from "../types";
 import { DemoChip, Measure } from "../ui";
@@ -47,6 +47,7 @@ export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
   const us = sides.findIndex((s) => s.name === `${it.arm} · 第${it.milestone}轮`);
   const them = sides[us === 0 ? 1 : 0];
   const result = it.record.result ?? "";
+  const ending = endingText(it.record.ending, result === "win" ? "对方" : "自己");
   return (
     <li className="kifu">
       <button
@@ -64,6 +65,7 @@ export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
         </h3>
         {them.budget && <p>每步<Measure value={them.budget.value} unit={them.budget.unit} /></p>}
         <p className="lib-meta">执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>
+        {ending && <p className={ON_BOARD.has(it.record.ending!) ? "lib-meta" : "lib-meta foul"}>{ending}</p>}
       </div>
     </li>
   );

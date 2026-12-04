@@ -112,13 +112,15 @@ export interface LibraryFilter {
   game: string;
   kind: "rivals" | "checkpoints";
   result: "all" | "win" | "draw" | "loss";
+  /** board 只看将死、困毙 */
+  ending: "all" | "board";
   opponent: string;
   page: number;
 }
-export const libraryQuery = ({ game, kind, result, opponent, page }: LibraryFilter) =>
+export const libraryQuery = ({ game, kind, result, ending, opponent, page }: LibraryFilter) =>
   queryOptions({
-    queryKey: ["library", game, kind, result, opponent, page],
-    queryFn: () => api<GameLibrary>(`/api/v1/ladder/library/${[game, kind, result, opponent, page].map(encodeURIComponent).join("/")}`),
+    queryKey: ["library", game, kind, result, ending, opponent, page],
+    queryFn: () => api<GameLibrary>(`/api/v1/ladder/library/${[game, kind, result, ending, opponent, page].map(encodeURIComponent).join("/")}`),
     placeholderData: keepPreviousData,
   });
 

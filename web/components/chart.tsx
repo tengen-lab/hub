@@ -40,6 +40,8 @@ export interface ChartSpec {
   yMax?: number;
   series: ChartSeries[];
   refLine?: { y: number; text: string };
+  /** 正常范围，画成底色，不影响纵轴范围。alert 为真时把范围外的原始值标红 */
+  normal?: { lo: number; hi: number; alert?: boolean };
   /** 直接写在图上的标注 */
   marks?: { x: number; kind: "seal" | "ring"; text: string }[];
   notes?: { x: number; text: string }[];
@@ -302,6 +304,9 @@ export function Chart({
         onKeyDown={key}
         onBlur={() => setAt(null)}
       >
+        {spec.normal && g.Y(spec.normal.lo) > g.Y(spec.normal.hi) && (
+          <rect className="c-normal" x={PAD.l} width={w - PAD.l - PAD.r} y={g.Y(spec.normal.hi)} height={g.Y(spec.normal.lo) - g.Y(spec.normal.hi)} />
+        )}
         {g.yTicks.map((t) => (
           <g key={t}>
             <line className="c-grid" x1={PAD.l} x2={w - PAD.r} y1={g.Y(t)} y2={g.Y(t)} />
@@ -348,6 +353,9 @@ export function Chart({
         {spec.series.map((s, i) => (
           <Series key={i} s={s} g={g} w={w} />
         ))}
+        {spec.normal?.alert && spec.series.flatMap((s, i) => (s.faint ?? s.points).map((p) => finite(p.y) && (p.y < spec.normal!.lo || p.y > spec.normal!.hi) && (
+          <circle key={`${i}-${p.x}`} className="c-alert" cx={g.X(p.x)} cy={g.Y(p.y)} r={3} />
+        )))}
         {spec.marks?.map((m) => (
           <Mark key={m.kind} m={m} g={g} w={w} spec={spec} />
         ))}

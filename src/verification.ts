@@ -1,6 +1,7 @@
 import type { Env } from "./types";
 import type { UploadRow } from "./uploads";
 import { normalizeMatches } from "./strength";
+import { xiangqiEnding } from "./xiangqi";
 
 const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -212,7 +213,11 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   const matches = normalizeMatches({ win_rate: rate, games_played: played, summary, sample_opponent: samples[0]?.opponent,
     internal_games: game === "gomoku15_multirule" ? internalRecords : undefined });
   // D1 limits a row to 2 MB. Full games belong only in the report object.
-  const json = [summary, samples, matches].map((v) => JSON.stringify(v));
+  const kept = game !== "xiangqi" ? samples : (samples as { result: string; tengen_color: string; moves: number[] }[]).map((s) => {
+    const score = s.result === "win" ? 1 : s.result === "loss" ? 0 : 0.5;
+    return { ...s, ending: xiangqiEnding(s.moves, s.tengen_color === "white" ? 1 - score : score) };
+  });
+  const json = [summary, kept, matches].map((v) => JSON.stringify(v));
   if (new TextEncoder().encode(json.join("")).length > 1_950_000) return { error: "评测摘要超过存储上限" } as const;
-  return { played, totalGames: played + internalGames, rate, elo, summary, samples, matches };
+  return { played, totalGames: played + internalGames, rate, elo, summary, samples: kept, matches };
 }

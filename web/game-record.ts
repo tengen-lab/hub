@@ -8,6 +8,17 @@ const OPPONENT: Record<string, string> = {
   untrained_init: "未训练的初始模型",
 };
 
+/** 在棋盘上分出胜负的结束方式，其余是判负 */
+export const ON_BOARD = new Set(["mate", "stalemate"]);
+
+/** 分出胜负的棋怎么结束的。loser 是判负的一方，怎么称呼由所在的页面决定。 */
+export function endingText(ending: string | undefined, loser: string): string {
+  if (ending === "mate") return "将死";
+  if (ending === "stalemate") return "困毙";
+  const foul: Record<string, string> = { perpetual_check: "长将判负", perpetual_chase: "长捉判负", illegal_move: "违规判负", resign: "认输" };
+  return ending && foul[ending] ? loser + foul[ending] : "";
+}
+
 export function gameRecord({ game, record, arm, milestone, players }: Pick<ReplayItem, "game" | "record" | "arm" | "milestone" | "players">) {
   const round = (n: number) => `${arm} · 第${n}轮`;
   const name = record.opponent?.trim() ?? "";
@@ -34,7 +45,7 @@ export function gameRecord({ game, record, arm, milestone, players }: Pick<Repla
       ...(players ? { name: players[first ? 0 : 1] } : first === tengenFirst ? { name: round(milestone) } : opponent),
       won: first === win,
     })),
-    result: record.result === "draw" ? "和棋" : win === null ? "结果未注明" : "",
+    result: record.result === "draw" ? "和棋" : win === null ? "结果未注明" : endingText(record.ending, sideName(game, !win)),
     rule: gameSpec(game)?.kind === "xiangqi" ? "" : ruleLabel(game, record.rule),
   };
 }

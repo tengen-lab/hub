@@ -4,6 +4,8 @@ import { IDLE_OPPONENT } from "./strength";
 import type { Env } from "./types";
 
 export const LIBRARY_PAGE = 24;
+/** 在棋盘上分出胜负的：将死和困毙。不含认输、长将长捉这类判负 */
+const ON_BOARD = "('mate','stalemate')";
 const SCORE: Record<string, number> = { win: 1, draw: 0.5, loss: 0 };
 
 /** 每盘都从天元（历代内战从较新的权重）一侧记分；first 表示这一侧先手。 */
@@ -20,7 +22,7 @@ const samples = (internal: boolean) => `SELECT g.value->>'$.game_id' AS id, e.ru
     CASE instr(g.value->>'$.opponent',' (') WHEN 0 THEN g.value->>'$.opponent' ELSE substr(g.value->>'$.opponent',1,instr(g.value->>'$.opponent',' (')-1) END AS opponent,
     CASE instr(g.value->>'$.opponent',' (') WHEN 0 THEN NULL ELSE replace(rtrim(substr(g.value->>'$.opponent',instr(g.value->>'$.opponent',' (')+2),')'),'=',' ') END AS search_limit,
     g.value->>'$.tengen_color'<>'white' AS first, CASE g.value->>'$.result' WHEN 'win' THEN 1 WHEN 'draw' THEN 0.5 ELSE 0 END AS score,
-    'rules' AS ending, NULL AS opening, g.value->>'$.rule' AS rule, g.value->>'$.moves' AS moves, e.completed_at AS at
+    COALESCE(g.value->>'$.ending','rules') AS ending, NULL AS opening, g.value->>'$.rule' AS rule, g.value->>'$.moves' AS moves, e.completed_at AS at
   FROM training_runs r JOIN eval_results e ON e.run_id=r.id JOIN json_each(e.sample_games_json) g
   WHERE r.game=?1 AND r.status<>'archived' AND e.status='completed' AND g.value->>'$.result' IN ('win','draw','loss')
     AND g.value->>'$.opponent'<>'${IDLE_OPPONENT}' AND g.value->>'$.opponent' ${internal ? "" : "NOT "}LIKE 'Checkpoint r%'`;
@@ -30,10 +32,11 @@ const SOURCE: Record<string, string> = {
 };
 
 /** 条件都在路径里：公开接口的缓存不看查询参数。 */
-export async function getLibrary(env: Env, p: { game: string; kind: string; result: string; opponent: string; page: string }): Promise<GameLibrary | null> {
-  const source = SOURCE[p.kind];
+export async function getLibrary(env: Env, p: { game: string; kind: string; result: string; ending: string; opponent: string; page: string }): Promise<GameLibrary | null> {
+  const all = SOURCE[p.kind];
   const page = Number(p.page);
-  if (!source || (p.result !== "all" && !(p.result in SCORE)) || !Number.isInteger(page) || page < 1 || page > 1000) return null;
+  if (!all || !["all", "board"].includes(p.ending) || (p.result !== "all" && !(p.result in SCORE)) || !Number.isInteger(page) || page < 1 || page > 1000) return null;
+  const source = p.ending === "board" ? `SELECT * FROM (${all}) WHERE ending IN ${ON_BOARD}` : all;
   const [tally, games] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(`SELECT opponent, SUM(score=1) AS wins, SUM(score=0.5) AS draws, SUM(score=0) AS losses
       FROM (${source}) GROUP BY opponent ORDER BY COUNT(*) DESC, opponent`).bind(p.game),

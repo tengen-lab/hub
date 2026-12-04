@@ -146,7 +146,7 @@ app.get("/api/v1/ladder/:game", async (c) => {
   return ladder ? c.json(ladder) : c.json({ error: "Ladder not found" }, 404);
 });
 
-app.get("/api/v1/ladder/library/:game/:kind/:result/:opponent/:page", async (c) => {
+app.get("/api/v1/ladder/library/:game/:kind/:result/:ending/:opponent/:page", async (c) => {
   const library = await getLibrary(c.env, c.req.param());
   return library ? c.json(library) : c.json({ error: "invalid_filter" }, 400);
 });

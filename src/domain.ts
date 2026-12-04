@@ -151,7 +151,7 @@ export interface LadderGame {
   second: string;
   opening: number;
   first_score: number;
-  /** rules 按规则终局；resign 认输；illegal_move 走出违规着法判负 */
+  /** mate 将死；stalemate 困毙；perpetual_check、perpetual_chase 长将、长捉判负；rules 其他按规则终局，含和棋；resign 认输；illegal_move 走出违规着法判负 */
   ending: string;
   moves: number[];
   first_ms: number;
@@ -179,7 +179,7 @@ export interface LibraryGame {
 
 export interface GameLibrary {
   page_size: number;
-  /** 全部对局按对手汇总，不受筛选影响 */
+  /** 按对手汇总，只受结束方式的筛选影响，不受结果和对手影响 */
   tally: { opponent: string; wins: number; draws: number; losses: number }[];
   games: LibraryGame[];
 }
