@@ -51,28 +51,30 @@ export interface LadderPool {
   key: string;
   game: string;
   rule: string | null;
+  /** 只按内战排的榜属于一条训练线；null 是几条线一起按对外部引擎的战绩排 */
+  run: RatedRun | null;
   matches: { run: RatedRun; milestone: number; match: EvalMatch }[];
 }
 
-/** 一个棋种一张榜，五子棋按规则分开。 */
+/**
+ * 五子棋按规则分开。权重只和同一条线的权重下内战，所以有内战的线各自一张榜，不再看它对外部引擎的战绩；
+ * 还没有内战的线靠共同的外部对手排在一起。
+ */
 export function ladderPools(runs: RatedRun[]): LadderPool[] {
   const pools = new Map<string, LadderPool>();
+  const internal = (e: { milestone: number }, m: EvalMatch) => m.kind === "internal" && m.opponent_milestone !== undefined && m.opponent_milestone < e.milestone;
   for (const run of runs) {
     if (run.status === "archived") continue;
-    for (const e of run.ratings)
-      for (const match of e.matches) {
-        if (match.games <= 0 || (match.kind !== "external" &&
-            !(match.kind === "internal" && match.opponent_milestone !== undefined && match.opponent_milestone < e.milestone))) continue;
-        const rule = gameSpec(run.game)?.kind === "gomoku" ? match.rule : null;
-        const key = `${run.game}|${rule ?? ""}`;
-        if (!pools.has(key)) pools.set(key, { key, game: run.game, rule, matches: [] });
-        pools.get(key)!.matches.push({ run, milestone: e.milestone, match });
-      }
-  }
-  // 历代权重的内战和外部引擎是两把尺子：有内战就只按内战排，外部名次看公开天梯。
-  for (const pool of pools.values()) {
-    const internal = pool.matches.filter((m) => m.match.kind === "internal");
-    if (internal.length) pool.matches = internal;
+    const ruleOf = (m: EvalMatch) => gameSpec(run.game)?.kind === "gomoku" ? m.rule : null;
+    const played = run.ratings.flatMap((e) => e.matches.filter((m) => m.games > 0).map((match) => ({ e, match })));
+    const own = new Set(played.filter(({ e, match }) => internal(e, match)).map(({ match }) => ruleOf(match)));
+    for (const { e, match } of played) {
+      const rule = ruleOf(match);
+      if (own.has(rule) ? !internal(e, match) : match.kind !== "external") continue;
+      const key = `${run.game}|${rule ?? ""}${own.has(rule) ? `|${run.id}` : ""}`;
+      if (!pools.has(key)) pools.set(key, { key, game: run.game, rule, run: own.has(rule) ? run : null, matches: [] });
+      pools.get(key)!.matches.push({ run, milestone: e.milestone, match });
+    }
   }
   return [...pools.values()];
 }

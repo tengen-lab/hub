@@ -54,6 +54,7 @@ it("accepts ladder results only from evaluator workers", async () => {
   await ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, { cookie: admin.cookie, body: { approval_status: "approved" } });
   expect((await post(body, await mint(bob.cookie))).status).toBe(403);
   expect((await post(body, await mint(admin.cookie, "admin"))).status).toBe(403);
+  expect((await ctx.request("/api/v1/ladder-runner/results", { cookie: admin.cookie, body })).status).toBe(403);
   expect((await post(body)).status).toBe(200);
 });
 
@@ -66,12 +67,18 @@ it("rejects malformed results without saving any game", async () => {
     { game: "chess" }, { conditions: null }, { players: [player("", {})] }, { players: [player("a@n10", { details: [] })] },
     { games: [ok, { ...ok, first_score: 0.7 }] }, { games: [{ ...ok, moves: [] }] }, { games: [{ ...ok, moves: [1, -2] }] },
     { games: [{ ...ok, second: "a@n10" }] }, { games: [{ ...ok, second: "missing@n1" }] }, { games: [{ ...ok, played_at: "yesterday" }] },
-    { games: Array(101).fill(ok) },
+    { games: Array(101).fill(ok) }, { games: [ok, ok] },
   ]) expect((await send(over)).status, JSON.stringify(over).slice(0, 120)).toBe(400);
   expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(0);
   expect((await send({})).status).toBe(200);
-  // The same id must keep meaning the same engine and budget.
-  expect((await send({ players: [player("a@n10", { search_limit: "nodes 99" }), players[1]] })).status).toBe(409);
+  // The same id must keep meaning the same engine, version, budget and checkpoint; a display name may be corrected.
+  const next = game("a@n10", "b@n10", 1, 1);
+  for (const over of [{ search_limit: "nodes 99" }, { version: "2" }, { milestone: 5 }])
+    expect((await send({ players: [player("c@n10"), player("a@n10", over), players[1]], games: [next] })).status).toBe(409);
+  // A different game under a used slot is a conflict, not a retry.
+  expect((await send({ players: [player("c@n10"), ...players], games: [next, { ...ok, moves: [9] }] })).status).toBe(409);
+  expect(await ctx.env.DB.prepare("SELECT (SELECT COUNT(*) FROM ladder_games) || '/' || (SELECT COUNT(*) FROM ladder_players) AS n").first("n")).toBe("1/2");
+  expect((await send({ players: [player("a@n10", { name: "A" })], games: [next] })).status).toBe(200);
 });
 
 it("offers the newest evaluated checkpoint whose file still exists", async () => {
@@ -82,13 +89,15 @@ it("offers the newest evaluated checkpoint whose file still exists", async () =>
     ('live','Live','xiangqi','XQ_b6c512',17,'active',?1,?1),('old','Old','xiangqi','XQ_b4c384',18,'archived',?1,?1),('go','Go','go9','mini',1,'active',?1,?1)`).bind(now).run();
   await db.batch([
     db.prepare("DROP TRIGGER grant_active_upload"),
-    ...["live/16", "live/32", "live/48", "old/16"].map((id) => db.prepare(
+    ...["live/16", "live/32", "live/40", "live/48", "old/16"].map((id) => db.prepare(
       `INSERT INTO uploads (id, run_id, lease_id, user_id, kind, round, size_bytes, sha256, status, created_at, grant_times, last_grant_at)
        VALUES (?1, ?2, ?1, 'u', 'actor_model', 1, 1, 'f', ?3, ?4, '[]', ?4)`).bind(id, id.split("/")[0], id === "live/48" ? "deleted" : "committed", now)),
-    ...[["live", 16, "completed"], ["live", 32, "completed"], ["live", 48, "completed"], ["live", 64, "running"], ["old", 16, "completed"]].map(([run, m, s]) =>
+    ...[["live", 16, "completed"], ["live", 32, "completed"], ["live", 40, "completed"], ["live", 48, "completed"], ["live", 64, "running"], ["old", 16, "completed"]].map(([run, m, s]) =>
       db.prepare("INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at) VALUES (?1,?2,?3,?4,'f',?5,?5)")
         .bind(run, m, s, `${run}/${m}`, now)),
   ]);
+  // Round 40 was rolled back after it had been evaluated.
+  await db.prepare("UPDATE uploads SET invalidated=1 WHERE id='live/40'").run();
   const res = await ctx.request("/api/v1/ladder-runner/checkpoints/xiangqi", { key });
   const { checkpoints } = await res.json<any>();
   expect(checkpoints).toEqual([{

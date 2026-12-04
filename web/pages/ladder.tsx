@@ -160,7 +160,7 @@ function Internal({ want, pick }: { want: string | undefined; pick(key: string):
   const pools = useMemo(() => ladderPools(overview?.runs ?? []), [overview?.runs]);
   const pool = pools.find((p) => p.key === want) ?? pools[0];
   const games = [...new Set(pools.map((p) => p.game))];
-  const rules = pools.filter((p) => p.game === pool?.game);
+  const boards = pools.filter((p) => p.game === pool?.game);
   if (!overview) return <p className="quiet loading">正在加载天梯…</p>;
   if (!pool) return (
     <div className="empty">
@@ -182,13 +182,15 @@ function Internal({ want, pick }: { want: string | undefined; pick(key: string):
               onChange={(g) => pick(pools.find((p) => p.game === g)!.key)}
             />
           )}
-          {rules.length > 1 && (
-            <Seg
-              label="规则"
-              value={pool.key}
-              options={rules.map((p) => [p.key, ruleShort(p.rule) || "未注明"] as const)}
-              onChange={pick}
-            />
+          {boards.length > 1 && (
+            <label className="field inline">
+              榜单
+              <select value={pool.key} onChange={(ev) => pick(ev.target.value)}>
+                {boards.map((p) => (
+                  <option key={p.key} value={p.key}>{[p.run?.title ?? "按对外部引擎的战绩", ruleShort(p.rule)].filter(Boolean).join(" · ")}</option>
+                ))}
+              </select>
+            </label>
           )}
         </>
       }

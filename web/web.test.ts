@@ -196,6 +196,19 @@ describe("ladder", () => {
     expect(only([run("a", [rating(8, external)])]).entries.map((e) => e.kind)).toEqual(["anchor", "net"]);
   });
 
+  it("gives each run with its own matches a separate board and keeps the others together", () => {
+    const own = match({ kind: "internal", anchor: "Checkpoint r8", opponent_milestone: 8, our_budget: 64, anchor_budget: 64, games: 40, wins: 25, losses: 15, score: 25 / 40 });
+    const pools = ladderPools([
+      run("a", [rating(8, vs(0, 0, 100)), rating(16, own, vs(50, 0, 100))]),
+      run("b", [rating(8, vs(0, 0, 100)), rating(16, own)]),
+      run("c", [rating(8, vs(0, 0, 100))]),
+      run("d", [rating(8, vs(80, 0, 100))]),
+    ]);
+    expect(pools.map((p) => [p.key, p.run?.id ?? null, p.matches.length])).toEqual([
+      ["xiangqi||a", "a", 1], ["xiangqi||b", "b", 1], ["xiangqi|", null, 2],
+    ]);
+  });
+
   it("keeps the fit finite for hundreds of checkpoint ratings", () => {
     const ratings = Array.from({ length: 400 }, (_, i) => {
       const budget = 1 + i % 24;

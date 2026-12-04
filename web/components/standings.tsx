@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ladderGamesQuery } from "../api";
 import { sideName } from "../boards";
-import { pct } from "../format";
+import { int, pct } from "../format";
 import {
   buildPublicBoard, expected, type Family, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, type Tally, thinkTime, versionText,
 } from "../public-ladder";
@@ -43,13 +43,13 @@ function Standing({ board }: { board: PublicBoard }) {
   const rivals = { above: families.slice(0, at).findLast((f) => !f.ours), below: families.slice(at + 1).find((f) => !f.ours) };
   const gap = (other: Family | undefined, title: string) => {
     if (!other) return null;
-    const diff = other.best.elo - us.best.elo;
+    const diff = Math.round(other.best.elo - us.best.elo);
     return (
       <div>
         <dt>{title} <b>{other.name}</b></dt>
         <dd>
-          <Measure value={<strong className="num">{signed(Math.abs(diff))}</strong>} unit="分" />
-          <span>{diff > 0 ? "的差距" : "的领先"}，对它预计胜率 {pct(expected(-diff), 0)}</span>
+          {diff ? <Measure value={<strong className="num">{int(Math.abs(diff))}</strong>} unit="分" /> : <strong>持平</strong>}
+          <span>{diff > 0 ? "的差距" : diff < 0 ? "的领先" : ""}，对它预计胜率 {pct(expected(-diff), 0)}</span>
         </dd>
       </div>
     );
@@ -136,7 +136,8 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
 function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b: string): void }) {
   const [open, setOpen] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
-  const pad = (board.high - board.low) * 0.05;
+  // 全都打平时分数相同，留出宽度让棋子落在中间。
+  const pad = Math.max((board.high - board.low) * 0.05, 50);
   const x = (elo: number) => {
     const at = (elo - board.low + pad) / (board.high - board.low + 2 * pad);
     return `${(100 * Math.max(0, Math.min(1, at))).toFixed(2)}%`;
@@ -144,7 +145,7 @@ function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b:
   const ticks = niceTicks(board.low, board.high, 5);
   const focused = board.families.find((f) => f.id === focus);
   return (
-    <div className="sd" style={{ "--ticks": ticks.length } as CSSProperties}>
+    <div className="sd">
       <div className="sd-head" aria-hidden="true">
         <span>名次</span>
         <span />
@@ -216,7 +217,9 @@ function CrossTable({ board, onGames }: { board: PublicBoard; onGames(a: string,
                 const score = scoreOf(t);
                 return (
                   <td key={g.id} onPointerEnter={() => setHover([i, j])}>
-                    <button type="button" className={score > 0.55 ? "dark" : undefined} style={{ "--score": `${Math.round(score * 88)}%` } as CSSProperties}
+                    {/* 五成以下浅底深字，以上深底浅字，中间留一段空，文字始终看得清 */}
+                    <button type="button" className={score > 0.5 ? "dark" : undefined}
+                      style={{ "--score": `${Math.round(score > 0.5 ? 66 + (score - 0.5) * 48 : score * 50)}%` } as CSSProperties}
                       title={`${f.name} 对 ${g.name}：${tallyText(t)}`} aria-label={`${f.name} 对 ${g.name}，得分率 ${pct(score, 0)}，${tallyText(t)}`}
                       onClick={() => onGames(f.best.id, g.best.id)}>
                       <b className="num">{Math.round(score * 100)}</b>
@@ -286,6 +289,7 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
   const [pair, setPair] = useState<[string, string] | null>(null);
   if (!board) return <><div className="controls games-filter">{filters}</div><p className="quiet">对局刚开始，还排不出名次。</p></>;
   const onGames = (a: string, b: string) => setPair([a, b]);
+  const [a, b] = pair?.map((id) => board.players.get(id)) ?? [];
   const c = data.conditions;
   return (
     <>
@@ -306,12 +310,12 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       <Section id="terms" title="比赛条件">
         <dl className="terms">
           <div><dt>开局</dt><dd>从 {c.openings} 个双方接近均势的开局出发，同一开局红黑各下一盘。</dd></div>
-          <div><dt>算力</dt><dd>每步的计算量固定，不限时间。引擎单线程、{c.hash_mb} MB 哈希，跑在 {c.cpu} 上{c.gpu && <>；天元用 {c.gpu}</>}。</dd></div>
+          <div><dt>算力</dt><dd>每步的计算量固定，不限时间。引擎只用一个线程，能设哈希的用 {c.hash_mb} MB，跑在 {c.cpu} 上{c.gpu && <>；天元用 {c.gpu}</>}。</dd></div>
           <div><dt>裁判</dt><dd>胜负、长将、长捉和自然限着由同一套规则程序判定。引擎认输或走出违规着法判负。</dd></div>
           <div><dt>配对</dt><dd>每两名选手至少下一组，之后棋力越接近、误差越大的下得越多。</dd></div>
         </dl>
       </Section>
-      {pair && <Games key={pair.join()} game={data.game} a={board.players.get(pair[0])!} b={board.players.get(pair[1])!} onClose={() => setPair(null)} />}
+      {a && b && <Games key={a.id + b.id} game={data.game} a={a} b={b} onClose={() => setPair(null)} />}
     </>
   );
 }

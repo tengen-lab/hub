@@ -16,7 +16,9 @@ const ms = (value: unknown): value is number => typeof value === "number" && Num
 const count = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0;
 const bad = (error: string) => Response.json({ error }, { status: 400 });
 
-export const canRunLadder = (identity: Identity) => identity.allowedRoles.includes("evaluator");
+/** 只收节点密钥，停用中的账号不行。 */
+export const canRunLadder = ({ keyId, profile, allowedRoles }: Identity) =>
+  Boolean(keyId) && !profile.verification_reason && allowedRoles.includes("evaluator");
 
 export async function getPublicLadder(env: Env, game: string): Promise<PublicLadder | null> {
   const [pool, players, pairs] = await Promise.all([
@@ -49,10 +51,10 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
 /** 每条在练的线最近一个评测完成、文件还在的权重，供天梯机下载参赛。 */
 export async function ladderCheckpoints(env: Env, origin: string, game: string) {
   const { results } = await env.DB.prepare(
-    `SELECT r.id AS run_id, r.title, r.arm, r.seed, e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256
+    `SELECT r.id AS run_id, COALESCE(NULLIF(substr(trim(r.title),1,80),''),r.arm) AS title, r.arm, r.seed, e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256
      FROM training_runs r JOIN eval_results e ON e.id=(
        SELECT x.id FROM eval_results x JOIN uploads u ON u.id=x.checkpoint_key
-       WHERE x.run_id=r.id AND x.status='completed' AND u.status='committed' AND u.deleting=0
+       WHERE x.run_id=r.id AND x.status='completed' AND u.status='committed' AND u.deleting=0 AND u.invalidated=0
        ORDER BY x.milestone DESC LIMIT 1)
      WHERE r.game=? AND r.status='active'`,
   ).bind(game).all<{ run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string }>();
@@ -61,7 +63,7 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string) 
   })));
 }
 
-/** 重复上传同一盘不会重复计数，天梯机断线后可以整批重传。 */
+/** 重复上传同一盘不会重复计数，天梯机断线后可以整批重传。任何一项不合格，整批都不写。 */
 export async function saveLadderResults(env: Env, body: Record<string, unknown>): Promise<Response> {
   const { game, conditions, players, games } = body as {
     game: unknown; conditions: LadderConditions; players: LadderPlayer[]; games: LadderGame[];
@@ -79,29 +81,40 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
         ![0, 0.5, 1].includes(g.first_score) || !text(g.ending, 40) || !Array.isArray(g.moves) || !g.moves.length || g.moves.length > MAX_MOVES || !g.moves.every(count) ||
         !ms(g.first_ms) || !ms(g.second_ms) || !text(g.played_at, 40) || Number.isNaN(Date.parse(g.played_at))) return bad("invalid_game");
   }
-  const now = new Date().toISOString();
   const db = env.DB;
-  const saved = players.length ? await db.batch(players.map((p) => db.prepare(
-    `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?)
-     ON CONFLICT (id) DO UPDATE SET name=excluded.name, version=excluded.version, details_json=excluded.details_json
-       WHERE game=excluded.game AND engine=excluded.engine AND search_limit=excluded.search_limit
-     RETURNING id`,
-  ).bind(p.id, game, p.engine, p.name, p.version, p.search_limit, p.run_id ?? null, p.milestone ?? null, JSON.stringify(p.details), now))) : [];
-  if (saved.some((r) => !r.results.length)) return Response.json({ error: "player_changed" }, { status: 409 });
-  const ids = [...new Set(games.flatMap((g) => [g.first, g.second]))];
-  const known = await db.prepare("SELECT COUNT(*) AS n FROM ladder_players WHERE game=?1 AND id IN (SELECT value FROM json_each(?2))")
-    .bind(game, JSON.stringify(ids)).first<number>("n");
-  if (known !== ids.length) return bad("unknown_player");
-  const rows = games.map((g) => db.prepare(
-    `INSERT INTO ladder_games (first, second, opening, first_score, ending, moves_json, first_ms, second_ms, played_at)
-     VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING opening`,
-  ).bind(g.first, g.second, g.opening, g.first_score, g.ending, JSON.stringify(g.moves), g.first_ms, g.second_ms, g.played_at));
-  const inserted = await db.batch([
+  const key = (g: Pick<LadderGame, "first" | "second" | "opening">) => JSON.stringify([g.first, g.second, g.opening]);
+  if (new Set(games.map(key)).size !== games.length) return bad("duplicate_game");
+  const [known, stored] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT id, game, engine, version, search_limit, run_id, milestone FROM ladder_players
+      WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify([...players.map((p) => p.id), ...games.flatMap((g) => [g.first, g.second])])),
+    db.prepare(`SELECT l.first, l.second, l.opening, l.first_score, l.moves_json FROM json_each(?) j
+      JOIN ladder_games l ON l.first=j.value->>0 AND l.second=j.value->>1 AND l.opening=j.value->>2`).bind(JSON.stringify(games.map((g) => [g.first, g.second, g.opening]))),
+  ]);
+  // 编号一旦用过，它代表的引擎、版本和计算量就不能变，否则旧战绩会记到新选手头上。
+  const identity = (p: Record<string, unknown>) => JSON.stringify([game, p.engine, p.version, p.search_limit, p.run_id ?? null, p.milestone ?? null]);
+  const old = new Map(known.results.map((p) => [p.id, p]));
+  if (known.results.some((p) => p.game !== game) || players.some((p) => old.has(p.id) && identity(old.get(p.id)!) !== identity({ ...p })))
+    return Response.json({ error: "player_changed" }, { status: 409 });
+  const ids = new Set([...old.keys(), ...players.map((p) => p.id)]);
+  if (games.some((g) => !ids.has(g.first) || !ids.has(g.second))) return bad("unknown_player");
+  const saved = new Map(stored.results.map((g) => [key(g as never), g]));
+  const fresh = games.filter((g) => !saved.has(key(g)));
+  if (games.some((g) => saved.has(key(g)) && (saved.get(key(g))!.moves_json !== JSON.stringify(g.moves) || saved.get(key(g))!.first_score !== g.first_score)))
+    return Response.json({ error: "game_changed" }, { status: 409 });
+
+  const now = new Date().toISOString();
+  await db.batch([
+    ...players.map((p) => db.prepare(
+      `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET name=excluded.name, details_json=excluded.details_json`,
+    ).bind(p.id, game, p.engine, p.name, p.version, p.search_limit, p.run_id ?? null, p.milestone ?? null, JSON.stringify(p.details), now)),
+    ...fresh.map((g) => db.prepare(
+      `INSERT INTO ladder_games (first, second, opening, first_score, ending, moves_json, first_ms, second_ms, played_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+    ).bind(g.first, g.second, g.opening, g.first_score, g.ending, JSON.stringify(g.moves), g.first_ms, g.second_ms, g.played_at)),
     db.prepare(`INSERT INTO ladder_pools (game, conditions_json, updated_at) VALUES (?,?,?)
       ON CONFLICT (game) DO UPDATE SET conditions_json=excluded.conditions_json, updated_at=excluded.updated_at`)
       .bind(game, JSON.stringify(conditions), now),
-    ...rows,
   ]);
-  return Response.json({ ok: true, added: inserted.slice(1).filter((r) => r.results.length).length });
+  return Response.json({ ok: true, added: fresh.length });
 }

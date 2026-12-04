@@ -146,10 +146,12 @@ function Ticker({ ov }: { ov: Overview }) {
 
 function Headline({ summary, history }: { summary: StrengthSummary; history: CheckpointHistory | null }) {
   const current = history?.points.at(-1);
-  if (current) return (
+  const first = history?.points[0];
+  const gain = current && first ? Math.round(current.elo - first.elo) : 0;
+  if (current && first) return (
     <div className="run-strength">
-      <p className="run-vs">第{int(current.milestone)}轮比第{int(history!.points[0].milestone)}轮强</p>
-      <p className="run-win num"><Measure value={<b>{int(Math.round(current.elo - history!.points[0].elo))}</b>} unit="分" /></p>
+      <p className="run-vs">第{int(current.milestone)}轮比第{int(first.milestone)}轮{gain < 0 ? "弱" : "强"}</p>
+      <p className="run-win num"><Measure value={<b>{int(Math.abs(gain))}</b>} unit="分" /></p>
       <p className="run-elo"><Link to="/ladder">看天元在业内的排名</Link></p>
     </div>
   );

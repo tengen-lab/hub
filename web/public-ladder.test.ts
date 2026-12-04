@@ -51,6 +51,12 @@ describe("public ladder", () => {
     expect(buildPublicBoard({ ...data, pairs: [] })).toBeNull();
   });
 
+  it("handles a pool where everyone drew", () => {
+    const board = buildPublicBoard(ladder([[player("a@n1"), 0], [player("b@n1"), 0]], 2))!;
+    expect(board.high - board.low).toBeLessThan(1e-6);
+    expect(board.families.map((f) => rankText(f.rank))).toEqual(["1–2", "1–2"]);
+  });
+
   it("writes budgets and thinking time in plain units", () => {
     expect(["nodes 1000", "nodes 500000", "depth 4", "evals 64"].map(limitText)).toEqual(["每步 1,000 节点", "每步 50 万节点", "搜 4 层", "每步 64 次评估"]);
     expect([1234, 85.4, 0.72].map((x) => thinkTime(x).join(""))).toEqual(["1.2秒", "85毫秒", "0.7毫秒"]);
