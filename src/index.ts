@@ -38,7 +38,7 @@ import { getDashboardOverview, getRunDetail } from "./dashboard";
 import { getLibrary } from "./library";
 import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
-import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
+import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, prefetchLearnInputs, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import { downloadRelease } from "./releases";
@@ -340,6 +340,15 @@ app.post("/api/v1/tasks/:id/heartbeat", async (c) => {
   );
   if (!body?.node_id) return c.json({ error: "node_id required" }, 400);
   const res = await heartbeatLease(c.env, c.get("identity"), c.req.param("id"), body);
+  return Response.json(res.body, { status: res.status });
+});
+
+app.post("/api/v1/tasks/:id/prefetch", async (c) => {
+  const body = await readJson<{ node_id?: string }>(c.req.raw);
+  if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
+  const origin = new URL(c.env.BETTER_AUTH_URL).origin;
+  const res = await prefetchLearnInputs(c.env, origin, c.get("identity"), c.req.param("id"), body.node_id);
+  if (res.status === 200) requestLog.getStore()!.quiet = true;
   return Response.json(res.body, { status: res.status });
 });
 

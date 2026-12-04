@@ -228,3 +228,99 @@ it("uses uploads_current and actor_versions indexes with bounded reads on delaye
   expect(retry.read).toBeLessThanOrEqual(15);
   expect(retry.written).toBe(0);
 });
+
+it("serves read-only learner prefetch via pending_shards and actor_versions indexes with zero writes", async () => {
+  const { ctx, run, admin, learner, actor } = await setup({ samples_per_round: 65536, milestone_interval: 1000 });
+  const raw = ctx.env.DB, m = meter(raw);
+  ctx.env.DB = m.db;
+
+  // Advance round 0 -> 1 so actors can produce shards on round 1.
+  await learnRound(ctx, learner);
+  // Produce shard 1 so learner can lease round 1 -> 2.
+  await playShard(ctx, actor, 16384);
+  const activeLearn = (await lease(ctx, learner, "learner"))!;
+  expect(activeLearn.payload.kind).toBe("learn_round");
+  expect(activeLearn.payload.shards).toHaveLength(1);
+
+  // Populate historical consumed shards and uploads to verify EXPLAIN QUERY PLAN & bounded D1 reads.
+  const now = new Date().toISOString();
+  const seq = (n: number) => `WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < ${n}) `;
+  await raw.batch([
+    raw.prepare(
+      seq(2000) +
+      `INSERT INTO selfplay_shards(id,run_id,node_id,user_id,target_evals,model_round,object_key,sha256,size_bytes,evals_spent,games_count,
+        rows_count,status,created_at,settled_at,model_rounds,consumed_in_round)
+       SELECT 'cons_'||i,?1,?2,?3,64,1,'cons_'||i,'h',128,64,1,10,'consumed',?4,?4,'[1]',1 FROM q`,
+    ).bind(run.id, actor.nodeId, admin.user.id, now),
+  ]);
+
+  const pendingPlan = (
+    await raw.prepare(
+      `EXPLAIN QUERY PLAN SELECT s.id FROM selfplay_shards s
+       LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
+       WHERE s.run_id = ? AND s.status = 'pending' AND s.epoch = ? AND s.model_round >= ?
+         AND s.id NOT IN (SELECT value->>'$.shard_id' FROM json_each(COALESCE(?, '[]')))
+       ORDER BY s.model_round ASC, s.created_at ASC, s.id LIMIT 32`,
+    ).bind(run.id, 0, 0, JSON.stringify(activeLearn.payload.shards)).all<{ detail: string }>()
+  ).results.map((r) => r.detail).join(" | ");
+  expect(pendingPlan).toMatch(/pending_shards/);
+  expect(pendingPlan).not.toMatch(/SCAN selfplay_shards/);
+
+  const actorModelsPlan = (
+    await raw.prepare(
+      `EXPLAIN QUERY PLAN SELECT round, object_key, sha256, size_bytes FROM uploads
+       WHERE run_id = ? AND kind = 'actor_model'
+         AND status = 'committed' AND invalidated = 0 AND deleting = 0
+         AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
+       ORDER BY round`,
+    ).bind(run.id, 0, 2, "[1]").all<{ detail: string }>()
+  ).results.map((r) => r.detail).join(" | ");
+  expect(actorModelsPlan).toMatch(/actor_versions/);
+  expect(actorModelsPlan).not.toMatch(/SCAN uploads/);
+
+  // While learner is mid-training on round 2, actor finishes two new shards for round 3!
+  await playShard(ctx, actor, 8192);
+  await playShard(ctx, actor, 8192);
+
+  const prefetched = await m.measure("learner POST /tasks/:id/prefetch", () =>
+    ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
+      key: learner.key,
+      body: { node_id: learner.nodeId },
+    }),
+  );
+  expect(prefetched.result.status).toBe(200);
+  expect(prefetched.written).toBe(0);
+  expect(prefetched.read).toBeLessThanOrEqual(25);
+  const body = (await prefetched.result.json()) as { shards: any[]; verify_models: any[] };
+  // Only the 2 newly produced pending shards are returned (not the already-leased shard or 2000 consumed shards).
+  expect(body.shards).toHaveLength(2);
+  expect(body.verify_models).toHaveLength(1);
+  expect(body.verify_models[0].round).toBe(1);
+  for (const sh of body.shards) {
+    const dl = await worker.fetch(new Request(sh.url), ctx.env);
+    expect(dl.status).toBe(200);
+  }
+
+  // Actor leases return empty prefetch payload; mismatched node_id returns 404.
+  const actorLease = (await lease(ctx, actor, "actor"))!;
+  const actorOwn = await ctx.request(`/api/v1/tasks/${actorLease.lease_id}/prefetch`, {
+    key: actor.key,
+    body: { node_id: actor.nodeId },
+  });
+  expect(actorOwn.status).toBe(200);
+  expect(await actorOwn.json()).toEqual({ shards: [], verify_models: [] });
+  const wrongOwner = await ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
+    key: learner.key,
+    body: { node_id: actor.nodeId },
+  });
+  expect(wrongOwner.status).toBe(404);
+
+  // Final round of a bounded run (`nextRound >= target_rounds`) returns empty prefetch immediately.
+  await raw.prepare("UPDATE training_runs SET target_rounds = 2 WHERE id = ?").bind(run.id).run();
+  const finalPrefetch = await ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
+    key: learner.key,
+    body: { node_id: learner.nodeId },
+  });
+  expect(finalPrefetch.status).toBe(200);
+  expect(await finalPrefetch.json()).toEqual({ shards: [], verify_models: [] });
+});

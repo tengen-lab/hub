@@ -775,6 +775,173 @@ export async function heartbeatLease(
   return { status: 200, body: heartbeat.meta.changes ? { ok: true, cancel: false, expires_at: expiresIso } : { ok: false, cancel: true, expires_at: null } };
 }
 
+export async function prefetchLearnInputs(
+  env: Env,
+  origin: string,
+  identity: Identity,
+  leaseId: string,
+  nodeId: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (
+    identity.profile.approval_status !== "approved" ||
+    Boolean(identity.profile.verification_reason) ||
+    !identity.allowedRoles.includes("learner")
+  ) {
+    return { status: 403, body: { error: "forbidden" } };
+  }
+  const lease = await env.DB.prepare(
+    `SELECT l.id, l.run_id, l.role, l.status, l.expires_at, l.model_round,
+            n.status AS node_status, n.capabilities_json,
+            (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum,
+            COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) AS kind,
+            json_extract(l.payload_json, '$.epoch') AS lease_epoch,
+            json_extract(l.payload_json, '$.shards') AS leased_shards
+     FROM task_leases l
+     JOIN worker_nodes n ON n.id = l.node_id AND n.user_id = l.user_id
+     WHERE l.id = ? AND l.node_id = ? AND l.user_id = ?`,
+  )
+    .bind(leaseId, nodeId, identity.id)
+    .first<{
+      id: string;
+      run_id: string;
+      role: WorkerRole;
+      status: string;
+      expires_at: string;
+      model_round: number | null;
+      node_status: string;
+      capabilities_json: string;
+      minimum: number;
+      kind: string | null;
+      lease_epoch: number | null;
+      leased_shards: string | null;
+    }>();
+
+  if (!lease) {
+    return { status: 404, body: { error: "lease_not_found" } };
+  }
+  if (lease.node_status === "quarantined") {
+    return { status: 403, body: { error: "node_quarantined" } };
+  }
+  const capabilities = safeJsonParse(lease.capabilities_json);
+  const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+  const now = new Date();
+  if (
+    clientVersion < lease.minimum ||
+    lease.status !== "leased" ||
+    lease.expires_at <= now.toISOString() ||
+    lease.role !== "learner" ||
+    lease.kind !== "learn_round"
+  ) {
+    return { status: 200, body: { shards: [], verify_models: [] } };
+  }
+
+  const run = await env.DB.prepare(
+    `SELECT id, status, epoch, current_round, target_rounds, max_model_lag_rounds
+     FROM training_runs WHERE id = ?`,
+  )
+    .bind(lease.run_id)
+    .first<{
+      id: string;
+      status: string;
+      epoch: number;
+      current_round: number;
+      target_rounds: number;
+      max_model_lag_rounds: number;
+    }>();
+
+  const nextRound = (run?.current_round ?? 0) + 1;
+  if (
+    !run ||
+    run.status !== "active" ||
+    run.epoch !== lease.lease_epoch ||
+    lease.model_round !== nextRound ||
+    (run.target_rounds > 0 && nextRound >= run.target_rounds)
+  ) {
+    return { status: 200, body: { shards: [], verify_models: [] } };
+  }
+
+  const minModelRound = Math.max(0, nextRound - run.max_model_lag_rounds);
+  const { results: pendingShards } = await env.DB.prepare(
+    `SELECT s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
+            s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
+            CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level
+     FROM selfplay_shards s
+     LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
+     WHERE s.run_id = ? AND s.status = 'pending' AND s.epoch = ? AND s.model_round >= ?
+       AND s.id NOT IN (SELECT value->>'$.shard_id' FROM json_each(COALESCE(?, '[]')))
+     ORDER BY s.model_round ASC, s.created_at ASC, s.id
+     LIMIT 32`,
+  )
+    .bind(run.id, run.epoch, minModelRound, lease.leased_shards)
+    .all<{
+      id: string;
+      node_id: string | null;
+      model_round: number;
+      model_rounds: string;
+      producer_epoch: number;
+      target_evals: number;
+      check_level: string;
+      object_key: string;
+      sha256: string;
+      size_bytes: number;
+      evals_spent: number;
+      games_count: number;
+      rows_count: number;
+      signature_json: string;
+    }>();
+
+  if (!pendingShards.length) {
+    return { status: 200, body: { shards: [], verify_models: [] } };
+  }
+
+  const parsedRounds = pendingShards.map((sh) => JSON.parse(sh.model_rounds) as number[]);
+  const rounds = [...new Set(parsedRounds.flat())];
+  const { results: models } = rounds.length
+    ? await env.DB.prepare(
+        `SELECT round, object_key, sha256, size_bytes FROM uploads
+         WHERE run_id = ? AND kind = 'actor_model'
+           AND status = 'committed' AND invalidated = 0 AND deleting = 0
+           AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
+         ORDER BY round`,
+      )
+        .bind(run.id, minModelRound, nextRound, JSON.stringify(rounds))
+        .all<{ round: number; object_key: string; sha256: string; size_bytes: number }>()
+    : { results: [] as { round: number; object_key: string; sha256: string; size_bytes: number }[] };
+
+  const [shards, verifyModels] = await Promise.all([
+    Promise.all(
+      pendingShards.map(async (sh, idx) => ({
+        shard_id: sh.id,
+        url: await issueBlobDownloadUrl(env, origin, sh.object_key, now),
+        sha256: sh.sha256,
+        size_bytes: sh.size_bytes,
+        model_round: sh.model_round,
+        node_id: sh.node_id ?? "unknown_actor",
+        producer_epoch: sh.producer_epoch,
+        model_rounds: parsedRounds[idx],
+        target_evals: sh.target_evals,
+        check_level: sh.check_level,
+        actor_id: sh.node_id ?? "unknown_actor",
+        evals_spent: sh.evals_spent,
+        games_count: sh.games_count,
+        rows_count: sh.rows_count,
+        signature_json: sh.signature_json,
+      })),
+    ),
+    Promise.all(
+      models.map(async (m) => ({
+        round: m.round,
+        sha256: m.sha256,
+        size_bytes: m.size_bytes,
+        filename: `model_r${m.round}.pt`,
+        url: await issueBlobDownloadUrl(env, origin, m.object_key, now),
+      })),
+    ),
+  ]);
+
+  return { status: 200, body: { shards, verify_models: verifyModels } };
+}
+
 async function unavailableArtifact(db: D1Database, leaseId: string, error: Record<string, unknown>) {
   const status = await db.prepare("SELECT status FROM task_leases WHERE id = ?").bind(leaseId).first<string>("status");
   return status === "leased" ? { status: 400, body: error } : { status: 409, body: { error: `lease_not_active_${status}` } };
