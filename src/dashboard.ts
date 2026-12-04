@@ -160,6 +160,14 @@ export async function getDashboardOverview(env: Env) {
   };
 }
 
+const publicMetric = ({ telemetry_json, ...m }: Record<string, unknown>) => ({ ...m, telemetry: overviewTelemetry(telemetry_json as string | null) });
+
+/** 放大曲线图时取某一段的每一轮。 */
+export async function getRunMetrics(env: Env, runId: string, from: number, to: number) {
+  const run = await env.DB.prepare("SELECT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?1) AS imported FROM training_runs WHERE id=?1").bind(runId).first<{ imported: number }>();
+  return run && { metrics: (await sampledMetrics(env.DB, runId, Boolean(run.imported), [from, to])).map(publicMetric) };
+}
+
 const RECENT_TASKS_MS = 30 * 60_000;
 
 export async function getRunDetail(env: Env, runId: string) {
@@ -278,7 +286,7 @@ export async function getRunDetail(env: Env, runId: string) {
   });
   return {
     run: publicRun,
-    metrics: metricsRes.map(({telemetry_json,...m})=>({...m,telemetry:overviewTelemetry(telemetry_json as string|null)})),
+    metrics: metricsRes.map(publicMetric),
     evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,...e}) => e.status === "completed"
       ? { ...e, sample_games_json: samplesForRow(e.sample_games_json), matches: matchesForRow(e) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),

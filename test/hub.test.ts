@@ -604,6 +604,8 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(await status("/api/v1/runs/")).toBe(400);
     expect(await status("/api/v1/runs/a%2Fb")).toBe(400);
     expect(await status("/api/v1/runs/run_nope")).toBe(404);
+    expect(await status("/api/v1/runs/run_nope/metrics/1/9")).toBe(404);
+    expect(await status("/api/v1/runs/run_nope/metrics/1/x")).toBe(400);
     expect(await status("/api/v1/blobs/a/b.pt", { method: "POST" })).toBe(405);
     expect(await status("/api/v1/blobs/a/b.pt?op=get&exp=1&sig=00")).toBe(403);
   });

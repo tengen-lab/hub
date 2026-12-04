@@ -148,6 +148,14 @@ export const runQuery = (id: string) =>
     queryFn: () => api<RunDetail>(`/api/v1/runs/${encodeURIComponent(id)}`),
   });
 
+/** 放大到某几轮时，取这一段的每一轮。在放大的图里再放大，先用手上的数据画。 */
+export const roundsQuery = (id: string, from: number, to: number) =>
+  queryOptions({
+    queryKey: ["run-rounds", id, from, to],
+    queryFn: () => api<Pick<RunDetail, "metrics">>(`/api/v1/runs/${encodeURIComponent(id)}/metrics/${from}/${to}`),
+    placeholderData: keepPreviousData,
+  });
+
 export const adminQuery = queryOptions({
   queryKey: ["admin"],
   queryFn: () => api<AdminState>("/api/v1/admin/state"),

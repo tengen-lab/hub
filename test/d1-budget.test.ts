@@ -122,12 +122,17 @@ it("bounds cold public, admin and hourly reads against 300,000 historical busine
   await db.prepare(seq(5000)+`INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,flops_added,total_flops,
     loss_total,loss_policy,loss_value,wall_sec,shards_ingested,created_at) SELECT ?1,i,1,i,1,1,1,i,1,1,1,1,2,?2 FROM q`).bind(run.id,now).run();
   ctx.env.DB=m.db;
-  for(const [name,path] of [["overview","/api/v1/dashboard/overview"],["run",`/api/v1/runs/${run.id}`],["admin","/api/v1/admin/state"]]) {
+  for(const [name,path] of [["overview","/api/v1/dashboard/overview"],["run",`/api/v1/runs/${run.id}`],["rounds",`/api/v1/runs/${run.id}/metrics/2000/2400`],["wide rounds",`/api/v1/runs/${run.id}/metrics/1000/4000`],["admin","/api/v1/admin/state"]]) {
     const stats=await m.measure(name,()=>ctx.request(path,{cookie:admin.cookie}));
     expect(stats.result.status).toBe(200);expect.soft(stats.read,name).toBeLessThanOrEqual(2000);
     if(name!=="admin") {
       expect(stats.written).toBe(0);
       const hit=await m.measure(name+" cache hit",()=>worker.fetch(new Request(ORIGIN+path),ctx.env));expect(hit.read).toBe(0);
+    }
+    if(name.includes("rounds")){
+      const rounds=(await stats.result.json() as any).metrics.map((m:any)=>m.round);
+      if(name==="rounds") expect(rounds).toEqual(Array.from({length:401},(_,i)=>2000+i));
+      else {expect(rounds).toHaveLength(500);expect([rounds[0],rounds.at(-1)]).toEqual([1000,4000]);}
     }
     if(name==="run"){
       const body=await stats.result.json() as any;

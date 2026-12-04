@@ -3,6 +3,7 @@ import { type ReactNode, useMemo, useState } from "react";
 import { cnText, fmtP, int, parseJson, pct } from "../format";
 import type { CheckpointHistory } from "../ladder";
 import { splitLossIsSynthetic } from "../strength";
+import { useZoom } from "../hooks";
 import { bins, hourly, type Learning, reuse, within } from "../training";
 import type { RoundMetric, RunDetail } from "../types";
 import { DataTable, Measure, Seg } from "../ui";
@@ -121,9 +122,8 @@ const Swatches = ({ items }: { items: { name: string; cls: string; value: ReactN
 export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointHistory | null }) {
   const [axis, setAxis] = useState<AxisKey>(() => parseJson<AxisKey>(localStorage.getItem(SAVED), "round"));
   const [at, setAt] = useState<number | null>(null);
-  /** 放大到哪几轮。记轮次，换横轴后还是同一段 */
-  const [rounds, setRounds] = useState<Span | null>(null);
-  const ms = d.metrics;
+  // 放大的范围记轮次，换横轴后还是同一段
+  const { rounds, setRounds, metrics: ms } = useZoom(d);
   const key: AxisKey = axis in AXES && !(axis === "pflops" && !ms.at(-1)?.total_flops) ? axis : "round";
   const cursor = { at, set: setAt };
 
@@ -264,7 +264,7 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         ])!, full: true } : null,
       ]),
     };
-  }, [ms, key, rounds, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
+  }, [ms, key, rounds, setRounds, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
 
   if (!plots) return <p className="quiet">学习节点完成第 1 轮后，这里会出现曲线。</p>;
   const draw = (list: Omit<Parameters<typeof Plot>[0], "cursor" | "about" | "onZoom">[]) =>
@@ -272,7 +272,7 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
   const back = rounds && <ZoomOut rounds={[plots.view[0].round, plots.view.at(-1)!.round]} onReset={() => plots.zoom(null)} />;
   return (
     <div className="res train" onPointerLeave={() => setAt(null)}>
-      <Kpis d={d} ms={ms} />
+      <Kpis d={d} ms={d.metrics} />
       <section className="res-sec">
         <div className="res-head">
           <h3>进展</h3>
@@ -286,7 +286,7 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
       <section className="res-sec"><div className="res-head"><h3>棋谱</h3>{back}</div><div className="plots">{draw(plots.data)}</div></section>
       <DataTable
         head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "梯度", "学习率", "权重大小", "更新步数", "每盘手数", "新局面", "耗时（秒）"]}
-        rows={ms.slice(-60).reverse().map((m) => {
+        rows={d.metrics.slice(-60).reverse().map((m) => {
           const t = m.telemetry?.learning;
           return [m.round, cnText(m.total_evals), fmtP(m.total_flops / 1e15), f3(m.loss_total), f3(m.loss_policy), f3(m.loss_value),
             ...([[t?.grad_norm, num3], [t?.lr, (v: number) => v.toExponential(2)], [t?.weight_norm, int], [t?.steps, int]] as const).map(([v, fmt]) => (v === undefined ? "—" : fmt(v))),

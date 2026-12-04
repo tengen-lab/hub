@@ -34,7 +34,7 @@ import {
   type Identity,
   profilePermissions,
 } from "./auth";
-import { getDashboardOverview, getRunDetail } from "./dashboard";
+import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
@@ -133,6 +133,12 @@ app.get("/api/v1/auth-meta", async (c) => {
 });
 
 app.get("/api/v1/games", (c) => c.json({ games: GAME_CATALOG }));
+
+app.get("/api/v1/runs/:id/metrics/:from{\\d{1,9}}/:to{\\d{1,9}}", async (c) => {
+  const { id, from, to } = c.req.param();
+  const part = await getRunMetrics(c.env, id, Number(from), Number(to));
+  return part ? c.json(part) : c.json({ error: "Run not found" }, 404);
+});
 
 app.get("/api/v1/runs/:id{.*}", async (c) => {
   const runId = c.req.param("id");

@@ -12,6 +12,12 @@ export function reuse(ms: RoundMetric[], n = 10): (number | null)[] {
   });
 }
 
+/** 档案里的轮次是抽样的，把单独取来的一段补进去。 */
+export function fill<T extends { round: number }>(ms: T[], part: T[]): T[] {
+  const got = new Set(part.map((m) => m.round));
+  return part.length ? [...ms.filter((m) => !got.has(m.round)), ...part].sort((a, b) => a.round - b.round) : ms;
+}
+
 /** 放大到某几轮。范围里不足两轮就不放大。 */
 export function within<T extends { round: number }>(ms: T[], rounds: readonly [number, number] | null): T[] {
   const part = rounds ? ms.filter((m) => m.round >= rounds[0] && m.round <= rounds[1]) : ms;

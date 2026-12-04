@@ -4,8 +4,9 @@ import { cn, fmtP, hours, int, money, ROLE, timeOf } from "../format";
 import { type Lane, type LaneTask, machineLanes, WINDOW_MS } from "../machine-timing";
 import type { RunDetail } from "../types";
 import { Ago, Facts, Measure, numeric, Status, Table } from "../ui";
+import { useZoom } from "../hooks";
 import { within } from "../training";
-import { Chart, type Span, ZoomOut } from "./chart";
+import { Chart, ZoomOut } from "./chart";
 import { Kpi, Strip } from "./kpi";
 
 const STAGES = [
@@ -84,8 +85,8 @@ function Cost({ d }: { d: RunDetail }) {
 // ---------------------------------------------------------------- 时间花在哪
 
 function RoundTiming({ d }: { d: RunDetail }) {
-  const [zoom, setZoom] = useState<Span | null>(null);
-  const all = d.metrics.filter((m) => m.telemetry?.phases);
+  const { rounds: zoom, setRounds: setZoom, metrics } = useZoom(d);
+  const all = metrics.filter((m) => m.telemetry?.phases);
   const points = within(all, zoom);
   if (!points.length) return null;
   const bases = points.map(() => 0);
@@ -93,7 +94,10 @@ function RoundTiming({ d }: { d: RunDetail }) {
   return (
     <figure className="res-sec">
       <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={STAGES.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
-      <Chart id="round-timings" height={300} onZoom={(to) => { if (!to || all.filter((m) => m.round >= to[0] && m.round <= to[1]).length > 1) setZoom(to); }} spec={{
+      <Chart id="round-timings" height={300} onZoom={(to) => {
+        const part = to && all.filter((m) => m.round >= to[0] && m.round <= to[1]);
+        if (!part || part.length > 1) setZoom(part && [part[0].round, part.at(-1)!.round]);
+      }} spec={{
         label: "每轮用时（秒）", empty: "暂无用时记录", xFmt: int, yFmt: num3, xInt: true, yMin: 0,
         notes: d.notices.flatMap((n) => (n.round !== null && rounds.has(n.round) ? [{ x: n.round, text: n.body }] : [])),
         series: STAGES.map(([k, , cls]) => ({

@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect } from "react";
-import { meQuery, overviewQuery, POLL_MS } from "./api";
-import { demoData } from "./demo";
+import { useEffect, useMemo, useState } from "react";
+import { meQuery, overviewQuery, POLL_MS, roundsQuery } from "./api";
+import { demoData, isDemoId } from "./demo";
 import { autoRefresh, demoMode, useStore } from "./store";
+import { fill } from "./training";
+import type { RunDetail } from "./types";
 
 const LIVE_PAGES = ["/connect", "/login", "/admin"];
 
@@ -37,6 +39,17 @@ export function useMe() {
   const { data } = useQuery({ ...meQuery, staleTime: Infinity, refetchInterval: (q) =>
     connect && (new URLSearchParams(location.search).has("user_code") || q.state.data?.user.approval_status === "pending") ? poll : false });
   return { me: data, isAdmin: data?.user.role === "admin" };
+}
+
+/** 曲线图放大到哪几轮，以及补齐了这一段的每轮指标。 */
+export function useZoom(d: RunDetail) {
+  const [rounds, setRounds] = useState<readonly [number, number] | null>(null);
+  const [from, to] = rounds ?? [0, 0];
+  const sparse = rounds !== null && d.metrics.filter((m) => m.round >= from && m.round <= to).length <= to - from;
+  const { data } = useQuery({ ...roundsQuery(d.run.id, from, to), enabled: sparse && !isDemoId(d.run.id) });
+  const part = sparse ? data?.metrics : undefined;
+  const metrics = useMemo(() => (part ? fill(d.metrics, part) : d.metrics), [d.metrics, part]);
+  return { rounds, setRounds, metrics };
 }
 
 export function useTitle(title: string) {
