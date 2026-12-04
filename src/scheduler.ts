@@ -358,7 +358,8 @@ export async function leaseNextTask(
   const ownerEta = Math.min(...owned.map((c) => c.eta));
   const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
   let waitingEta = holding && ownerEta > 0 ? ownerEta : Infinity;
-  for (const phase of ["learn", "verify", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag } of phase==="learn"?warmFirst:candidates) {
+  // 复核一次约一分钟，排在学习前面；棋谱充足时学习任务一个接一个，排在后面就永远轮不到。
+  for (const phase of ["verify", "learn", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const files = new Set<string>();

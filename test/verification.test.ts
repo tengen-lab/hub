@@ -271,6 +271,18 @@ describe("evaluation verification", () => {
     expect(await cleanup()).toMatchObject({ count: 1 });
   });
 
+  it("verifies a finished evaluation before the next round even when games are ready to learn", async () => {
+    const { ctx, learner, actor, node } = await setup({ milestone_interval: 1 });
+    const evaluator = await node("engine", ["evaluator"], ["katago"]);
+    await learnRound(ctx, learner);
+    await submitReport(ctx, evaluator, JSON.stringify(report()));
+    await playShard(ctx, actor, 65536);
+    const v = (await lease(ctx, learner, "learner"))!;
+    expect(v.payload.kind).toBe("verify_eval");
+    expect((await verify(ctx, learner, v)).ok).toBe(true);
+    expect((await lease(ctx, learner, "learner"))!.payload).toMatchObject({ kind: "learn_round", target_round: 2 });
+  });
+
   it("returns orphan evaluations and verifications to their original queues", async () => {
     const { ctx, learner, node, admin } = await setup({ target_rounds:1 });
     const evaluator = await node("engine", ["evaluator"], ["katago"]);
