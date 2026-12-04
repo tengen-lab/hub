@@ -16,7 +16,7 @@ export function compareEvaluations(original: EvalMatch[], repeat: EvalMatch[]) {
     return map;
   };
   const a = layers(original), b = layers(repeat);
-  if (a.size !== b.size || [...a.keys()].some((k) => !b.has(k))) return null;
+  if (!a.size || a.size !== b.size || [...a.keys()].some((k) => !b.has(k))) return null;
   return compareOutcomes([...a].map(([k, counts]) => ({ a: counts, b: b.get(k)! })));
 }
 

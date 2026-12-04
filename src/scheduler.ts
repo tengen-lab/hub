@@ -5,6 +5,7 @@ import { pendingSupply, runSupply } from "./supply";
 import { TARGET_SHARD_SEC, learnerCanPlay, learnerRetryDelay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
+import { milestonePairCounts, type InternalResult } from "./eval-opponents";
 import type { Identity } from "./auth";
 import { auditStatement, writeAudit } from "./audit";
 import { GAME_CATALOG } from "./games";
@@ -224,7 +225,7 @@ type DispatchPayload = {
   model_download?: { url: string };
   resume_download?: { url: string } | null;
   checkpoint_download?: { url: string };
-  opponents?: { milestone: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
+  opponents?: { milestone: number; pairs?: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
   report_download?: { url: string; sha256: string; size_bytes: number };
   session_id?: string | null;
   upload_resume?: boolean;
@@ -336,11 +337,7 @@ export async function leaseNextTask(
   const driver = smoke ? SMOKE_DRIVER : "pytorch";
   const engines = capabilities.external_engines;
   const internalEval = capabilities.internal_eval === true;
-  // 评测要和外部引擎对局，只派给装了对应引擎的节点
-  const canEvaluate = (run: TrainingRunRow) => {
-    const need = GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine;
-    return smoke || !need || (Array.isArray(engines) && engines.includes(need));
-  };
+  const opponentPairs = internalEval && capabilities.eval_opponent_pairs === true;
 
   const candidates = [];
   for (let run of runs) {
@@ -368,8 +365,8 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, opponentsJson = "[]", actorEstimatedRows = null }: {
-        evalId?: number | null; opponentsJson?: string; actorEstimatedRows?: number | null;
+      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null }: {
+        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null;
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
@@ -402,6 +399,7 @@ export async function leaseNextTask(
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
              AND (?20 = '[]' OR json_type(n.capabilities_json,'$.internal_eval') = 'true')
+             AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS (
@@ -410,7 +408,7 @@ export async function leaseNextTask(
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs)), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -430,19 +428,29 @@ export async function leaseNextTask(
 
     if (phase === "verify" || phase === "evaluate") {
       const verify = phase === "verify";
-      if (verify ? !wantedRoles.has("learner") : !(wantedRoles.has("evaluator") && canEvaluate(run))) continue;
+      if (!wantedRoles.has(verify ? "learner" : "evaluator")) continue;
+      const engine = smoke ? null : GAME_CATALOG.find(g => g.game_id === run.game)?.external_engine ?? null;
+      const canPlayExternal = !engine || (Array.isArray(engines) && engines.includes(engine));
+      const internalOnly = `(?12 AND e.attempt=1 AND EXISTS (
+        SELECT 1 FROM eval_results prior JOIN uploads u ON u.id=prior.checkpoint_key
+        WHERE prior.run_id=e.run_id AND prior.milestone<e.milestone AND prior.attempt=1
+          AND u.status='committed' AND u.deleting=0 AND u.invalidated=0))`;
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
          WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.rejections < 3 AND
            (NOT ?3 OR ?10 OR e.opponents_json = '[]') AND
+           (NOT ?3 OR ?11 OR NOT EXISTS (SELECT 1 FROM json_each(e.opponents_json) o WHERE o.value->>'$.pairs' IS NOT NULL)) AND
+           (?3 OR ?13 OR (?11 AND ${internalOnly})) AND
            (?3 OR (NOT ?8 AND e.last_rejected_node IS NOT ?4) OR NOT EXISTS (
               SELECT 1 FROM eligible_evaluators other JOIN worker_nodes peer ON peer.id=other.id
               WHERE other.id <> ?4 AND other.last_seen_at >= ?5
                 AND (peer.dispatch_json IS NULL OR ('evaluator' IN (SELECT value FROM json_each(peer.dispatch_json,'$.roles')) AND
                   COALESCE(peer.dispatch_json->>'$.run_id', e.run_id)=e.run_id AND peer.dispatch_json->>'$.driver'=?9 AND
                   (json_array_length(peer.dispatch_json,'$.games')=0 OR ?7 IN (SELECT value FROM json_each(peer.dispatch_json,'$.games')))))
-                AND (?6 IS NULL OR ?6 IN (SELECT value FROM json_each(other.capabilities_json,'$.external_engines')))
+                AND (?6 IS NULL OR ?6 IN (SELECT value FROM json_each(other.capabilities_json,'$.external_engines'))
+                  OR (${internalOnly} AND json_type(other.capabilities_json,'$.internal_eval')='true'
+                    AND json_type(other.capabilities_json,'$.eval_opponent_pairs')='true'))
                 AND (COALESCE(json_array_length(other.capabilities_json,'$.supported_games'),0) = 0 OR
                      ?7 IN (SELECT value FROM json_each(other.capabilities_json,'$.supported_games')))
                 AND (e.attempt = 1 OR other.id <> (SELECT first.node_id FROM eval_results first WHERE first.run_id = e.run_id
@@ -452,44 +460,68 @@ export async function leaseNextTask(
            AND original.attempt = 1 AND original.node_id = ?4))
          ORDER BY e.milestone, e.attempt LIMIT 1`,
       ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id,
-          onlineSince(now.getTime()), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game, Number(holding), driver, Number(internalEval)).first<{
+          onlineSince(now.getTime()), engine,
+          run.game, Number(holding), driver, Number(internalEval), Number(opponentPairs),
+          Number(!smoke && run.arm !== SMOKE_ARM && run.game === "xiangqi"), Number(canPlayExternal)).first<{
         id: number;
+        attempt: number;
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
         opponents_json: string;
       }>();
       if (!e) continue;
+      const assigned = JSON.parse(e.opponents_json) as EvalOpponent[];
+      const assignedPairs = assigned.some(o => o.pairs !== undefined);
       if (verify && holding && await env.DB.prepare(
         `SELECT 1 FROM node_presence n JOIN user_profiles p ON p.user_id=n.user_id,service_settings s
          WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
          AND (NOT ?6 OR json_type(n.capabilities_json,'$.internal_eval')='true')
+         AND (NOT ?7 OR json_type(n.capabilities_json,'$.eval_opponent_pairs')='true')
          AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
          AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
          AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
          AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
            (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
-      ).bind(node.id,onlineSince(now.getTime()),run.game,run.id,driver,e.opponents_json !== "[]" ? 1 : 0).first()) continue;
+      ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(assigned.length > 0), Number(assignedPairs)).first()) continue;
 
       type OpponentFile = EvalOpponent & { size_bytes: number };
       let opponents: OpponentFile[] = [];
-      if (verify && e.opponents_json !== "[]") {
-        opponents = (await env.DB.prepare(
-          `SELECT o.value->>'$.milestone' AS milestone, o.value->>'$.sha256' AS sha256, u.id AS object_key, u.size_bytes
+      if (verify && assigned.length) {
+        const downloads = (await env.DB.prepare(
+          `SELECT u.size_bytes
            FROM json_each(?) o JOIN uploads u ON u.id=o.value->>'$.object_key' AND u.sha256=o.value->>'$.sha256'
            ORDER BY o.key`,
-        ).bind(e.opponents_json).all<OpponentFile>()).results;
-        if (opponents.length !== (JSON.parse(e.opponents_json) as EvalOpponent[]).length) continue;
-      } else if (!verify && internalEval && !smoke && run.arm !== SMOKE_ARM) {
+        ).bind(e.opponents_json).all<{ size_bytes: number }>()).results;
+        if (downloads.length !== assigned.length) continue;
+        opponents = assigned.map((o, i) => ({ ...o, size_bytes: downloads[i].size_bytes }));
+      } else if (!verify && internalEval && engine && run.arm !== SMOKE_ARM) {
+        // Xiangqi repeats of external reports must play the same external tiers.
+        const newFormat = opponentPairs && (run.game !== "xiangqi" || e.attempt === 1);
         const prior = (await env.DB.prepare(
           `SELECT DISTINCT e.milestone, u.sha256, u.id AS object_key, u.size_bytes
            FROM eval_results e JOIN uploads u ON u.id=e.checkpoint_key
            WHERE e.run_id=?1 AND e.milestone<?2 AND e.attempt=1 AND u.status='committed' AND u.deleting=0 AND u.invalidated=0
-           ORDER BY e.milestone DESC LIMIT 4`,
-        ).bind(run.id, e.milestone).all<OpponentFile>()).results;
-        opponents = [prior[0], prior[3]].filter((o): o is OpponentFile => o !== undefined);
+           ORDER BY e.milestone DESC LIMIT ?3`,
+        ).bind(run.id, e.milestone, newFormat ? 10 : 4).all<OpponentFile>()).results;
+        if (newFormat && prior.length) {
+          const history = (await env.DB.prepare(
+            `SELECT e.milestone, m.value->>'$.opponent_milestone' AS opponent,
+                    m.value->>'$.games' AS games, m.value->>'$.score' AS score
+             FROM eval_results e, json_each(e.matches_json) m
+             WHERE e.run_id=?1 AND e.status='completed' AND e.milestone<?2 AND m.value->>'$.kind'='internal'
+               AND m.value->>'$.opponent_milestone'<e.milestone AND m.value->>'$.games'>0
+             ORDER BY e.milestone, e.attempt, m.key`,
+          ).bind(run.id, e.milestone).all<InternalResult>()).results;
+          const counts = milestonePairCounts(prior.map(o => o.milestone), history, run.game);
+          opponents = prior.map((o, i) => ({ ...o, pairs: counts[i] }));
+        } else {
+          opponents = [prior[0], prior[3]].filter((o): o is OpponentFile => o !== undefined);
+        }
       }
-      const opponentsJson = verify ? e.opponents_json : JSON.stringify(opponents.map(({ milestone, sha256, object_key }) =>
-        ({ milestone, sha256, object_key })));
+      const needsPairs = opponents.some(o => o.pairs !== undefined);
+      if (!verify && !canPlayExternal && !needsPairs) continue;
+      const opponentsJson = verify ? e.opponents_json : JSON.stringify(opponents.map(({ milestone, sha256, object_key, pairs }) =>
+        ({ milestone, sha256, object_key, pairs })));
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
         checkpoint_download: { url: reference(e.checkpoint_key), sha256: e.checkpoint_sha256,
@@ -497,12 +529,12 @@ export async function leaseNextTask(
         ...(verify ? { report_download: { url: reference(e.report_key),
           size_bytes: e.report_size, sha256: e.report_sha256, filename: "report.json" } }
           : {}),
-        ...(opponents.length ? { opponents: opponents.map(o => ({ milestone: o.milestone,
+        ...(opponents.length ? { opponents: opponents.map(o => ({ milestone: o.milestone, pairs: o.pairs,
           checkpoint_download: { url: reference(o.object_key), sha256: o.sha256, size_bytes: o.size_bytes,
             filename: `model_r${o.milestone}.pt` } })) } : {}),
         config_overrides: overrides,
       };
-      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, { evalId: e.id, opponentsJson });
+      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, { evalId: e.id, opponentsJson, needsPairs });
       if (result) return result;
     }
 
@@ -942,12 +974,13 @@ export async function completeLease(
       const result = await readEvalReport(env, submission, run.game, milestone, external, JSON.parse(submission.opponents_json));
       if (result.error) invalid = result.error;
       else {
+        const score = fixedScore(result.matches);
         if (verify) stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));
         stmts.push(db.prepare(
           `UPDATE eval_results SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL, status = ?, fixed_score=?, elo_estimate = ?, win_rate = ?, games_played = ?,
              summary_json = ?, sample_games_json = ?, matches_json = ?, completed_at = ?,verify_telemetry=CASE WHEN ? THEN ? ELSE verify_telemetry END
            WHERE id = ?`,
-        ).bind(submission.attempt === 1 ? "completed" : "reviewed", fixedScore(result.matches), result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
+        ).bind(submission.attempt === 1 ? "completed" : "reviewed", score, result.elo, result.rate, result.played, JSON.stringify(result.summary), JSON.stringify(result.samples),
           JSON.stringify(result.matches), nowIso,Number(verify),taskJson,evalId), db.prepare(
           "UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed + ? WHERE user_id = ?",
         ).bind(result.played, submission.user_id));
@@ -958,7 +991,7 @@ export async function completeLease(
           const test = compareEvaluations(JSON.parse(original!.matches_json), result.matches);
           stmts.push(db.prepare("UPDATE eval_results SET status = ?, repeat_p = ? WHERE id = ?")
             .bind(test && test.p < 0.001 ? "disputed" : "completed", test?.p ?? null, original!.id));
-        } else if (verify && engine) {
+        } else if (verify && engine && score !== null) {
           const prob = await db.prepare("SELECT spot_check_prob FROM service_settings WHERE id = 1").first<number>("spot_check_prob");
           if (Math.random() < prob!) stmts.push(scheduleRepeat(db, evalId, engine, run.game, nowIso));
         }

@@ -1,7 +1,7 @@
 // 公开天梯：各家引擎和天元的代表权重互相对局，用全部战绩一起算分。纯函数。
 import type { LadderPlayer, PublicLadder } from "./types";
 import { int } from "./format";
-import { ELO, fit, type Obs } from "./ladder";
+import { ELO, fit, type Obs } from "../src/bradley-terry";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };

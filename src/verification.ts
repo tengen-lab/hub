@@ -129,6 +129,7 @@ export interface EvalOpponent {
   milestone: number;
   sha256: string;
   object_key: string;
+  pairs?: number;
 }
 
 export async function readEvalReport(env: Env, upload: UploadRow, game: string, milestone: number, requireGames: boolean,
@@ -148,17 +149,26 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   const { games, sample_games: samples, ...summary } = report;
   const { games_played: played, win_rate: rate, elo_estimate: elo, wins, draws, losses } = summary;
   const internal = summary.internal_rows ?? [];
-  if (!Array.isArray(internal) || internal.length !== opponents.length || !internal.every((r, i) =>
-    object(r) && r.opponent_milestone === opponents[i].milestone && r.opponent_sha256 === opponents[i].sha256 &&
-    r.weights === "raw" && count(r.our_evals) && r.our_evals > 0 && r.opponent_evals === r.our_evals &&
-    count(r.pairs) && r.pairs > 0 && r.games === 2 * r.pairs && count(r.wins) && count(r.draws) && count(r.losses) &&
-    r.games === r.wins + r.draws + r.losses && r.score === (r.wins + r.draws / 2) / r.games)) {
+  const rules = game === "gomoku15_multirule" && (opponents.some(o => o.pairs !== undefined) ||
+    (Array.isArray(internal) && internal.length === 3 * opponents.length)) ? ["freestyle", "standard", "renju"] : [null];
+  const tiers = opponents.flatMap(opponent => rules.map(rule => ({ opponent, rule })));
+  if (!Array.isArray(internal) || internal.length !== tiers.length || !internal.every((r, i) => {
+    const { opponent, rule } = tiers[i];
+    return object(r) && r.opponent_milestone === opponent.milestone && r.opponent_sha256 === opponent.sha256 &&
+      (rule === null || r.rule_name === rule) &&
+      r.weights === "raw" && count(r.our_evals) && r.our_evals > 0 && r.opponent_evals === r.our_evals &&
+      count(r.pairs) && r.pairs > 0 && (opponent.pairs === undefined || r.pairs === opponent.pairs) &&
+      r.games === 2 * r.pairs && count(r.wins) && count(r.draws) && count(r.losses) &&
+      r.games === r.wins + r.draws + r.losses && r.score === (r.wins + r.draws / 2) / r.games;
+  })) {
     return { error: "内战评测明细与任务或盘数不符" } as const;
   }
   const internalGames = internal.reduce<number>((n, row) => n + row.games, 0);
   if (summary.milestone !== milestone || summary.game !== game ||
-      !count(played) || played === 0 || !count(wins) || !count(draws) || !count(losses) ||
-      wins + draws + losses !== played || typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > 1 ||
+      !count(played) || !count(wins) || !count(draws) || !count(losses) || wins + draws + losses !== played ||
+      (rate !== null && typeof rate !== "number") ||
+      (played === 0 ? internalGames === 0 || rate !== null :
+        rate === null || !Number.isFinite(rate) || rate < 0 || rate > 1) ||
       !(elo === null || (typeof elo === "number" && Number.isFinite(elo))) ||
       !Array.isArray(samples) || samples.length > 6 || !samples.every((s: unknown) =>
         object(s) && ["game_id", "opponent", "rule", "result", "tengen_color"].every((k) => typeof s[k] === "string") &&
@@ -167,21 +177,25 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
       ((requireGames || internalGames || games !== undefined) && (!Array.isArray(games) || games.length !== played + internalGames))) {
     return { error: "评测报告字段与任务或盘数不符" } as const;
   }
+  const gameRows = game === "xiangqi" ? "pikafish_rows" : game === "go9" ? "katago_rows" : "rapfi_rows";
   for (const key of ["rapfi_rows", "pikafish_rows", "katago_rows", "rows"]) {
     const rows = summary[key];
-    if (rows === undefined) continue;
+    if (rows === undefined && !(played === 0 && key === gameRows)) continue;
     if (!Array.isArray(rows) || !rows.every((r) => object(r) && count(r.games) &&
         count(r.wins) && count(r.draws) && count(r.losses) && r.games === r.wins + r.draws + r.losses &&
-        (r.score === undefined || (typeof r.score === "number" && r.score >= 0 && r.score <= 1)))) {
+        (r.score === undefined || (typeof r.score === "number" && r.score >= 0 && r.score <= 1))) ||
+        (played === 0 && rows.length > 0)) {
       return { error: "评测档位明细格式有误" } as const;
     }
   }
   const internalRecords = internalGames && Array.isArray(games) ? games.slice(played) : [];
   let offset = 0;
-  for (const row of internal) {
+  for (const [i, row] of internal.entries()) {
     const batch = internalRecords.slice(offset, offset + row.games);
     offset += row.games;
+    const { rule } = tiers[i];
     if (!batch.every(g => object(g) && typeof g.rule === "string" && g.opponent === `Checkpoint r${row.opponent_milestone}` &&
+      (rule === null || g.rule === rule) &&
       ["win", "draw", "loss"].includes(String(g.result)))) {
       return { error: "内战棋谱与对手或评测结果不符" } as const;
     }
