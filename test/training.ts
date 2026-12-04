@@ -14,10 +14,10 @@ export async function setup(run: Record<string, unknown> = {}) {
   const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
   const keyRes = await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "k" } });
   const key = ((await keyRes.json()) as { key: string }).key;
-  const node = async (name: string, roles: string[], external_engines: string[] = [], workerKey = key): Promise<TestNode> => {
+  const node = async (name: string, roles: string[], external_engines: string[] = [], workerKey = key, internal_eval?: boolean): Promise<TestNode> => {
     const res = await ctx.request("/api/v1/nodes/register", {
       key: workerKey,
-      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { client_version: 3, external_engines } },
+      body: { node_name: name, machine_fingerprint: name, roles, capabilities: { client_version: 3, external_engines, internal_eval } },
     });
     return { key: workerKey, nodeId: ((await res.json()) as { node_id: string }).node_id };
   };

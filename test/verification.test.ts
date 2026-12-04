@@ -199,6 +199,62 @@ async function submitReport(ctx: Ctx, n: TestNode, json: string) {
 }
 
 describe("evaluation verification", () => {
+  it("offers the first and fourth available checkpoints and pins those exact files through verification", async () => {
+    const { ctx, run, learner, actor, node, admin } = await setup({ target_rounds: 6, milestone_interval: 1, max_model_lag_rounds: 0 });
+    const db = ctx.env.DB;
+    const legacy = await node("old-evaluator", ["evaluator"], ["katago"]);
+    for (let round = 1; round <= 6; round++) {
+      if (round > 1) await playShard(ctx, actor);
+      await learnRound(ctx, learner);
+      if (round < 6) await db.prepare("UPDATE eval_results SET status='completed' WHERE run_id=? AND milestone=?").bind(run.id, round).run();
+    }
+    const oldLease = (await lease(ctx, legacy, "evaluator"))!;
+    expect(oldLease.payload.milestone).toBe(6);
+    expect(oldLease.payload.opponents).toBeUndefined();
+    await fail(ctx, legacy, oldLease);
+
+    const evaluator = await node("internal-evaluator", ["evaluator"], ["katago"], undefined, true);
+    const l = (await lease(ctx, evaluator, "evaluator"))!;
+    const opponents = l.payload.opponents as { milestone: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
+    expect(opponents.map(o => o.milestone)).toEqual([5, 2]);
+    const keys = opponents.map(o => decodeURIComponent(new URL(o.checkpoint_download.url).pathname.split("/blobs/")[1]));
+    expect(await db.prepare("SELECT opponents_json FROM eval_results WHERE milestone=6").first("opponents_json"))
+      .toBe(JSON.stringify(opponents.map((o, i) => ({ milestone: o.milestone, sha256: o.checkpoint_download.sha256, object_key: keys[i] }))));
+    for (const o of opponents) expect((await ctx.request(o.checkpoint_download.url)).ok).toBe(true);
+
+    const r = report();
+    const internal_rows = opponents.map(o => ({ opponent_milestone: o.milestone, opponent_sha256: o.checkpoint_download.sha256,
+      weights: "raw", our_evals: 16, opponent_evals: 16, games: 2, pairs: 1, wins: 1, draws: 0, losses: 1, score: 0.5 }));
+    const games = [...r.games, ...internal_rows.flatMap((row, i) => ["win", "loss"].map(result =>
+      ({ ...r.games[0], opponent: `Checkpoint r${row.opponent_milestone}`, tier: 1 + i, result })))];
+    await upload(ctx, evaluator, l.lease_id, "report", JSON.stringify({ ...r, milestone: 6, games, internal_rows }));
+    expect((await complete(ctx, evaluator, l.lease_id, { kind: "eval_done", milestone: 6, wall_sec: 2 })).ok).toBe(true);
+    expect(await lease(ctx, learner, "learner")).toBeNull();
+
+    const cleanup = async () => await (await ctx.request("/api/v1/admin/storage/cleanup", {
+      cookie: admin.cookie, body: { file_ids: [keys[1]], dry_run: false },
+    })).json();
+    expect(await cleanup()).toMatchObject({ count: 0, rejected: [{ id: keys[1], reason: "pending_evaluation" }] });
+    const patchRun = (status: string) => ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie, method: "PATCH", body: { status },
+    });
+    expect((await patchRun("archived")).ok).toBe(true);
+    expect(await cleanup()).toMatchObject({ count: 0, rejected: [{ id: keys[1], reason: "pending_evaluation" }] });
+    expect((await patchRun("completed")).ok).toBe(true);
+    await db.prepare("UPDATE uploads SET retired_at='2000-01-01', milestone_at='2000-01-01' WHERE id=?").bind(keys[1]).run();
+    await sweepArtifacts(ctx.env);
+    expect(await ctx.env.ARTIFACT_BUCKET.head(keys[1])).not.toBeNull();
+
+    const verifier = await node("internal-verifier", ["learner"], [], undefined, true);
+    const v = (await lease(ctx, verifier, "learner"))!;
+    expect(v.payload.kind).toBe("verify_eval");
+    expect(v.payload.opponents.map((o: typeof opponents[number]) => ({ ...o, checkpoint_download: { ...o.checkpoint_download, url: null } })))
+      .toEqual(opponents.map(o => ({ ...o, checkpoint_download: { ...o.checkpoint_download, url: null } })));
+    expect((await verify(ctx, verifier, v)).ok).toBe(true);
+    expect(await db.prepare("SELECT status,games_played FROM eval_results WHERE milestone=6").first()).toEqual({ status: "completed", games_played: 100 });
+    expect(await cleanup()).toMatchObject({ count: 1 });
+  });
+
   it("returns orphan evaluations and verifications to their original queues", async () => {
     const { ctx, learner, node, admin } = await setup({ target_rounds:1 });
     const evaluator = await node("engine", ["evaluator"], ["katago"]);

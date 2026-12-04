@@ -9,7 +9,7 @@ import type { Identity } from "./auth";
 import { auditStatement, writeAudit } from "./audit";
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
-import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type OfferedShard } from "./verification";
+import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 import { type ArtifactKind, checkUploads, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
@@ -224,6 +224,7 @@ type DispatchPayload = {
   model_download?: { url: string };
   resume_download?: { url: string } | null;
   checkpoint_download?: { url: string };
+  opponents?: { milestone: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
   report_download?: { url: string; sha256: string; size_bytes: number };
   session_id?: string | null;
   upload_resume?: boolean;
@@ -232,7 +233,7 @@ type DispatchPayload = {
 
 async function leasedTask(env: Env, origin: string, id: string, run: string, expires: string, issued: string, payload: DispatchPayload) {
   const downloads = [payload.model_download, payload.resume_download, payload.checkpoint_download, payload.report_download,
-    ...(payload.shards ?? []), ...(payload.verify_models ?? [])];
+    ...(payload.shards ?? []), ...(payload.verify_models ?? []), ...(payload.opponents ?? []).map(o => o.checkpoint_download)];
   const issuedAt = new Date(issued);
   await Promise.all(downloads.map(async file => {
     if (file) file.url = await issueBlobDownloadUrl(env, origin, file.url, issuedAt);
@@ -334,6 +335,7 @@ export async function leaseNextTask(
   const smoke = body.driver === SMOKE_DRIVER;
   const driver = smoke ? SMOKE_DRIVER : "pytorch";
   const engines = capabilities.external_engines;
+  const internalEval = capabilities.internal_eval === true;
   // 评测要和外部引擎对局，只派给装了对应引擎的节点
   const canEvaluate = (run: TrainingRunRow) => {
     const need = GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine;
@@ -365,7 +367,7 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, evalId: number | null = null) => {
+      milestone: number | null, evalId: number | null = null, opponentsJson = "[]") => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
@@ -396,24 +398,26 @@ export async function leaseNextTask(
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
            AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
-             AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
-               AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
+             AND (?20 = '[]' OR json_type(n.capabilities_json,'$.internal_eval') = 'true')
+             AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
+               AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS (
              SELECT 1 FROM json_each(?5,'$.shards') j LEFT JOIN selfplay_shards s ON s.id=j.value->>'$.shard_id'
              WHERE s.id IS NULL OR s.status<>'pending') AND NOT EXISTS
              (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                AND json_extract(l.payload_json, '$.kind') = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
       if (evalState) {
         stmts.push(db.prepare(
           `UPDATE eval_results SET status = ?1, node_id = CASE WHEN ?1 = 'running' THEN ?2 ELSE node_id END,
-             user_id = CASE WHEN ?1 = 'running' THEN ?3 ELSE user_id END
+             user_id = CASE WHEN ?1 = 'running' THEN ?3 ELSE user_id END,
+             opponents_json = CASE WHEN ?1 = 'running' THEN ?6 ELSE opponents_json END
            WHERE id = ?4 AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?5)`,
-        ).bind(kind === "verify_eval" ? "verifying" : "running", node.id, identity.id, evalId, leaseId));
+        ).bind(kind === "verify_eval" ? "verifying" : "running", node.id, identity.id, evalId, leaseId, opponentsJson));
       }
       const [result] = await db.batch<{ leased_at: string }>(stmts);
       const granted = result.results[0];
@@ -424,19 +428,11 @@ export async function leaseNextTask(
     if (phase === "verify" || phase === "evaluate") {
       const verify = phase === "verify";
       if (verify ? !wantedRoles.has("learner") : !(wantedRoles.has("evaluator") && canEvaluate(run))) continue;
-      if (verify && holding && await env.DB.prepare(
-        `SELECT 1 FROM node_presence n JOIN user_profiles p ON p.user_id=n.user_id,service_settings s
-         WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
-         AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
-         AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
-         AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
-         AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
-           (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
-      ).bind(node.id,onlineSince(now.getTime()),run.game,run.id,driver).first()) continue;
       const e = await env.DB.prepare(
         `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
          WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.rejections < 3 AND
+           (NOT ?3 OR ?10 OR e.opponents_json = '[]') AND
            (?3 OR (NOT ?8 AND e.last_rejected_node IS NOT ?4) OR NOT EXISTS (
               SELECT 1 FROM eligible_evaluators other JOIN worker_nodes peer ON peer.id=other.id
               WHERE other.id <> ?4 AND other.last_seen_at >= ?5
@@ -453,12 +449,44 @@ export async function leaseNextTask(
            AND original.attempt = 1 AND original.node_id = ?4))
          ORDER BY e.milestone, e.attempt LIMIT 1`,
       ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id,
-          onlineSince(now.getTime()), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game, Number(holding), driver).first<{
+          onlineSince(now.getTime()), smoke ? null : GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine ?? null, run.game, Number(holding), driver, Number(internalEval)).first<{
         id: number;
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
+        opponents_json: string;
       }>();
       if (!e) continue;
+      if (verify && holding && await env.DB.prepare(
+        `SELECT 1 FROM node_presence n JOIN user_profiles p ON p.user_id=n.user_id,service_settings s
+         WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
+         AND (NOT ?6 OR json_type(n.capabilities_json,'$.internal_eval')='true')
+         AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
+         AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
+         AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
+         AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
+           (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
+      ).bind(node.id,onlineSince(now.getTime()),run.game,run.id,driver,e.opponents_json !== "[]" ? 1 : 0).first()) continue;
+
+      type OpponentFile = EvalOpponent & { size_bytes: number };
+      let opponents: OpponentFile[] = [];
+      if (verify && e.opponents_json !== "[]") {
+        opponents = (await env.DB.prepare(
+          `SELECT o.value->>'$.milestone' AS milestone, o.value->>'$.sha256' AS sha256, u.id AS object_key, u.size_bytes
+           FROM json_each(?) o JOIN uploads u ON u.id=o.value->>'$.object_key' AND u.sha256=o.value->>'$.sha256'
+           ORDER BY o.key`,
+        ).bind(e.opponents_json).all<OpponentFile>()).results;
+        if (opponents.length !== (JSON.parse(e.opponents_json) as EvalOpponent[]).length) continue;
+      } else if (!verify && internalEval && !smoke && run.arm !== SMOKE_ARM) {
+        const prior = (await env.DB.prepare(
+          `SELECT DISTINCT e.milestone, u.sha256, u.id AS object_key, u.size_bytes
+           FROM eval_results e JOIN uploads u ON u.id=e.checkpoint_key
+           WHERE e.run_id=?1 AND e.milestone<?2 AND e.attempt=1 AND u.status='committed' AND u.deleting=0 AND u.invalidated=0
+           ORDER BY e.milestone DESC LIMIT 4`,
+        ).bind(run.id, e.milestone).all<OpponentFile>()).results;
+        opponents = [prior[0], prior[3]].filter((o): o is OpponentFile => o !== undefined);
+      }
+      const opponentsJson = verify ? e.opponents_json : JSON.stringify(opponents.map(({ milestone, sha256, object_key }) =>
+        ({ milestone, sha256, object_key })));
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
         checkpoint_download: { url: reference(e.checkpoint_key), sha256: e.checkpoint_sha256,
@@ -466,9 +494,12 @@ export async function leaseNextTask(
         ...(verify ? { report_download: { url: reference(e.report_key),
           size_bytes: e.report_size, sha256: e.report_sha256, filename: "report.json" } }
           : {}),
+        ...(opponents.length ? { opponents: opponents.map(o => ({ milestone: o.milestone,
+          checkpoint_download: { url: reference(o.object_key), sha256: o.sha256, size_bytes: o.size_bytes,
+            filename: `model_r${o.milestone}.pt` } })) } : {}),
         config_overrides: overrides,
       };
-      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, e.id);
+      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, e.id, opponentsJson);
       if (result) return result;
     }
 
@@ -857,12 +888,12 @@ export async function completeLease(
     const external = run.arm !== SMOKE_ARM && Boolean(engine);
     const evalId = lease.evaluation_id!;
     const submission = await db.prepare(
-      `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt FROM eval_results e JOIN uploads u
+      `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json FROM eval_results e JOIN uploads u
        ON u.run_id = e.run_id AND u.kind = 'report' AND
         ((?1 AND e.status = 'verifying' AND e.report_key = u.id AND u.status = 'committed') OR
          (NOT ?1 AND e.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
        WHERE e.id = ?3`,
-    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number }>();
+    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string }>();
     if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
     let code = "corrupt";
@@ -888,7 +919,7 @@ export async function completeLease(
       measured = rep.log_e as number | null;
       invalid = (rep.reason as string | null) || "评测校验未通过";
     } else {
-      const result = await readEvalReport(env, submission, run.game, milestone, external);
+      const result = await readEvalReport(env, submission, run.game, milestone, external, JSON.parse(submission.opponents_json));
       if (result.error) invalid = result.error;
       else {
         if (verify) stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));

@@ -114,7 +114,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 
 先用 `dry_run: true` 看释放量和保留原因。执行时将选定的 id 原样放入 `file_ids` 并设置 `dry_run: false`。Hub 在标记删除时重新核对引用；审批后的每笔清理会记下操作人、文件 id、字节数和不可恢复的文件。
 
-归档线允许清理所有文件。删除最新可恢复的存档或它同轮的对弈权重，必须另传 `allow_unrecoverable: true`。缺少确认时，只跳过这些文件。删除后恢复接口返回 409 `archived_run_unrecoverable`。其他训练线始终保留这两类文件。已公布的战绩和样局随训练线继续显示。
+归档线允许清理所有文件。等待复核的内战对手权重会保留到复核结束，或到该次评测因本轮权重被清理而作废。删除最新可恢复的存档或它同轮的对弈权重，必须另传 `allow_unrecoverable: true`。缺少确认时，只跳过这些文件。删除后恢复接口返回 409 `archived_run_unrecoverable`。其他训练线始终保留这两类文件。已公布的战绩和样局随训练线继续显示。
 
 每日盘点只统计未登记文件。删除预览中列于 `unregistered_files` 的文件须另传 `allow_unregistered: true`。仅传 `allow_unrecoverable` 时仍保留。Hub 执行时再次核对文件已上传满一天、尚未登记，并把此次确认记入操作记录。
 

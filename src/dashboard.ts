@@ -236,7 +236,7 @@ export async function getRunDetail(env: Env, runId: string) {
   return {
     run: publicRun,
     metrics: metricsRes.map(({telemetry_json,...m})=>({...m,telemetry:overviewTelemetry(telemetry_json as string|null)})),
-    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,...e}) => e.status === "completed"
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,...e}) => e.status === "completed"
       ? { ...e, matches: matchesForRow(e) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],

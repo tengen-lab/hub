@@ -125,7 +125,14 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
   return stmts;
 }
 
-export async function readEvalReport(env: Env, upload: UploadRow, game: string, milestone: number, requireGames: boolean) {
+export interface EvalOpponent {
+  milestone: number;
+  sha256: string;
+  object_key: string;
+}
+
+export async function readEvalReport(env: Env, upload: UploadRow, game: string, milestone: number, requireGames: boolean,
+  opponents: EvalOpponent[] = []) {
   const obj = await env.ARTIFACT_BUCKET.get(upload.object_key);
   if (!obj || obj.size !== upload.size_bytes) return { error: "评测报告大小不符" } as const;
   const bytes = await obj.arrayBuffer();
@@ -140,6 +147,15 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   if (!object(report)) return { error: "评测报告格式有误" } as const;
   const { games, sample_games: samples, ...summary } = report;
   const { games_played: played, win_rate: rate, elo_estimate: elo, wins, draws, losses } = summary;
+  const internal = summary.internal_rows ?? [];
+  if (!Array.isArray(internal) || internal.length !== opponents.length || !internal.every((r, i) =>
+    object(r) && r.opponent_milestone === opponents[i].milestone && r.opponent_sha256 === opponents[i].sha256 &&
+    r.weights === "raw" && count(r.our_evals) && r.our_evals > 0 && r.opponent_evals === r.our_evals &&
+    count(r.pairs) && r.pairs > 0 && r.games === 2 * r.pairs && count(r.wins) && count(r.draws) && count(r.losses) &&
+    r.games === r.wins + r.draws + r.losses && r.score === (r.wins + r.draws / 2) / r.games)) {
+    return { error: "内战评测明细与任务或盘数不符" } as const;
+  }
+  const internalGames = internal.reduce<number>((n, row) => n + row.games, 0);
   if (summary.milestone !== milestone || summary.game !== game ||
       !count(played) || played === 0 || !count(wins) || !count(draws) || !count(losses) ||
       wins + draws + losses !== played || typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > 1 ||
@@ -148,7 +164,7 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
         object(s) && ["game_id", "opponent", "rule", "result", "tengen_color"].every((k) => typeof s[k] === "string") &&
         Array.isArray(s.moves) && s.moves.every(count) && (s.moves_uci === undefined ||
         (Array.isArray(s.moves_uci) && s.moves_uci.every((m: unknown) => typeof m === "string")))) ||
-      ((requireGames || games !== undefined) && (!Array.isArray(games) || games.length !== played))) {
+      ((requireGames || internalGames || games !== undefined) && (!Array.isArray(games) || games.length !== played + internalGames))) {
     return { error: "评测报告字段与任务或盘数不符" } as const;
   }
   for (const key of ["rapfi_rows", "pikafish_rows", "katago_rows", "rows"]) {
