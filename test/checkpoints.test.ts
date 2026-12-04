@@ -21,9 +21,13 @@ describe("resident learning and artifact retention", () => {
     const now = Date.now();
     vi.useFakeTimers({ toFake: ["Date"], now });
     try {
-      const age = (round: number, ms: number) => ctx.env.DB.prepare(
-        "UPDATE round_metrics SET created_at=? WHERE run_id=? AND round=?",
-      ).bind(new Date(now - ms).toISOString(), run.id, round).run();
+      const age = (round: number, ms: number) => {
+        const at = new Date(now - ms).toISOString();
+        return ctx.env.DB.batch([
+          ctx.env.DB.prepare("UPDATE round_metrics SET created_at=? WHERE run_id=? AND round=?").bind(at, run.id, round),
+          ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?").bind(at, run.id),
+        ]);
+      };
       for (const [round, previous, ageMs, due] of [
         [2, 1, 599_999, false], [3, 1, 600_000, true], [4, 3, 600_000, true],
         [5, 4, 600_000, true], [6, 5, 600_000, true],
@@ -287,5 +291,174 @@ describe("resident learning and artifact retention", () => {
     }
     expect((await putBlob(ctx, grant, "xyz")).status).toBe(400);
     expect((await putBlob(ctx, grant, "abc")).status).toBe(200);
+  });
+
+  it("supports async learn_round completion, dedups resume_requested_at, commits idempotently and retires old resumes", async () => {
+    const { ctx, run, learner, actor, admin } = await setup({ milestone_interval: 32 });
+    const commitResumeReq = (leaseId: string, node = learner) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: node.key, body: { node_id: node.nodeId } });
+    const asyncRound = async (withNext = false) => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      const next = withNext ? { node_id: learner.nodeId, roles: ["learner"], games: [], live_sessions: learner.sessions } : null;
+      const res = await ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, {
+        key: learner.key,
+        body: { node_id: learner.nodeId, report: learned(l), next },
+      });
+      return { l, res };
+    };
+
+    // Round 1 (upload_resume = true): complete without uploading resume yet, with piggybacked next request.
+    const r1 = await asyncRound(true);
+    expect(r1.l.payload.upload_resume).toBe(true);
+    expect(r1.res.status).toBe(200);
+    const r1Body = (await r1.res.json()) as any;
+    expect(r1Body.ok).toBe(true);
+    expect(r1Body.next).toMatchObject({ lease: null, reason: "waiting_for_work" });
+    expect(r1Body.next.retry_after_sec).toBeGreaterThanOrEqual(2);
+    expect(r1Body.next.retry_after_sec).toBeLessThanOrEqual(8);
+
+    // Receipt preserves upload_resume + epoch without any signed download URLs.
+    const r1ReceiptRaw = await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?")
+      .bind(r1.l.lease_id).first<string>("payload_json");
+    expect(r1ReceiptRaw).not.toMatch(/https?:|sig=|X-Amz-/i);
+    expect(JSON.parse(r1ReceiptRaw!)).toMatchObject({ upload_resume: true, epoch: 0 });
+
+    // Round advanced while latest_resume_round stayed 0 and resume_requested_at was stamped.
+    const afterR1 = await state(ctx, run.id);
+    expect(afterR1).toMatchObject({ current_round: 1, latest_resume_round: 0, latest_resume_key: null });
+    expect(afterR1.resume_requested_at).toBeTruthy();
+
+    // Round 2 should NOT re-trigger upload_resume even though latest_resume_round is still 0.
+    await playShard(ctx, actor);
+    const r2 = await asyncRound();
+    expect(r2.l.payload).toMatchObject({ target_round: 2, upload_resume: false });
+    expect(r2.res.status).toBe(200);
+    expect((await requestUpload(ctx, learner, r2.l.lease_id, "resume", "nope")).status).toBe(409);
+    expect((await commitResumeReq(r2.l.lease_id)).status).toBe(400);
+
+    // Non-resume upload on completed round 1 lease is still rejected.
+    expect((await requestUpload(ctx, learner, r1.l.lease_id, "actor_model", "late")).status).toBe(409);
+    // Calling /resume before uploading returns 400 missing_artifact.
+    expect((await commitResumeReq(r1.l.lease_id)).status).toBe(400);
+    // Admin key is blocked by workerOnly.
+    const adminKeyRes = await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { kind: "admin", name: "adm" } });
+    const adminKey = ((await adminKeyRes.json()) as { key: string }).key;
+    expect((await ctx.request(`/api/v1/tasks/${r1.l.lease_id}/resume`, { key: adminKey, body: { node_id: learner.nodeId } })).status).toBe(403);
+
+    // Delayed upload + PUT + /resume succeeds for completed round 1 even while current_round is 2.
+    await upload(ctx, learner, r1.l.lease_id, "resume", "async_resume_1");
+    const [commitA, commitB] = await Promise.all([commitResumeReq(r1.l.lease_id), commitResumeReq(r1.l.lease_id)]);
+    expect(commitA.status).toBe(200);
+    expect(commitB.status).toBe(200);
+    expect(await commitA.json()).toEqual({ ok: true, latest_resume_round: 1 });
+    expect(await commitB.json()).toEqual({ ok: true, latest_resume_round: 1 });
+    // Subsequent idempotent retry also returns 200; late /uploads is rejected with 409 stale_resume_round.
+    const retry = await commitResumeReq(r1.l.lease_id);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ ok: true, latest_resume_round: 1 });
+    const afterCommit = await state(ctx, run.id);
+    expect(afterCommit).toMatchObject({ current_round: 2, latest_resume_round: 1, latest_resume_sha256: await sha256("async_resume_1") });
+    const lateUpload = await requestUpload(ctx, learner, r1.l.lease_id, "resume", "late_again");
+    expect(lateUpload.status).toBe(409);
+    expect(await lateUpload.json()).toEqual({ error: "stale_resume_round" });
+
+    // Commit 3 more async resumes (4 total) and verify the 4th oldest resume gets retired_at set.
+    for (const round of [3, 4, 5]) {
+      await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
+        .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+      await playShard(ctx, actor);
+      const step = await asyncRound();
+      expect(step.l.payload).toMatchObject({ target_round: round, upload_resume: true });
+      expect(step.res.status).toBe(200);
+      await upload(ctx, learner, step.l.lease_id, "resume", `async_resume_${round}`);
+      const committed = await commitResumeReq(step.l.lease_id);
+      expect(committed.status).toBe(200);
+      expect(await committed.json()).toEqual({ ok: true, latest_resume_round: round });
+    }
+    const retired = await ctx.env.DB.prepare("SELECT retired_at FROM uploads WHERE run_id=? AND kind='resume' AND round=1")
+      .bind(run.id).first<{ retired_at: string | null }>();
+    expect(retired?.retired_at).toBeTruthy();
+    await sweepArtifacts(ctx.env, Date.parse(retired!.retired_at!) + 2 * 3_600_000 + 1);
+    expect(await remaining(ctx, "resume")).toEqual([3, 4, 5]);
+  });
+
+  it("rejects delayed resume upload and commit after rollback or when a newer resume commits first", async () => {
+    const { ctx, run, learner, actor, node } = await setup({ milestone_interval: 2 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+    const asyncStep = async () => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      return l;
+    };
+
+    // Case 1: Higher round resume commits first -> older round's /uploads and /resume are both rejected with 409.
+    const r1 = await asyncStep(); // round 1 (upload_resume = true), no resume uploaded yet
+    await playShard(ctx, actor);
+    const r2 = await asyncStep(); // round 2 (milestone, upload_resume = true)
+    // Pre-upload round 2's resume to R2 (issued, not committed yet).
+    await upload(ctx, learner, r2.lease_id, "resume", "resume_r2");
+    await playShard(ctx, actor);
+    await asyncStep(); // round 3 (upload_resume = false)
+    await playShard(ctx, actor);
+    const r4 = await asyncStep(); // round 4 (milestone, upload_resume = true)
+    await upload(ctx, learner, r4.lease_id, "resume", "resume_r4");
+    expect((await commitResumeReq(r4.lease_id)).status).toBe(200);
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(4);
+
+    // Round 1 (never uploaded) gets 409 stale_resume_round on /uploads.
+    const staleGrant = await requestUpload(ctx, learner, r1.lease_id, "resume", "resume_r1");
+    expect(staleGrant.status).toBe(409);
+    expect(await staleGrant.json()).toEqual({ error: "stale_resume_round" });
+    // Round 2 (already uploaded to R2) gets 409 stale_resume_round on /resume and leaves no committed upload.
+    const staleCommit = await commitResumeReq(r2.lease_id);
+    expect(staleCommit.status).toBe(409);
+    expect(await staleCommit.json()).toEqual({ error: "stale_resume_round" });
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE lease_id=? AND kind='resume'")
+      .bind(r2.lease_id).first("status")).toBe("issued");
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(4);
+
+    // Case 2: Rollback bumps epoch -> old epoch's /uploads and /resume are both rejected with 409.
+    await playShard(ctx, actor);
+    await asyncStep(); // round 5
+    await playShard(ctx, actor);
+    const r6 = await asyncStep(); // round 6 (milestone, upload_resume = true)
+    // Upload r6 resume to R2 before rollback happens.
+    await upload(ctx, learner, r6.lease_id, "resume", "resume_r6_old_epoch");
+    await playShard(ctx, actor);
+    await asyncStep(); // round 7
+    await playShard(ctx, actor);
+    const r8 = await asyncStep(); // round 8 (milestone, upload_resume = true), NOT uploaded before rollback
+
+    // Trigger rollback via another learner after original learner goes offline.
+    const peer = await node("peer-learner", ["learner"]);
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at=? WHERE id=?")
+      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), learner.nodeId).run();
+    const rolled = (await lease(ctx, peer, "learner"))!;
+    expect(rolled.payload.run).toMatchObject({ epoch: 1, current_round: 4 });
+    expect((await state(ctx, run.id)).resume_requested_at).toBeNull();
+
+    // Old epoch r8 /uploads -> 409; old epoch r6 /resume -> 409; neither pollutes epoch 1 state.
+    const postRollbackGrant = await requestUpload(ctx, learner, r8.lease_id, "resume", "resume_r8_old_epoch");
+    expect(postRollbackGrant.status).toBe(409);
+    expect(await postRollbackGrant.json()).toEqual({ error: "stale_resume_round" });
+    const postRollbackCommit = await commitResumeReq(r6.lease_id);
+    expect(postRollbackCommit.status).toBe(409);
+    expect(await postRollbackCommit.json()).toEqual({ error: "stale_resume_round" });
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE lease_id=? AND kind='resume'")
+      .bind(r6.lease_id).first("status")).toBe("issued");
+    expect(await state(ctx, run.id)).toMatchObject({ epoch: 1, current_round: 4, latest_resume_round: 4 });
+    // Verify the grant_active_upload DB trigger itself fences direct inserts on stale completed leases.
+    await expect(ctx.env.DB.prepare(
+      `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
+       VALUES (?, ?, ?, (SELECT user_id FROM task_leases WHERE id=?), 'resume', 8, ?, 10, ?, json_array(?), ?)`,
+    ).bind(`runs/${run.id}/checkpoints/r8_${r8.lease_id}/${"a".repeat(64)}.pt.zst`, r8.lease_id, run.id, r8.lease_id, "a".repeat(64),
+      new Date().toISOString(), Date.now(), new Date().toISOString()).run()).rejects.toThrow(/lease_not_active/);
   });
 });

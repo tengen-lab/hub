@@ -44,13 +44,18 @@ export function shardFitsLag(
 export function nextBatchEta(
   missingRows: number,
   arrivals: { seconds: number; rows: number }[],
+  sustainedRowsPerSec = 0,
 ) {
   if (missingRows <= 0) return 0;
+  let lastSec = 0;
   for (const a of [...arrivals].sort((a, b) => a.seconds - b.seconds)) {
+    lastSec = a.seconds;
     missingRows -= a.rows;
     if (missingRows <= 0) return a.seconds;
   }
-  return Infinity;
+  return sustainedRowsPerSec > 0
+    ? lastSec + missingRows / sustainedRowsPerSec
+    : Infinity;
 }
 
 export function learnerCanPlay(eta: number, ownSeconds: number | null) {
@@ -70,5 +75,12 @@ export function retryDelay(seconds: number) {
   return Math.max(
     15,
     Math.min(120, Number.isFinite(seconds) ? Math.floor(seconds / 1.2) : 120),
+  );
+}
+
+export function learnerRetryDelay(seconds: number) {
+  return Math.max(
+    2,
+    Math.min(8, Number.isFinite(seconds) ? Math.ceil(seconds / 3) : 5),
   );
 }

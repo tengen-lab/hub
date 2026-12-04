@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { runSupply } from "../src/supply";
+import type { TrainingRunRow } from "../src/types";
 import { setup, prepareRound, verdict, complete, type Ctx } from "./training";
 import { upload, type TestNode } from "./helpers";
 
@@ -144,4 +146,81 @@ it("continues a ready resident session before cold-starting a higher-priority li
   await ctx.request("/api/v1/admin/runs",{cookie:admin.cookie,body:{game:"go9",arm:"mini",priority:200}});
   const warm=(await take(ctx,learner)).lease;
   expect(warm.payload).toMatchObject({kind:"learn_round",run:{id:run.id},target_round:2,session_id:first.sessionId});
+});
+
+it("estimates finite ETA from sustained external actors, keeps warm learner from stealing full shards, and wakes quickly", async () => {
+  const { ctx, node, run } = await setup({ samples_per_round: 65536, reuse: 4, milestone_interval: 32 });
+  const warm = await node("warm-learner", ["learner", "actor"]);
+  const actorA = await node("actor-a", ["actor"]);
+  const actorB = await node("actor-b", ["actor"]);
+
+  // Warm learner completes round 1 and holds the live session.
+  const r1 = (await take(ctx, warm, ["learner"])).lease;
+  await prepareRound(ctx, warm, r1);
+  expect((await complete(ctx, warm, r1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [] })).status).toBe(200);
+
+  // Set realistic speeds (evalsPerRow = 32): each external actor produces ~7350 rows in 90s (~2613 evals/s),
+  // warm learner's own 90s budget takes 90s (1.25 * 90 = 112.5s), and round_seconds is 126s.
+  await ctx.env.DB.prepare("UPDATE training_runs SET round_seconds=126 WHERE id=?").bind(run.id).run();
+  for (const id of [actorA.nodeId, actorB.nodeId, warm.nodeId]) {
+    await ctx.env.DB.prepare(
+      `INSERT INTO node_run_speeds(run_id,node_id,actor_seconds,actor_evals,actor_rows) VALUES(?,?,90,235200,7350)
+       ON CONFLICT(run_id,node_id) DO UPDATE SET actor_seconds=excluded.actor_seconds,actor_evals=excluded.actor_evals,actor_rows=excluded.actor_rows`,
+    ).bind(run.id, id).run();
+  }
+
+  // Both external actors lease shards: total in_flight_rows = 14700 < needed_rows (16384).
+  const a1 = (await take(ctx, actorA, ["actor"])).lease;
+  const a2 = (await take(ctx, actorB, ["actor"])).lease;
+  expect(a1.payload.kind).toBe("self_play_batch");
+  expect(a2.payload.kind).toBe("self_play_batch");
+
+  const runRow = (await ctx.env.DB.prepare("SELECT * FROM training_runs WHERE id=?").bind(run.id).first<TrainingRunRow>())!;
+  const info = await runSupply(ctx.env.DB, runRow, Date.now(), warm.nodeId);
+  expect(info.supply.in_flight_rows).toBe(14700);
+  expect(info.supply.needed_rows).toBe(16384);
+  expect(info.sustainedRowsPerSec).toBeGreaterThan(150);
+  expect(Number.isFinite(info.eta)).toBe(true);
+  expect(info.eta).toBeLessThan(info.ownSeconds! * 1.25);
+
+  // Warm learner with ["learner","actor"] does NOT steal a 90s self-play shard and polls back within 2..8s.
+  const waited = await take(ctx, warm, ["learner", "actor"]);
+  expect(waited.lease).toBeNull();
+  expect(waited.reason).toBe("waiting_for_work");
+  expect(waited.retry_after_sec).toBeGreaterThanOrEqual(2);
+  expect(waited.retry_after_sec).toBeLessThanOrEqual(8);
+
+  // When an external actor is too slow so warm learner helps play, target_evals shrinks to just the deficit.
+  await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id=?").bind(a2.lease_id).run();
+  await ctx.env.DB.prepare("UPDATE node_run_speeds SET actor_seconds=360,actor_evals=235200,actor_rows=7350 WHERE run_id=? AND node_id=?")
+    .bind(run.id, actorA.nodeId).run();
+  // Put 12000 rows pending + 7350 in flight -> deficit is small (actually clamp test: 14000 rows total so deficit = 2384 rows -> 76288 evals < 235200).
+  await ctx.env.DB.prepare(
+    `INSERT INTO selfplay_shards(id,run_id,node_id,user_id,target_evals,model_round,object_key,sha256,size_bytes,evals_spent,games_count,rows_count,status,created_at,model_rounds,epoch)
+     SELECT 'gap_seed',run_id,node_id,user_id,64000,1,'runs/x/s','0',1,64000,1,6650,'pending',leased_at,'[1]',0 FROM task_leases WHERE id=?`,
+  ).bind(a1.lease_id).run();
+  const helper = (await take(ctx, warm, ["learner", "actor"])).lease;
+  expect(helper.payload.kind).toBe("self_play_batch");
+  // Deficit is 16384 - 6650 - 7350 = 2384 rows -> ~76288 evals, strictly smaller than full 90s budget (235200).
+  expect(helper.payload.target_evals).toBeGreaterThanOrEqual(32000);
+  expect(helper.payload.target_evals).toBeLessThan(235200);
+  const storedHelper = JSON.parse(
+    (await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?").bind(helper.lease_id).first<string>("payload_json"))!,
+  );
+  expect(storedHelper.estimated_rows).toBe(Math.max(1, Math.round(helper.payload.target_evals / 32)));
+
+  // Pure actor encountering enough_workers still uses regular retryDelay (>= 15s).
+  await ctx.env.DB.prepare("UPDATE selfplay_shards SET rows_count=65536 WHERE id='gap_seed'").run();
+  const actorIdle = await take(ctx, actorB, ["actor"]);
+  expect(actorIdle.lease).toBeNull();
+  expect(actorIdle.reason).toBe("enough_workers");
+  expect(actorIdle.retry_after_sec).toBeGreaterThanOrEqual(15);
+
+  // Pure learner waiting with no in-flight actors (eta = Infinity) uses fast fallback retry (5s).
+  await ctx.env.DB.prepare("DELETE FROM selfplay_shards WHERE id='gap_seed'").run();
+  await ctx.env.DB.prepare("DELETE FROM task_leases WHERE status='leased'").run();
+  const pureLearnerIdle = await take(ctx, warm, ["learner"]);
+  expect(pureLearnerIdle.lease).toBeNull();
+  expect(pureLearnerIdle.reason).toBe("waiting_for_work");
+  expect(pureLearnerIdle.retry_after_sec).toBe(5);
 });

@@ -67,15 +67,22 @@ export async function runSupply(
   );
   const estimatedRows = Math.max(1, Math.round(targetEvals / evalsPerRow));
   const ownSeconds = speed ? targetEvals / speed : null;
+  let sustainedRowsPerSec = 0;
   const arrivals = active.results.map((l) => {
-    const rate = speeds.get(String(l.node_id));
-    const duration = rate ? Number(l.evals) / rate : 90;
+    const leaseNodeId = String(l.node_id);
+    const rate = speeds.get(leaseNodeId);
+    const evals = Number(l.evals);
+    const duration = rate && evals > 0 ? evals / rate : 90;
+    const rows = Number(l.rows);
+    if (leaseNodeId !== nodeId && rows > 0 && duration > 0) {
+      sustainedRowsPerSec += rows / duration;
+    }
     return {
       seconds: Math.max(
         1,
         duration - (now - Date.parse(String(l.leased_at))) / 1000,
       ),
-      rows: Number(l.rows),
+      rows,
     };
   });
   const available = Number(pending.results[0].n);
@@ -101,7 +108,7 @@ export async function runSupply(
       learning.results.length > 0,
     ),
   };
-  const eta = nextBatchEta(needed - available, arrivals);
+  const eta = nextBatchEta(needed - available, arrivals, sustainedRowsPerSec);
   const learnSec = run.round_seconds ?? 60;
   const nextSlot = learning.results[0]
     ? Math.max(
@@ -126,5 +133,7 @@ export async function runSupply(
     ownSeconds,
     targetEvals,
     estimatedRows,
+    evalsPerRow,
+    sustainedRowsPerSec,
   };
 }

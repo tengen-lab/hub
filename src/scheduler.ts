@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, RESUME_INTERVAL_MS, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
-import { learnerCanPlay, retryDelay } from "./dispatch";
+import { learnerCanPlay, learnerRetryDelay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
@@ -11,7 +11,7 @@ import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
-import { type ArtifactKind, checkUploads, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
+import { checkUploads, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
@@ -359,7 +359,7 @@ export async function leaseNextTask(
   const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
   let waitingEta = holding && ownerEta > 0 ? ownerEta : Infinity;
   // 复核一次约一分钟，排在学习前面；棋谱充足时学习任务一个接一个，排在后面就永远轮不到。
-  for (const phase of ["verify", "learn", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag } of phase==="learn"?warmFirst:candidates) {
+  for (const phase of ["verify", "learn", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const files = new Set<string>();
@@ -368,13 +368,15 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, evalId: number | null = null, opponentsJson = "[]") => {
+      milestone: number | null, { evalId = null, opponentsJson = "[]", actorEstimatedRows = null }: {
+        evalId?: number | null; opponentsJson?: string; actorEstimatedRows?: number | null;
+      } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
       const stored = {
         ...(parent ? { parent, reply: payload } : {}),
-        kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? estimatedRows : undefined,
+        kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
         shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
         session_id: payload.session_id, upload_resume: payload.upload_resume, is_milestone: payload.is_milestone,
         report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
@@ -500,7 +502,7 @@ export async function leaseNextTask(
             filename: `model_r${o.milestone}.pt` } })) } : {}),
         config_overrides: overrides,
       };
-      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, e.id, opponentsJson);
+      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, { evalId: e.id, opponentsJson });
       if (result) return result;
     }
 
@@ -579,9 +581,13 @@ export async function leaseNextTask(
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
           let uploadResume = isMilestone || targetRound === 1 || targetRound % 16 === 0;
           if (!uploadResume) {
-            const savedAt = await env.DB.prepare("SELECT created_at FROM round_metrics WHERE run_id=? AND round=?")
-              .bind(run.id, run.latest_resume_round).first<string>("created_at");
-            uploadResume = savedAt === null || Date.now() - Date.parse(savedAt) >= RESUME_INTERVAL_MS;
+            if (run.resume_requested_at) {
+              uploadResume = Date.now() - Date.parse(run.resume_requested_at) >= RESUME_INTERVAL_MS;
+            } else {
+              const savedAt = await env.DB.prepare("SELECT created_at FROM round_metrics WHERE run_id=? AND round=?")
+                .bind(run.id, run.latest_resume_round).first<string>("created_at");
+              uploadResume = savedAt === null || Date.now() - Date.parse(savedAt) >= RESUME_INTERVAL_MS;
+            }
           }
 
           const shardInputs = selectedShards.map((sh) => ({
@@ -646,11 +652,15 @@ export async function leaseNextTask(
         continue;
       }
       if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
+        const playEvals = holding && wantedRoles.has("learner") && sustainedRowsPerSec > 0
+          ? Math.max(32000, Math.min(targetEvals, Math.ceil(Math.max(1, supply.needed_rows - supply.pending_rows - supply.in_flight_rows) * evalsPerRow)))
+          : targetEvals;
+        const playRows = playEvals === targetEvals ? estimatedRows : Math.max(1, Math.round(playEvals / evalsPerRow));
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
           model_round: run.current_round,
-          target_evals: targetEvals,
+          target_evals: playEvals,
           model_download: {
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
@@ -660,7 +670,7 @@ export async function leaseNextTask(
           config_overrides: overrides,
         };
 
-        const result = await grant(payload, "actor", run.current_round, null);
+        const result = await grant(payload, "actor", run.current_round, null, { actorEstimatedRows: playRows });
         if (result) return result;
       }
     }
@@ -669,7 +679,10 @@ export async function leaseNextTask(
   const playable = candidates.filter((c) => c.run.status === "active" && c.run.latest_actor_model_key && hasMoreRounds(c.run));
   const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending_rows + supply.in_flight_rows >= supply.limit_rows);
   const reason = enough ? "enough_workers" : runs.length ? "waiting_for_work" : "no_active_runs";
-  return idle(reason, retryDelay(Math.min(waitingEta, ...playable.map(c => c.nextSlot))));
+  const delay = reason === "waiting_for_work" && wantedRoles.has("learner") && (playable.length > 0 || holding)
+    ? learnerRetryDelay(holding ? waitingEta : Math.min(...playable.map((c) => c.eta)))
+    : retryDelay(Math.min(waitingEta, ...playable.map((c) => c.nextSlot)));
+  return idle(reason, delay);
 }
 
 export async function heartbeatLease(
@@ -729,10 +742,14 @@ async function unavailableArtifact(db: D1Database, leaseId: string, error: Recor
 }
 
 async function finishLease(db: D1Database, leaseId: string, now: string, effects: D1PreparedStatement[],
-  response: Record<string, unknown>, timings: string | null, selfCheck: number | null, next?: LeaseRequest | null, error?: string) {
+  response: Record<string, unknown>, timings: string | null, selfCheck: number | null, next?: LeaseRequest | null, error?: string,
+  extraReceipt: Record<string, unknown> = {}) {
   // A retry may arrive after completion commits but before its requested next task is dispatched.
-  const receipt = next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
-    driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions } } : {};
+  const receipt = {
+    ...extraReceipt,
+    ...(next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
+      driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions } } : {}),
+  };
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
     await db.batch([
@@ -813,8 +830,9 @@ export async function completeLease(
     // finish_import_lease checks ownership and the paused destination in the publication transaction (docs/d1-triggers.md).
     return finishLease(db,lease.id,nowIso,[up.commit,db.prepare(`UPDATE training_runs SET latest_actor_model_key=?,latest_actor_model_sha256=?,
       latest_actor_model_size=?,latest_resume_key=?,latest_resume_sha256=?,latest_resume_size=?,latest_resume_round=?,
+      resume_requested_at=(SELECT created_at FROM round_metrics WHERE run_id=training_runs.id AND round=?),
       session_id=NULL,session_node=NULL,sample_credit=0,worker_driver='pytorch',updated_at=? WHERE id=?`).bind(
-        actor.object_key,actor.sha256,actor.size_bytes,resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,nowIso,run.id),
+        actor.object_key,actor.sha256,actor.size_bytes,resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,lease.model_round,nowIso,run.id),
       auditStatement(db,identity,"run.import.complete","training_run",run.id,{round:lease.model_round})],{ok:true},timingsJson,selfCheck,body.next);
   }
 
@@ -961,12 +979,12 @@ export async function completeLease(
     if (run.current_round !== newRound - 1) {
       return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
-    const required: ArtifactKind[] = ["actor_model"];
-    if (payload.upload_resume) required.push("resume");
-    const up = await checkUploads(env, lease, required);
+    // checkUploads checks every 'issued' upload for this lease: sync clients have both actor_model and resume,
+    // while async clients only have actor_model here and upload/commit resume after completion.
+    const up = await checkUploads(env, lease, ["actor_model"]);
     if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
-    const resumeArt = up.files.get("resume");
+    const resumeArt = payload.upload_resume ? up.files.get("resume") : undefined;
     const sessionId = rep.session_id;
     if (typeof sessionId !== "string" || !sessionId.length || (payload.session_id !== null && payload.session_id !== sessionId)) {
       return { status: 400, body: { error: "invalid_session_id" } };
@@ -1025,6 +1043,7 @@ export async function completeLease(
              latest_resume_key = COALESCE(?, latest_resume_key),
              latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
              latest_resume_round = COALESCE(?, latest_resume_round),
+             resume_requested_at = COALESCE(?, resume_requested_at),
              updated_at = ?
          WHERE id = ?`,
       ).bind(
@@ -1040,6 +1059,7 @@ export async function completeLease(
         actorArt.size_bytes,
         sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
+        payload.upload_resume ? nowIso : null,
         nowIso,
         run.id,
       ),
@@ -1081,10 +1101,114 @@ export async function completeLease(
       AND round=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
     if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
       AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) },timingsJson,selfCheck,body.next);
+    const extraReceipt = payload.upload_resume ? { upload_resume: true, epoch: run.epoch } : {};
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) }, timingsJson, selfCheck, body.next, undefined, extraReceipt);
   }
 
   return { status: 400, body: { error: `Mismatched completion kind=${kind} for role=${lease.role}` } };
+}
+
+export async function commitResume(
+  env: Env,
+  identity: Identity,
+  leaseId: string,
+  nodeId: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const lease = await env.DB.prepare(
+    `SELECT id, run_id, role, model_round, milestone, status, task_kind, payload_json
+     FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
+  )
+    .bind(leaseId, nodeId, identity.id)
+    .first<LeaseRef & { status: string; task_kind: string | null; payload_json: string }>();
+  if (!lease) return { status: 404, body: { error: "lease_not_found" } };
+  const payload = safeJsonParse(lease.payload_json);
+  const taskKind = lease.task_kind ?? (typeof payload.kind === "string" ? payload.kind : null);
+  if (lease.role !== "learner" || taskKind !== "learn_round" || !payload.upload_resume) {
+    return { status: 400, body: { error: "resume_not_expected" } };
+  }
+  if (lease.status !== "completed") {
+    return { status: 409, body: { error: `lease_not_completed_${lease.status}` } };
+  }
+  const modelRound = lease.model_round ?? 0;
+  const leaseEpoch = typeof payload.epoch === "number" ? payload.epoch : null;
+
+  const [committed, runRes] = await env.DB.batch<Record<string, unknown>>([
+    env.DB.prepare(
+      `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status = 'committed' LIMIT 1`,
+    ).bind(lease.id),
+    env.DB.prepare(
+      `SELECT id, epoch, session_node, latest_resume_round FROM training_runs WHERE id = ?`,
+    ).bind(lease.run_id),
+  ]);
+  const run = runRes.results[0] as
+    | { id: string; epoch: number; session_node: string | null; latest_resume_round: number }
+    | undefined;
+  if (!run) return { status: 404, body: { error: "run_not_found" } };
+  if (committed.results.length > 0) {
+    return { status: 200, body: { ok: true, latest_resume_round: run.latest_resume_round } };
+  }
+  if (leaseEpoch === null || run.epoch !== leaseEpoch || run.session_node !== nodeId || run.latest_resume_round >= modelRound) {
+    return { status: 409, body: { error: "stale_resume_round" } };
+  }
+
+  const up = await checkUploads(env, lease, ["resume"]);
+  if ("error" in up) return { status: 400, body: up.error };
+  const resumeArt = up.files.get("resume")!;
+  const nowIso = new Date().toISOString();
+  let updatedRunChanges = 0;
+  try {
+    const [, updatedRun] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?1
+         WHERE id = ?2 AND EXISTS (
+           SELECT 1 FROM training_runs WHERE id = ?3 AND epoch = ?4 AND session_node = ?5 AND latest_resume_round < ?6
+         )`,
+      ).bind(nowIso, resumeArt.id, run.id, leaseEpoch, nodeId, modelRound),
+      env.DB.prepare(
+        `UPDATE training_runs
+         SET latest_resume_key = ?, latest_resume_sha256 = ?, latest_resume_size = ?, latest_resume_round = ?, updated_at = ?
+         WHERE id = ? AND epoch = ? AND session_node = ? AND latest_resume_round < ? AND changes() > 0`,
+      ).bind(
+        resumeArt.object_key,
+        resumeArt.sha256,
+        resumeArt.size_bytes,
+        modelRound,
+        nowIso,
+        run.id,
+        leaseEpoch,
+        nodeId,
+        modelRound,
+      ),
+      env.DB.prepare(
+        `UPDATE uploads SET retired_at = ?1
+         WHERE id = (SELECT id FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed' ORDER BY round DESC LIMIT 1 OFFSET 3)
+           AND retired_at IS NULL AND changes() > 0`,
+      ).bind(nowIso, run.id),
+    ]);
+    updatedRunChanges = updatedRun.meta.changes;
+  } catch (err) {
+    if (String(err).includes("artifact_registration_changed")) {
+      return { status: 409, body: { error: "artifact_registration_changed" } };
+    }
+    throw err;
+  }
+
+  if (!updatedRunChanges) {
+    const [again, latest] = await env.DB.batch<Record<string, unknown>>([
+      env.DB.prepare(
+        `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status = 'committed' LIMIT 1`,
+      ).bind(lease.id),
+      env.DB.prepare(`SELECT latest_resume_round FROM training_runs WHERE id = ?`).bind(run.id),
+    ]);
+    if (again.results.length > 0) {
+      return {
+        status: 200,
+        body: { ok: true, latest_resume_round: Number(latest.results[0]?.latest_resume_round ?? modelRound) },
+      };
+    }
+    return { status: 409, body: { error: "stale_resume_round" } };
+  }
+  return { status: 200, body: { ok: true, latest_resume_round: modelRound } };
 }
 
 export async function failLease(

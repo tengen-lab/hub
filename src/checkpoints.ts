@@ -7,7 +7,7 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
   // 此写入复核学习会话持有者并递增 epoch，rollback_training 同步回退关联数据，见 docs/d1-triggers.md。
   const updated = await db.prepare(
     `UPDATE training_runs AS r SET epoch = epoch + 1, current_round = latest_resume_round,
-       session_node = NULL, session_id = NULL, learned_at = NULL, updated_at = ?1,
+       session_node = NULL, session_id = NULL, learned_at = NULL, resume_requested_at = NULL, updated_at = ?1,
        (latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size) =
          (SELECT object_key, sha256, size_bytes FROM uploads WHERE run_id = r.id AND round = r.latest_resume_round
           AND kind = 'actor_model' AND status = 'committed' AND invalidated = 0 AND deleting = 0),

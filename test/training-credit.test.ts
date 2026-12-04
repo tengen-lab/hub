@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { actorBudget, nextBatchEta, supplyLimit } from "../src/dispatch";
+import { actorBudget, learnerRetryDelay, nextBatchEta, supplyLimit } from "../src/dispatch";
 import {
   setup,
   lease,
@@ -142,6 +142,21 @@ it("sizes a node's work from its measured rate, and uses rows for arrivals and l
       { seconds: 8, rows: 95 },
     ]),
   ).toBe(Infinity);
+  expect(
+    nextBatchEta(
+      16384,
+      [
+        { seconds: 30, rows: 7350 },
+        { seconds: 45, rows: 7350 },
+      ],
+      163.33,
+    ),
+  ).toBeCloseTo(45 + 1684 / 163.33, 5);
+  expect(learnerRetryDelay(0)).toBe(2);
+  expect(learnerRetryDelay(6)).toBe(2);
+  expect(learnerRetryDelay(15)).toBe(5);
+  expect(learnerRetryDelay(60)).toBe(8);
+  expect(learnerRetryDelay(Infinity)).toBe(5);
   expect(supplyLimit(65536, 4, 0, null, true)).toBe(0);
   const { ctx, learner, actor, node } = await setup({
     samples_per_round: 65536,

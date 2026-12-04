@@ -46,16 +46,43 @@ export async function requestUpload(
   leaseId: string,
   body: { node_id?: unknown; kind?: unknown; size_bytes?: unknown; sha256?: unknown },
 ): Promise<Response> {
+  const nodeId = String(body.node_id ?? "");
   const lease = await env.DB.prepare(
-    `SELECT id, run_id, role, model_round, milestone, status, json_extract(payload_json, '$.kind') AS task_kind, json_extract(payload_json, '$.upload_resume') AS upload_resume FROM task_leases
+    `SELECT id, run_id, role, model_round, milestone, status,
+       COALESCE(task_kind, json_extract(payload_json, '$.kind')) AS task_kind,
+       json_extract(payload_json, '$.upload_resume') AS upload_resume,
+       json_extract(payload_json, '$.epoch') AS epoch
+     FROM task_leases
      WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
-    .bind(leaseId, String(body.node_id ?? ""), identity.id)
-    .first<LeaseRef & { status: string; task_kind: string; upload_resume: number | null }>();
+    .bind(leaseId, nodeId, identity.id)
+    .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null }>();
   if (!lease) return fail(404, "lease_not_found");
-  if (lease.status !== "leased") return fail(409, `lease_not_active_${lease.status}`);
 
   const kind = body.kind as ArtifactKind;
+  if (lease.status !== "leased") {
+    const delayedResume =
+      kind === "resume" &&
+      lease.task_kind === "learn_round" &&
+      lease.status === "completed" &&
+      Boolean(lease.upload_resume);
+    if (!delayedResume) return fail(409, `lease_not_active_${lease.status}`);
+    const run = await env.DB.prepare(
+      `SELECT epoch, session_node, latest_resume_round FROM training_runs WHERE id = ?`,
+    )
+      .bind(lease.run_id)
+      .first<{ epoch: number; session_node: string | null; latest_resume_round: number }>();
+    if (
+      !run ||
+      lease.epoch === null ||
+      run.epoch !== lease.epoch ||
+      run.session_node !== nodeId ||
+      run.latest_resume_round >= (lease.model_round ?? 0)
+    ) {
+      return fail(409, "stale_resume_round");
+    }
+  }
+
   if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || KINDS[kind].role !== lease.role || lease.task_kind === "verify_eval" ||
       (kind === "resume" && !lease.upload_resume)) {
     return fail(400, "artifact_kind_not_expected");
