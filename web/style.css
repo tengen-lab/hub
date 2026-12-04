@@ -1572,6 +1572,33 @@ input[type="radio"] {
 .c-cursor {
   stroke: var(--ink);
 }
+.chart.zoom svg {
+  cursor: crosshair;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.c-drag {
+  fill: var(--ink);
+  opacity: 0.12;
+}
+.zoom-out {
+  margin-right: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.zoom-out u {
+  margin-left: 8px;
+  color: var(--ink);
+  text-underline-offset: 3px;
+}
+.zoom-out:hover u {
+  color: var(--cinnabar);
+}
 .c-tip {
   position: absolute;
   pointer-events: none;
@@ -1985,6 +2012,13 @@ input[type="radio"] {
 }
 .plot.full {
   grid-column: 1 / -1;
+}
+/* 最后一行不满时，末一张占满剩下的位置 */
+@media (min-width: 901px) {
+  .plots:not(.wide) > .plot:nth-child(3n + 2):last-child,
+  .plots:not(.wide) > .plot:nth-child(3n + 2):has(+ .full) {
+    grid-column: span 2;
+  }
 }
 .plot .c-note {
   opacity: 0.35;
@@ -4046,6 +4080,6 @@ input[type="radio"] {
 .key.train { background: var(--ink); }
 .key.transfer { background: var(--celadon); }
 .key.other { background: var(--rule-2); }
-.c-tip-row i.train { background: var(--ink); }
+.c-tip-row i.train { background: var(--ink); box-shadow: 0 0 0 1px var(--paper); }
 .c-tip-row i.transfer { background: var(--celadon); }
 .c-tip-row i.other { background: var(--rule-2); }

@@ -3,10 +3,10 @@ import { type ReactNode, useMemo, useState } from "react";
 import { cnText, fmtP, int, parseJson, pct } from "../format";
 import type { CheckpointHistory } from "../ladder";
 import { splitLossIsSynthetic } from "../strength";
-import { bins, hourly, type Learning, reuse } from "../training";
+import { bins, hourly, type Learning, reuse, within } from "../training";
 import type { RoundMetric, RunDetail } from "../types";
 import { DataTable, Measure, Seg } from "../ui";
-import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, ema, tickCn } from "./chart";
+import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, clip, ema, type Span, tickCn, ZoomOut } from "./chart";
 import { Kpi } from "./kpi";
 import { NoticeList } from "./notices";
 
@@ -81,7 +81,6 @@ const ABOUT: Record<string, string> = {
   "t-reuse": "最近 10 轮平均。底色是计划的一半到计划值：高于它容易死记硬背，低于它是棋谱用不完。",
   "t-rows": "每轮收到多少新局面。忽多忽少是因为几台机器交棋谱的时间不同。",
   "t-age": "这一轮的棋谱是几轮以前的模型下的，越小越新鲜。底色是正常范围。",
-  "t-search": "每走一步推演多少个局面，设置不变时应该是平的。",
   "t-deviation": "学习机抽查重算，和上报的数差多少。到 100% 就退回那批棋谱。底色是正常范围。",
   "t-sources": "每段时间里，各台机器交的棋谱占多少。",
 };
@@ -92,25 +91,25 @@ interface Cursor {
 }
 
 /** 标题右边是读数：指着哪一轮就是哪一轮，没有指着就是最新。 */
-function Plot({ id, title, about, spec, cursor, height = 150, full, read }: {
+function Plot({ id, title, about, spec, cursor, onZoom, height = 150, full, read }: {
   id: string;
   title: ReactNode;
   /** 停在标题上显示的一句解释 */
   about?: string;
   spec: Omit<ChartSpec, "tip" | "label" | "empty"> & { label?: string };
   cursor: Cursor;
+  onZoom(span: Span | null): void;
   height?: number;
   /** 占满一整行 */
   full?: boolean;
   read(x: number): ReactNode;
 }) {
   const xs = useMemo(() => [...new Set(spec.series.flatMap((s) => s.points.filter((p) => p.y !== null && Number.isFinite(p.y)).map((p) => p.x)))], [spec]);
-  if (!xs.length) return null;
-  const x = cursor.at === null ? Math.max(...xs) : xs.reduce((a, b) => (Math.abs(b - cursor.at!) < Math.abs(a - cursor.at!) ? b : a));
+  const x = !xs.length ? null : cursor.at === null ? Math.max(...xs) : xs.reduce((a, b) => (Math.abs(b - cursor.at!) < Math.abs(a - cursor.at!) ? b : a));
   return (
     <figure className={full ? "plot full" : "plot"}>
-      <figcaption><h4>{about ? <button type="button" className="about" aria-label={`${typeof title === "string" ? title : ""}。${about}`} data-about={about}>{title}</button> : title}</h4><span className="num">{read(x)}</span></figcaption>
-      <Chart id={id} height={height} cursor={cursor} spec={{ label: typeof title === "string" ? title : id, empty: "", tip: () => [], ...spec }} />
+      <figcaption><h4>{about ? <button type="button" className="about" aria-label={`${typeof title === "string" ? title : ""}。${about}`} data-about={about}>{title}</button> : title}</h4><span className="num">{x === null ? "—" : read(x)}</span></figcaption>
+      <Chart id={id} height={height} cursor={cursor} onZoom={onZoom} spec={{ label: typeof title === "string" ? title : id, empty: "这一段没有记录", tip: () => [], ...spec }} />
     </figure>
   );
 }
@@ -122,6 +121,8 @@ const Swatches = ({ items }: { items: { name: string; cls: string; value: ReactN
 export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointHistory | null }) {
   const [axis, setAxis] = useState<AxisKey>(() => parseJson<AxisKey>(localStorage.getItem(SAVED), "round"));
   const [at, setAt] = useState<number | null>(null);
+  /** 放大到哪几轮。记轮次，换横轴后还是同一段 */
+  const [rounds, setRounds] = useState<Span | null>(null);
   const ms = d.metrics;
   const key: AxisKey = axis in AXES && !(axis === "pflops" && !ms.at(-1)?.total_flops) ? axis : "round";
   const cursor = { at, set: setAt };
@@ -130,9 +131,11 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
     if (!ms.length) return null;
     const ax = AXES[key];
     const xs = ms.map(ax.value);
+    const view = within(ms, rounds);
+    const span = view.length > 1 ? [ax.value(view[0]), ax.value(view.at(-1)!)] as const : undefined;
     const roundAt = (x: number) => ms[xs.indexOf(x)]?.round;
     const base = {
-      xFmt: ax.tick, xInt: key !== "pflops", xDomain: ms.length > 1 ? [xs[0], xs.at(-1)!] as const : undefined,
+      xFmt: ax.tick, xInt: key !== "pflops",
       tipTitle: (x: number) => `第${roundAt(x) ?? ""}轮`,
       notes: d.notices.flatMap((n) => {
         const i = ms.findIndex((m) => m.round === n.round);
@@ -154,12 +157,12 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
       values.some((v) => v != null) ? { id, title, spec: { ...base, yFmt: num3, series: [line(values, "ink", smooth)], ...more }, read: reader(values, fmt) } : null;
     /** 每段合计后算占比，从下往上叠 */
     const stacked = (id: string, title: string, parts: { name: string; cls: string; of(m: RoundMetric): number }[]) => {
-      const groups = bins(ms, BARS).map((g) => {
+      if (!ms.some((m) => parts.some((p) => p.of(m)))) return null;
+      const groups = bins(view, BARS).map((g) => {
         const sums = parts.map((p) => g.reduce((a, m) => a + p.of(m), 0));
         const total = sums.reduce((a, b) => a + b, 0);
         return { x: ax.value(g.at(-1)!), shares: total ? sums.map((s) => s / total) : null };
       }).filter((g) => g.shares);
-      if (!groups.length) return null;
       return {
         id, title,
         spec: {
@@ -210,9 +213,16 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         ]} />,
       } : null;
     const percent = (v: number) => pct(v, 0);
+    const fit = <T extends { spec: Pick<ChartSpec, "series"> }>(list: (T | null)[]) => list.flatMap((p) => (p ? [{ ...p, spec: clip(p.spec, span) }] : []));
 
     return {
-      progress: [
+      view,
+      zoom: (to: Span | null) => {
+        const part = to && ms.filter((_, i) => xs[i] >= to[0] && xs[i] <= to[1]);
+        if (!part || part.length > 1) setRounds(part && [part[0].round, part.at(-1)!.round]);
+        setAt(null);
+      },
+      progress: fit([
         ladder.length > 1 ? {
           id: "t-ladder", title: "天梯分", height: 200,
           spec: {
@@ -226,16 +236,16 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
           },
         } : null,
         { ...one("t-loss", "总损失", total, f3, { alerts: idle })!, height: 200 },
-      ],
-      learning: [
+      ]),
+      learning: fit([
         !synthetic ? one("t-policy", "策略损失", ms.map((m) => m.loss_policy), f3) : null,
         !synthetic ? one("t-value", "价值损失", ms.map((m) => m.loss_value), f3) : null,
         pair("t-fresh-policy", "策略损失：新棋谱对旧棋谱", ms.map((m) => m.loss_policy), fresh, f3, num3),
         pair("t-top1", "猜中搜索首选", learn("policy_top1"), learn("fresh_policy_top1"), percent, percent),
         one("t-value-acc", "猜中胜负", learn("fresh_value_accuracy"), percent, { yFmt: percent }),
         one("t-grad", "梯度", grad, num3, { yMin: 0, normal: { lo: usual / 2, hi: usual * 2, alert: true } }),
-      ],
-      data: [
+      ]),
+      data: fit([
         stacked("t-results", "对局结果", [
           { name: "先手胜", cls: "s1", of: (m) => m.telemetry?.learning?.first_wins ?? 0 },
           { name: "和", cls: "other", of: (m) => m.telemetry?.learning?.draws ?? 0 },
@@ -247,32 +257,33 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, normal: { lo: d.run.reuse / 2, hi: d.run.reuse } }, false),
         one("t-rows", "每轮新局面", ms.map((m) => m.rows_added), (v) => cnText(v), { yMin: 0, yFmt: tickCn }),
         one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0, normal: { lo: 0, hi: d.run.max_model_lag_rounds / 4 } }),
-        one("t-search", "每步搜索", ms.map((m, i) => (length[i] && m.games_added ? m.evals_added / m.games_added / length[i]! : null)), (v) => <Measure value={v.toFixed(1)} unit="次评估" />, { yMin: 0 }),
         one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 0.5, alert: true } }),
         shown.length > 1 ? { ...stacked("t-sources", "来自哪台机器", [
           ...shown.map((id, i) => ({ name: names.get(id)!, cls: COLORS[i], of: (m: RoundMetric) => rowsOf(m, id) })),
           ...(others.length ? [{ name: "其他", cls: "other", of: (m: RoundMetric) => others.reduce((a, id) => a + rowsOf(m, id), 0) }] : []),
         ])!, full: true } : null,
-      ],
+      ]),
     };
-  }, [ms, key, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
+  }, [ms, key, rounds, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
 
   if (!plots) return <p className="quiet">学习节点完成第 1 轮后，这里会出现曲线。</p>;
-  const draw = (list: (Omit<Parameters<typeof Plot>[0], "cursor" | "about"> | null)[]) =>
-    list.map((p) => p && <Plot key={p.id} {...p} about={ABOUT[p.id]} cursor={cursor} />);
+  const draw = (list: Omit<Parameters<typeof Plot>[0], "cursor" | "about" | "onZoom">[]) =>
+    list.map((p) => <Plot key={p.id} {...p} about={ABOUT[p.id]} cursor={cursor} onZoom={plots.zoom} />);
+  const back = rounds && <ZoomOut rounds={[plots.view[0].round, plots.view.at(-1)!.round]} onReset={() => plots.zoom(null)} />;
   return (
     <div className="res train" onPointerLeave={() => setAt(null)}>
       <Kpis d={d} ms={ms} />
       <section className="res-sec">
         <div className="res-head">
           <h3>进展</h3>
+          {back}
           <Seg<AxisKey> label="横轴" value={key} options={(Object.keys(AXES) as AxisKey[]).map((k) => [k, AXES[k].name] as const)}
             onChange={(k) => { localStorage.setItem(SAVED, JSON.stringify(k)); setAt(null); setAxis(k); }} />
         </div>
         <div className="plots wide">{draw(plots.progress)}</div>
       </section>
-      <section className="res-sec"><div className="res-head"><h3>学习</h3></div><div className="plots">{draw(plots.learning)}</div></section>
-      <section className="res-sec"><div className="res-head"><h3>棋谱</h3></div><div className="plots">{draw(plots.data)}</div></section>
+      <section className="res-sec"><div className="res-head"><h3>学习</h3>{back}</div><div className="plots">{draw(plots.learning)}</div></section>
+      <section className="res-sec"><div className="res-head"><h3>棋谱</h3>{back}</div><div className="plots">{draw(plots.data)}</div></section>
       <DataTable
         head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "梯度", "学习率", "权重大小", "更新步数", "每盘手数", "新局面", "耗时（秒）"]}
         rows={ms.slice(-60).reverse().map((m) => {

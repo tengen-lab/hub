@@ -4,7 +4,8 @@ import { cn, fmtP, hours, int, money, ROLE, timeOf } from "../format";
 import { type Lane, type LaneTask, machineLanes, WINDOW_MS } from "../machine-timing";
 import type { RunDetail } from "../types";
 import { Ago, Facts, Measure, numeric, Status, Table } from "../ui";
-import { Chart } from "./chart";
+import { within } from "../training";
+import { Chart, type Span, ZoomOut } from "./chart";
 import { Kpi, Strip } from "./kpi";
 
 const STAGES = [
@@ -83,14 +84,16 @@ function Cost({ d }: { d: RunDetail }) {
 // ---------------------------------------------------------------- 时间花在哪
 
 function RoundTiming({ d }: { d: RunDetail }) {
-  const points = d.metrics.filter((m) => m.telemetry?.phases);
+  const [zoom, setZoom] = useState<Span | null>(null);
+  const all = d.metrics.filter((m) => m.telemetry?.phases);
+  const points = within(all, zoom);
   if (!points.length) return null;
   const bases = points.map(() => 0);
   const rounds = new Set(points.map((m) => m.round));
   return (
     <figure className="res-sec">
-      <figcaption><h3>每轮用时</h3><Key items={STAGES.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
-      <Chart id="round-timings" height={300} spec={{
+      <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={STAGES.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
+      <Chart id="round-timings" height={300} onZoom={(to) => { if (!to || all.filter((m) => m.round >= to[0] && m.round <= to[1]).length > 1) setZoom(to); }} spec={{
         label: "每轮用时（秒）", empty: "暂无用时记录", xFmt: int, yFmt: num3, xInt: true, yMin: 0,
         notes: d.notices.flatMap((n) => (n.round !== null && rounds.has(n.round) ? [{ x: n.round, text: n.body }] : [])),
         series: STAGES.map(([k, , cls]) => ({

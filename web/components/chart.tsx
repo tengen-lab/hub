@@ -1,5 +1,5 @@
 // 手写 SVG 曲线：细网格、误差棒、十字准线读数、键盘左右移动。
-import { type KeyboardEvent, type PointerEvent, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cnText } from "../format";
 
 export interface ChartPoint {
@@ -51,7 +51,29 @@ export interface ChartSpec {
   tipTitle(x: number): ReactNode;
 }
 
+/** 横轴上的一段 */
+export type Span = readonly [number, number];
+
+/** 只画这一段，纵轴随之重算。 */
+export function clip<T extends Pick<ChartSpec, "series">>(spec: T, span: Span | undefined): T {
+  if (!span) return spec;
+  const inside = (points: ChartPoint[]) => points.filter((p) => p.x >= span[0] && p.x <= span[1]);
+  return { ...spec, xDomain: span, series: spec.series.map((s) => ({ ...s, points: inside(s.points), faint: s.faint && inside(s.faint) })) };
+}
+
+/** 放大以后，写明看的是哪一段，点一下或按 Esc 回到全部。 */
+export function ZoomOut({ rounds, onReset }: { rounds: Span; onReset(): void }) {
+  useEffect(() => {
+    const key = (ev: globalThis.KeyboardEvent) => { if (ev.key === "Escape") onReset(); };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+  return <button type="button" className="zoom-out" onClick={onReset}><span className="num">第{rounds[0]}–{rounds[1]}轮</span><u>全部</u></button>;
+}
+
 const PAD = { l: 54, r: 22, t: 16, b: 36 };
+/** 横向拖动超过这么多像素才算选一段，避免误点 */
+const MIN_DRAG = 8;
 
 export function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
   const step0 = Math.max((hi - lo || 1) / count, minStep);
@@ -123,6 +145,7 @@ function layout(spec: ChartSpec, w: number, h: number) {
     xs,
     X,
     Y,
+    at: (px: number) => x0 + ((px - PAD.l) / (w - PAD.l - PAD.r)) * (x1 - x0),
     bottom,
     yTicks: log ? logTicks(y0, y1) : niceTicks(y0, y1, 4),
     xTicks: niceTicks(x0, x1, w < 420 ? 3 : 5, spec.xInt ? 1 : 0),
@@ -231,6 +254,7 @@ export function Chart({
   selected,
   onSelect,
   cursor,
+  onZoom,
 }: {
   id: string;
   spec: ChartSpec;
@@ -240,18 +264,23 @@ export function Chart({
   onSelect?(x: number): void;
   /** 几张图共用一个读数位置。读数写在图外，图里只画线和点 */
   cursor?: { at: number | null; set(x: number | null): void };
+  /** 传了就可以左右拖动选一段放大；双击传回 null，表示看全部 */
+  onZoom?(span: Span | null): void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
   // 记住读数的横坐标而不是序号：新数据到来时读者看的还是同一个点
   const [own, setOwn] = useState<number | null>(null);
+  /** 正在拖动的范围，单位是图里的像素 */
+  const [drag, setDrag] = useState<Span | null>(null);
   const at = cursor ? cursor.at : own;
   const setAt = cursor ? cursor.set : setOwn;
 
   useLayoutEffect(() => {
     const el = host.current!;
-    const measure = () => setW(Math.round(el.clientWidth));
+    // 窗口最小化或被藏起来时宽度是 0，保留原来的图，不清空重画
+    const measure = () => el.clientWidth && setW(Math.round(el.clientWidth));
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -271,7 +300,7 @@ export function Chart({
 
   if (!g)
     return (
-      <div className="chart" id={id} ref={host}>
+      <div className="chart" id={id} ref={host} onDoubleClick={onZoom && (() => onZoom(null))}>
         {w > 0 && (
           <div className="chart-empty" style={{ height }}>
             <p>{spec.empty}</p>
@@ -280,8 +309,10 @@ export function Chart({
       </div>
     );
 
+  const pixel = (clientX: number) => clientX - host.current!.getBoundingClientRect().left;
+  const inPlot = (clientX: number) => Math.max(PAD.l, Math.min(w - PAD.r, pixel(clientX)));
   const nearest = (clientX: number) => {
-    const px = clientX - host.current!.getBoundingClientRect().left;
+    const px = pixel(clientX);
     return g.xs.reduce((best, v) => (Math.abs(g.X(v) - px) < Math.abs(g.X(best) - px) ? v : best));
   };
   const key = (ev: KeyboardEvent) => {
@@ -293,7 +324,30 @@ export function Chart({
   };
 
   return (
-    <div className="chart" id={id} ref={host} onPointerMove={(ev: PointerEvent) => setAt(nearest(ev.clientX))} onPointerLeave={() => setAt(null)}>
+    <div
+      className={onZoom ? "chart zoom" : "chart"}
+      id={id}
+      ref={host}
+      onMouseDown={onZoom && ((ev) => ev.preventDefault())}
+      onPointerDown={onZoom && ((ev: PointerEvent) => {
+        if (ev.button !== 0 || !ev.isPrimary) return;
+        host.current!.setPointerCapture(ev.pointerId);
+        setDrag([inPlot(ev.clientX), inPlot(ev.clientX)]);
+      })}
+      onPointerMove={(ev: PointerEvent) => {
+        setAt(nearest(ev.clientX));
+        if (drag) setDrag([drag[0], inPlot(ev.clientX)]);
+      }}
+      onPointerUp={(ev: PointerEvent) => {
+        if (!drag) return;
+        const [from, to] = [drag[0], inPlot(ev.clientX)].sort((a, b) => a - b);
+        setDrag(null);
+        if (to - from >= MIN_DRAG) onZoom?.([g.at(from), g.at(to)]);
+      }}
+      onPointerCancel={() => setDrag(null)}
+      onPointerLeave={() => setAt(null)}
+      onDoubleClick={onZoom && (() => onZoom(null))}
+    >
       <svg
         width={w}
         height={height}
@@ -301,7 +355,7 @@ export function Chart({
         className={onSelect && "pick"}
         tabIndex={0}
         role="img"
-        aria-label={`${spec.label}，按左右方向键逐点查看${onSelect ? "，回车选中" : ""}`}
+        aria-label={`${spec.label}，按左右方向键逐点查看${onSelect ? "，回车选中" : ""}${onZoom ? "，左右拖动放大一段" : ""}`}
         onClick={onSelect && ((ev) => onSelect(nearest(ev.clientX)))}
         onKeyDown={key}
         onBlur={() => setAt(null)}
@@ -361,6 +415,9 @@ export function Chart({
         {spec.marks?.map((m) => (
           <Mark key={m.kind} m={m} g={g} w={w} spec={spec} />
         ))}
+        {drag && Math.abs(drag[1] - drag[0]) >= MIN_DRAG && (
+          <rect className="c-drag" x={Math.min(...drag)} width={Math.abs(drag[1] - drag[0])} y={PAD.t - 6} height={g.bottom - PAD.t + 6} />
+        )}
         {x !== null && (
           <g>
             <line className="c-cursor" x1={g.X(x)} x2={g.X(x)} y1={PAD.t - 6} y2={g.bottom} />

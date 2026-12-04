@@ -12,6 +12,12 @@ export function reuse(ms: RoundMetric[], n = 10): (number | null)[] {
   });
 }
 
+/** 放大到某几轮。范围里不足两轮就不放大。 */
+export function within<T extends { round: number }>(ms: T[], rounds: readonly [number, number] | null): T[] {
+  const part = rounds ? ms.filter((m) => m.round >= rounds[0] && m.round <= rounds[1]) : ms;
+  return part.length > 1 ? part : ms;
+}
+
 /** 分成不超过 max 段，每段若干轮，最后一段到最新一轮为止。 */
 export function bins<T>(items: T[], max: number): T[][] {
   const size = Math.max(1, Math.ceil(items.length / max));

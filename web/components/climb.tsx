@@ -42,7 +42,7 @@ export function Climb({
   const [hover, setHover] = useState<string | null>(null);
   useLayoutEffect(() => {
     const el = host.current!;
-    const measure = () => setSize([Math.round(el.clientWidth), Math.round(el.clientHeight)]);
+    const measure = () => el.clientWidth && setSize([Math.round(el.clientWidth), Math.round(el.clientHeight)]);
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
