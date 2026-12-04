@@ -59,6 +59,7 @@ export async function api<T = unknown>(
   try {
     res = await fetch(url, {
       credentials: "include",
+      cache: "no-store",
       method: opts.method ?? (hasBody ? "POST" : "GET"),
       headers: { ...(hasBody ? { "content-type": "application/json" } : {}), ...opts.headers },
       body: hasBody ? JSON.stringify(opts.body) : undefined,
