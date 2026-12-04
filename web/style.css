@@ -448,11 +448,11 @@ main {
   font-size: 16px;
 }
 .figs {
-  margin-top: 36px;
+  margin-top: 0;
   display: grid;
   grid-template-columns: auto auto auto;
   justify-content: start;
-  gap: 22px clamp(28px, 3.4vw, 56px);
+  gap: 28px clamp(28px, 3.4vw, 56px);
 }
 .figs dt {
   color: var(--ink-2);
@@ -475,7 +475,7 @@ main {
   line-height: 1.1;
 }
 .fig-main b {
-  font-size: clamp(46px, 5.6vw, 72px);
+  font-size: clamp(54px, 6.4vw, 84px);
   font-weight: 600;
   letter-spacing: -0.045em;
 }

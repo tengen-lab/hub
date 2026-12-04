@@ -39,69 +39,62 @@ function LatestGame({ s, tl, arm, demo }: { s: NonNullable<Overview["latest_samp
   );
 }
 
-const COUNT = ["零", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十"];
-
 function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
   const s = ov.summary;
   const sample = ov.latest_sample;
   const sampleRun = sample && ov.runs.find((r) => r.id === sample.run_id && r.status !== "archived");
   const tl = sample && sampleRun && buildTimeline(sample.game, sample.record);
-  const [l1, l2] = !s.total_runs
-    ? ["训练还没开始"]
-    : s.active_runs
-      ? [`${COUNT[s.active_runs] ?? s.active_runs}条训练线，`, "正在从零学棋。"]
-      : ["当前没有运行中的训练线，", "历史记录完整保留。"];
-  const [evals, unit] = cn(s.total_evals);
+  const [games, gamesUnit] = cn(s.total_games);
+  const [evals, evalsUnit] = cn(s.total_evals);
   const { estimated, gpu_hour_rate: rate, currency, basis } = s.cost;
   return (
     <div className={tl ? "hero" : s.total_runs ? "hero solo" : "hero start"}>
       <div className="hero-text">
-        <h1>
-          {l1}
-          {l2 && <br />}
-          {l2}
-        </h1>
-        <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
-        {!s.total_runs && (
-          <p className="btn-row">
-            <Link className="btn primary" to="/connect">
-              接入机器
-            </Link>
-          </p>
-        )}
-        <dl className="figs" hidden={!s.total_runs}>
-          <div className="fig-main">
-            <dt>累计神经网络评估</dt>
-            <dd className="num">
-              <Measure value={<b>{evals}</b>} unit={`${unit}次`} />
-            </dd>
-          </div>
-          <div>
-            <dt>自对弈棋局</dt>
-            <dd className="num">
-              <Measure value={s.total_games} unit="盘" />
-            </dd>
-          </div>
-          <div>
-            <dt>累计计算量</dt>
-            <dd className="num">
-              <Measure value={fmtP(s.total_flops / 1e15)} unit="PFLOPs" />
-            </dd>
-          </div>
-          {estimated !== null && (
-            <div>
-              <dt>估算花费</dt>
-              <dd className="num">{money(estimated, currency)}</dd>
-              {(rate !== null || basis) && (
-                <dd className="fig-note">
-                  {rate !== null
-                    ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
-                    : basis}
-                </dd>
-              )}
+        {!s.total_runs ? (
+          <>
+            <h1>训练还没开始</h1>
+            <p className="hero-lede">不看人类棋谱，靠自己和自己下棋变强。</p>
+            <p className="btn-row">
+              <Link className="btn primary" to="/connect">
+                接入机器
+              </Link>
+            </p>
+          </>
+        ) : (
+          <dl className="figs">
+            <div className="fig-main">
+              <dt>自对弈棋局</dt>
+              <dd className="num">
+                <Measure value={<b>{games}</b>} unit={`${gamesUnit}盘`} />
+              </dd>
             </div>
-          )}
-        </dl>
+            <div>
+              <dt>推演局面</dt>
+              <dd className="num">
+                <Measure value={evals} unit={`${evalsUnit}次`} />
+              </dd>
+            </div>
+            <div>
+              <dt>累计计算量</dt>
+              <dd className="num">
+                <Measure value={fmtP(s.total_flops / 1e15)} unit="PFLOPs" />
+              </dd>
+            </div>
+            {estimated !== null && (
+              <div>
+                <dt>估算花费</dt>
+                <dd className="num">{money(estimated, currency)}</dd>
+                {(rate !== null || basis) && (
+                  <dd className="fig-note">
+                    {rate !== null
+                      ? `${money(rate, currency)} / GPU 小时${basis ? `，${basis}` : ""}`
+                      : basis}
+                  </dd>
+                )}
+              </div>
+            )}
+          </dl>
+        )}
       </div>
       {sample && sampleRun && tl && <LatestGame s={sample} tl={tl} arm={sampleRun.arm} demo={demo} />}
       {!s.total_runs && <i className="stone" aria-hidden="true" />}
