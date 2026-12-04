@@ -34,7 +34,7 @@ function Row({
   const records = e.records
     .flatMap((r) => {
       const o = byId.get(r.opponent);
-      return o ? [{ o, score: net ? r.score : 1 - r.score }] : [];
+      return o ? [{ o, score: r.score }] : [];
     })
     .sort((a, b) => b.o.elo - a.o.elo);
   const cls = `lad ${e.kind}${net?.top ? " best" : ""}${net && !net.confident ? " open" : ""}${on ? " on" : ""}`;
@@ -99,8 +99,8 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
   );
   // 排名里每条线只列最强和最新；在图上点了别的轮次，就把它也插进来
   const listed = onMap.filter((e) => e.kind === "anchor" || e.best || e.latest || e.id === open);
-  const byId = new Map(listed.map((e) => [e.id, e]));
-  const base = entries.find((e) => e.kind === "anchor" && e.pm === 0);
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const base = entries.find((e) => e.pm === 0);
   return (
     <>
       <div className="controls games-filter">

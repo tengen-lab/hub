@@ -7,7 +7,7 @@ export function compareEvaluations(original: EvalMatch[], repeat: EvalMatch[]) {
   const layers = (matches: EvalMatch[]) => {
     const map = new Map<string, Counts>();
     for (const m of matches) {
-      if (m.wins === null || m.draws === null || m.losses === null) continue;
+      if (m.kind !== "external" || m.wins === null || m.draws === null || m.losses === null) continue;
       const key = JSON.stringify([m.anchor, m.our_budget, m.anchor_budget, m.rule]);
       const c = map.get(key) ?? [0, 0, 0];
       c[0] += m.wins; c[1] += m.draws; c[2] += m.losses;

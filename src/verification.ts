@@ -176,7 +176,18 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
       return { error: "评测档位明细格式有误" } as const;
     }
   }
-  const matches = normalizeMatches({ win_rate: rate, games_played: played, summary, sample_opponent: samples[0]?.opponent });
+  const internalRecords = internalGames && Array.isArray(games) ? games.slice(played) : [];
+  let offset = 0;
+  for (const row of internal) {
+    const batch = internalRecords.slice(offset, offset + row.games);
+    offset += row.games;
+    if (!batch.every(g => object(g) && typeof g.rule === "string" && g.opponent === `Checkpoint r${row.opponent_milestone}` &&
+      ["win", "draw", "loss"].includes(String(g.result)))) {
+      return { error: "内战棋谱与对手或评测结果不符" } as const;
+    }
+  }
+  const matches = normalizeMatches({ win_rate: rate, games_played: played, summary, sample_opponent: samples[0]?.opponent,
+    internal_games: game === "gomoku15_multirule" ? internalRecords : undefined });
   // D1 limits a row to 2 MB. Full games belong only in the report object.
   const json = [summary, samples, matches].map((v) => JSON.stringify(v));
   if (new TextEncoder().encode(json.join("")).length > 1_950_000) return { error: "评测摘要超过存储上限" } as const;

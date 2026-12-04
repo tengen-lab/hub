@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compareNodes } from "../src/node-comparisons";
+import { compareEvaluations } from "../src/eval-comparisons";
+import type { EvalMatch } from "../src/strength";
 import { sweepArtifacts } from "../src/uploads";
 import { requestUpload, type TestNode, upload } from "./helpers";
 import { setup, lease, complete, verdict, prepareRound, learnRound, playShard, type Ctx, type Lease } from "./training";
@@ -199,6 +201,15 @@ async function submitReport(ctx: Ctx, n: TestNode, json: string) {
 }
 
 describe("evaluation verification", () => {
+  it("compares repeat evaluations using the same external strata", () => {
+    const external: EvalMatch = { anchor: "Pikafish", kind: "external", rule: null, our_budget: 64,
+      anchor_budget: 10, games: 100, wins: 50, draws: 20, losses: 30, score: 0.6 };
+    const internal: EvalMatch = { ...external, anchor: "Checkpoint r8", kind: "internal", anchor_budget: 64,
+      opponent_milestone: 8, wins: 80, draws: 10, losses: 10, score: 0.85 };
+    expect(compareEvaluations([external, internal], [external])?.p).toBe(1);
+    expect(compareEvaluations([external, { ...external, anchor_budget: 500 }], [external])).toBeNull();
+  });
+
   it("offers the first and fourth available checkpoints and pins those exact files through verification", async () => {
     const { ctx, run, learner, actor, node, admin } = await setup({ target_rounds: 6, milestone_interval: 1, max_model_lag_rounds: 0 });
     const db = ctx.env.DB;
@@ -252,6 +263,11 @@ describe("evaluation verification", () => {
       .toEqual(opponents.map(o => ({ ...o, checkpoint_download: { ...o.checkpoint_download, url: null } })));
     expect((await verify(ctx, verifier, v)).ok).toBe(true);
     expect(await db.prepare("SELECT status,games_played FROM eval_results WHERE milestone=6").first()).toEqual({ status: "completed", games_played: 100 });
+    expect((await detail(ctx, run.id)).evals.at(-1).matches).toMatchObject([
+      { kind: "external", games: 100 },
+      { kind: "internal", opponent_milestone: 5, games: 2, score: 0.5 },
+      { kind: "internal", opponent_milestone: 2, games: 2, score: 0.5 },
+    ]);
     expect(await cleanup()).toMatchObject({ count: 1 });
   });
 

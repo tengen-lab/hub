@@ -1,6 +1,6 @@
 // 天梯：把外部引擎的各个档位和我们评测过的权重放到同一把 Elo 尺子上。纯函数。
 //
-// 我们的权重之间没有直接对局，靠共同的外部对手联系起来：对所有战绩一起做最大似然（Bradley–Terry，和棋算半盘）。
+// 对历代权重和外部引擎的战绩一起做最大似然（Bradley–Terry，和棋算半盘）。
 // 每个权重另加一盘虚拟和棋，避免全胜或全负时分数无穷大。最弱的外部档位定为 0 分。
 // 棋种之间没有共同对手，五子棋不同规则也不是同一盘棋，所以各排各的。
 import { gameSpec } from "./boards";
@@ -54,14 +54,15 @@ export interface LadderPool {
   matches: { run: RatedRun; milestone: number; match: EvalMatch }[];
 }
 
-/** 一个棋种一张榜；只收外部引擎的战绩。 */
+/** 一个棋种一张榜，五子棋按规则分开。 */
 export function ladderPools(runs: RatedRun[]): LadderPool[] {
   const pools = new Map<string, LadderPool>();
   for (const run of runs) {
     if (run.status === "archived") continue;
     for (const e of run.ratings)
       for (const match of e.matches) {
-        if (match.kind !== "external" || match.games <= 0) continue;
+        if (match.games <= 0 || (match.kind !== "external" &&
+            !(match.kind === "internal" && match.opponent_milestone !== undefined && match.opponent_milestone < e.milestone))) continue;
         const rule = gameSpec(run.game)?.kind === "gomoku" ? match.rule : null;
         const key = `${run.game}|${rule ?? ""}`;
         if (!pools.has(key)) pools.set(key, { key, game: run.game, rule, matches: [] });
@@ -72,93 +73,98 @@ export function ladderPools(runs: RatedRun[]): LadderPool[] {
 }
 
 interface Obs {
-  net: number;
-  anchor: number;
+  first: number;
+  second: number;
   games: number;
   score: number;
 }
 const ELO = 400 / Math.LN10;
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
 
-/** 解对称正定方程组，并给出逆矩阵；规模是外部档位数，很小。 */
-function invert(a: number[][]): number[][] {
-  const n = a.length;
-  const m = a.map((row, i) => [...row, ...row.map((_, j) => Number(i === j))]);
-  for (let c = 0; c < n; c++) {
-    let p = c;
-    for (let r = c + 1; r < n; r++) if (Math.abs(m[r][c]) > Math.abs(m[p][c])) p = r;
-    [m[c], m[p]] = [m[p], m[c]];
-    const d = m[c][c];
-    for (let j = 0; j < 2 * n; j++) m[c][j] /= d;
-    for (let r = 0; r < n; r++) {
-      if (r === c) continue;
-      const f = m[r][c];
-      if (f) for (let j = 0; j < 2 * n; j++) m[r][j] -= f * m[c][j];
+// Cholesky 分解。只更新同一列中的非零项，早期权重通常只连到附近几轮和少数外部档位。
+function factor(info: Float64Array[]) {
+  return info.map((row, col) => {
+    const diagonal = Math.sqrt(row[col]);
+    const below: { index: number; value: number }[] = [];
+    for (let index = col + 1; index < info.length; index++) {
+      if (info[index][col]) below.push({ index, value: info[index][col] / diagonal });
     }
-  }
-  return m.map((row) => row.slice(n));
+    for (let i = 0; i < below.length; i++) {
+      const { index, value } = below[i];
+      for (let j = 0; j <= i; j++) info[index][below[j].index] -= value * below[j].value;
+    }
+    return { diagonal, below };
+  });
 }
 
-/**
- * 牛顿法。每个权重只和外部档位相连，权重那一块是对角阵，先消去它，只需解档位数大小的方程组。
- * ref 是固定为 0 的档位。返回自然对数单位的分数和标准差。
- */
-function fit(nets: number, anchors: number, obs: Obs[], ref: number) {
-  const total = new Array<number>(nets).fill(0);
-  for (const o of obs) total[o.net] += o.games;
-  const rows = obs.map((o) => {
-    const prior = o.games / total[o.net];
-    const n = o.games + prior;
-    return { ...o, n, s: (o.score * o.games + prior / 2) / n };
-  });
-  const free = [...Array(anchors).keys()].filter((a) => a !== ref);
-  const slot = new Map(free.map((a, i) => [a, i]));
-  const net = new Array<number>(nets).fill(0);
-  const anc = new Array<number>(anchors).fill(0);
-  let cov: number[][] = [];
-  let diag: number[] = [];
-  let cross: number[][] = [];
-  for (let iter = 0; iter < 200; iter++) {
-    const gn = new Array<number>(nets).fill(0);
-    const ga = free.map(() => 0);
-    diag = new Array<number>(nets).fill(0);
-    cross = Array.from({ length: nets }, () => free.map(() => 0));
-    const schur = free.map(() => free.map(() => 0));
-    for (const o of rows) {
-      const p = sigmoid(net[o.net] - anc[o.anchor]);
-      const g = o.n * (o.s - p);
-      const h = o.n * p * (1 - p);
-      gn[o.net] += g;
-      diag[o.net] += h;
-      const k = slot.get(o.anchor);
-      if (k === undefined) continue;
-      ga[k] -= g;
-      cross[o.net][k] += h;
-      schur[k][k] += h;
-    }
-    const rhs = [...ga];
-    for (let i = 0; i < nets; i++)
-      for (let a = 0; a < free.length; a++) {
-        if (!cross[i][a]) continue;
-        rhs[a] += (cross[i][a] * gn[i]) / diag[i];
-        for (let b = 0; b < free.length; b++) schur[a][b] -= (cross[i][a] * cross[i][b]) / diag[i];
-      }
-    cov = invert(schur);
-    const da = cov.map((row) => row.reduce((s, v, j) => s + v * rhs[j], 0));
-    const dn = net.map((_, i) => (gn[i] + cross[i].reduce((s, h, a) => s + h * da[a], 0)) / diag[i]);
-    const big = Math.max(...[...da, ...dn].map(Math.abs));
-    const step = big > 1 ? 1 / big : 1; // 一步最多走 1 个自然对数单位，避免跑飞
-    da.forEach((d, i) => (anc[free[i]] += step * d));
-    dn.forEach((d, i) => (net[i] += step * d));
-    if (big < 1e-9) break;
+type Factor = ReturnType<typeof factor>;
+
+// 解 Lx=b，参数向量原地更新。
+function forward(l: Factor, x: Float64Array) {
+  for (let i = 0; i < l.length; i++) {
+    x[i] /= l[i].diagonal;
+    for (const { index, value } of l[i].below) x[index] -= value * x[i];
   }
-  const netSd = net.map((_, i) => {
-    const w = cross[i].map((h) => h / diag[i]);
-    const shared = w.reduce((s, wa, a) => s + wa * w.reduce((t, wb, b) => t + wb * cov[a][b], 0), 0);
-    return Math.sqrt(1 / diag[i] + shared);
+  return x;
+}
+
+function fit(nets: number, size: number, obs: Obs[], ref: number) {
+  const total = new Float64Array(size);
+  for (const o of obs) {
+    total[o.first] += o.games;
+    total[o.second] += o.games;
+  }
+  const slot = (i: number) => i === ref ? -1 : i < ref ? i : i - 1;
+  const rows = obs.map(o => {
+    // 每份权重的一盘虚拟和棋，按实际盘数分摊给它的所有对手。
+    const prior = (o.first < nets ? o.games / total[o.first] : 0) + (o.second < nets ? o.games / total[o.second] : 0);
+    return { a: slot(o.first), b: slot(o.second), won: o.score * o.games + prior / 2,
+      lost: (1 - o.score) * o.games + prior / 2, games: o.games + prior };
   });
-  const ancSd = anc.map((_, a) => (a === ref ? 0 : Math.sqrt(cov[slot.get(a)!][slot.get(a)!])));
-  return { net, anc, netSd, ancSd };
+  const theta = new Float64Array(size - 1);
+  const information = (gradient: Float64Array) => {
+    const lower = Array.from(theta, (_, i) => new Float64Array(i + 1));
+    for (const { a, b, won, lost, games } of rows) {
+      const diff = (theta[a] ?? 0) - (theta[b] ?? 0);
+      const p = sigmoid(diff), q = sigmoid(-diff);
+      const g = won * q - lost * p;
+      const h = games * p * q;
+      if (a >= 0) {
+        gradient[a] += g;
+        lower[a][a] += h;
+      }
+      if (b >= 0) {
+        gradient[b] -= g;
+        lower[b][b] += h;
+      }
+      if (a >= 0 && b >= 0) lower[Math.max(a, b)][Math.min(a, b)] -= h;
+    }
+    return factor(lower);
+  };
+  for (let iter = 0; iter < 200; iter++) {
+    const step = new Float64Array(theta.length);
+    const l = information(step);
+    forward(l, step);
+    for (let i = step.length - 1; i >= 0; i--) {
+      for (const { index, value } of l[i].below) step[i] -= value * step[index];
+      step[i] /= l[i].diagonal;
+    }
+    const largest = Math.max(...step.map(Math.abs));
+    if (largest < 1e-9) break;
+    const scale = Math.max(1, largest);
+    for (let i = 0; i < theta.length; i++) theta[i] += step[i] / scale;
+  }
+  const l = information(new Float64Array(theta.length));
+  const scores = Array.from({ length: size }, (_, i) => theta[slot(i)] ?? 0);
+  const variance = (i: number, base: number) => {
+    if (i === base) return 0;
+    const delta = new Float64Array(theta.length);
+    if (i !== ref) delta[slot(i)] = 1;
+    if (base !== ref) delta[slot(base)] = -1;
+    // Var(θᵢ − θ₀) = ‖L⁻¹(eᵢ − e₀)‖²，包含共同对手带来的协方差。
+    return forward(l, delta).reduce((sum, x) => sum + x * x, 0);
+  };
+  return { scores, variance };
 }
 
 /** 先剔除不可信的，再比误差下限，和训练线页的“最强”同一条规则。 */
@@ -172,19 +178,26 @@ const anchorId = (m: EvalMatch) => `${m.anchor}|${m.anchor_budget ?? ""}`;
 export function buildLadder(pool: LadderPool): Ladder {
   const nets = new Map<string, { run: RatedRun; milestone: number; budget: number | null }>();
   const anchors = new Map<string, { name: string; budget: number | null }>();
-  const pairs = new Map<string, { net: string; anchor: string; rec: Omit<LadderRecord, "opponent"> }>();
+  const netId = (run: RatedRun, milestone: number, budget: number | null) => `${run.id}|${milestone}|${budget ?? ""}`;
+  const pairs = new Map<string, { first: string; second: string; rec: Omit<LadderRecord, "opponent"> }>();
   for (const { run, milestone, match: m } of pool.matches) {
-    const net = `${run.id}|${milestone}|${m.our_budget ?? ""}`;
-    const anchor = anchorId(m);
-    nets.set(net, { run, milestone, budget: m.our_budget });
-    anchors.set(anchor, { name: m.anchor, budget: m.anchor_budget });
-    const key = `${net}>${anchor}`;
+    const first = netId(run, milestone, m.our_budget);
+    nets.set(first, { run, milestone, budget: m.our_budget });
+    let second: string;
+    if (m.opponent_milestone !== undefined) {
+      second = netId(run, m.opponent_milestone, m.anchor_budget);
+      nets.set(second, { run, milestone: m.opponent_milestone, budget: m.anchor_budget });
+    } else {
+      second = anchorId(m);
+      anchors.set(second, { name: m.anchor, budget: m.anchor_budget });
+    }
+    const key = JSON.stringify([first, second]);
     const old = pairs.get(key)?.rec;
     const add = (a: number | null | undefined, b: number | null) => (a === null || b === null ? null : (a ?? 0) + b);
     const games = (old?.games ?? 0) + m.games;
     pairs.set(key, {
-      net,
-      anchor,
+      first,
+      second,
       rec: {
         games,
         score: ((old?.score ?? 0) * (old?.games ?? 0) + m.score * m.games) / games,
@@ -196,62 +209,55 @@ export function buildLadder(pool: LadderPool): Ladder {
   }
   if (!nets.size) return { entries: [], unlinked: 0 };
 
-  // 只有连在一起的战绩才能比较，取权重最多的那一块
-  const parent = new Map<string, string>([...nets.keys(), ...anchors.keys()].map((k) => [k, k]));
+  // 只有连在一起的战绩才能比较。优先选有外部档位的一组，再比较权重数。
+  const parent = new Map<string, string>([...nets.keys(), ...anchors.keys()].map(k => [k, k]));
   const root = (k: string): string => {
-    while (parent.get(k) !== k) k = parent.get(k)!;
+    while (parent.get(k) !== k) {
+      const next = parent.get(parent.get(k)!)!;
+      parent.set(k, next);
+      k = next;
+    }
     return k;
   };
-  for (const p of pairs.values()) parent.set(root(p.net), root(p.anchor));
+  for (const p of pairs.values()) parent.set(root(p.first), root(p.second));
   const size = new Map<string, number>();
   for (const k of nets.keys()) size.set(root(k), (size.get(root(k)) ?? 0) + 1);
-  const main = [...size].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
-  const netIds = [...nets.keys()].filter((k) => root(k) === main);
-  const ancIds = [...anchors.keys()].filter((k) => root(k) === main);
-  const ni = new Map(netIds.map((k, i) => [k, i]));
-  const ai = new Map(ancIds.map((k, i) => [k, i]));
-  const used = [...pairs.values()].filter((p) => ni.has(p.net));
-  const obs = used.map((p) => ({
-    net: ni.get(p.net)!,
-    anchor: ai.get(p.anchor)!,
-    games: p.rec.games,
-    score: p.rec.score,
-  }));
-  const first = fit(netIds.length, ancIds.length, obs, 0);
-  const weakest = first.anc.indexOf(Math.min(...first.anc));
-  const r = weakest === 0 ? first : fit(netIds.length, ancIds.length, obs, weakest);
+  const anchored = new Set([...anchors.keys()].map(root));
+  const main = [...size].reduce((a, b) => {
+    const external = Number(anchored.has(b[0])) - Number(anchored.has(a[0]));
+    return (external || b[1] - a[1]) > 0 ? b : a;
+  })[0];
+  const netIds = [...nets.keys()].filter(k => root(k) === main).sort((a, b) => nets.get(a)!.milestone - nets.get(b)!.milestone);
+  const ancIds = [...anchors.keys()].filter(k => root(k) === main);
+  const ids = [...netIds, ...ancIds];
+  const index = new Map(ids.map((k, i) => [k, i]));
+  const records: LadderRecord[][] = ids.map(() => []);
+  const obs: Obs[] = [];
+  for (const { first, second, rec } of pairs.values()) {
+    const a = index.get(first), b = index.get(second);
+    if (a === undefined || b === undefined) continue;
+    obs.push({ first: a, second: b, games: rec.games, score: rec.score });
+    records[a].push({ opponent: second, ...rec });
+    records[b].push({ opponent: first, ...rec, score: 1 - rec.score, wins: rec.losses, losses: rec.wins });
+  }
 
-  const collect = (side: "net" | "anchor", id: string) =>
-    used
-      .filter((p) => p[side] === id)
-      .map((p) => ({ opponent: side === "net" ? p.anchor : p.net, ...p.rec }));
-  const sum = (records: LadderRecord[]) => records.reduce((s, x) => s + x.games, 0);
-
-  const entries: LadderEntry[] = ancIds.map((id, i) => {
-    const records = collect("anchor", id);
+  const ref = ancIds.length ? netIds.length : 0;
+  const { scores, variance } = fit(netIds.length, ids.length, obs, ref);
+  let base = ref;
+  for (let i = ref + 1; ancIds.length && i < ids.length; i++) if (scores[i] < scores[base]) base = i;
+  const entry = (id: string): Entry => {
+    const i = index.get(id)!;
+    return { id, elo: (scores[i] - scores[base]) * ELO, pm: 2 * Math.sqrt(variance(i, base)) * ELO,
+      games: records[i].reduce((s, r) => s + r.games, 0), records: records[i] };
+  };
+  const entries: LadderEntry[] = ancIds.map(id => ({ kind: "anchor", ...anchors.get(id)!, ...entry(id) }));
+  const rated = netIds.map((id): NetEntry => {
+    const result = entry(id);
     return {
-      kind: "anchor",
-      id,
-      ...anchors.get(id)!,
-      elo: r.anc[i] * ELO,
-      pm: 2 * r.ancSd[i] * ELO,
-      games: sum(records),
-      records,
-    };
-  });
-  const rated = netIds.map((id, i): NetEntry => {
-    const records = collect("net", id);
-    const games = sum(records);
-    const pm = 2 * r.netSd[i] * ELO;
-    return {
+      ...result,
       kind: "net",
-      id,
       ...nets.get(id)!,
-      elo: r.net[i] * ELO,
-      pm,
-      games,
-      records,
-      confident: games >= MIN_GAMES && pm <= MAX_TWO_SIGMA,
+      confident: result.games >= MIN_GAMES && result.pm <= MAX_TWO_SIGMA,
       best: false,
       latest: false,
       top: false,

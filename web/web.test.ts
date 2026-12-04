@@ -180,6 +180,45 @@ describe("ladder", () => {
     expect(Number.isFinite(pm(400))).toBe(true);
   });
 
+  it("fits internal and external games together and includes the shared rating's error", () => {
+    const through = match({ kind: "internal", anchor: "Checkpoint r8", opponent_milestone: 8,
+      our_budget: 64, anchor_budget: 64, games: 8, wins: 4, draws: 2, losses: 2, score: 5 / 8 });
+    const external = (budget: number, wins: number) => match({ anchor: "Pikafish", anchor_budget: budget,
+      our_budget: 64, games: 8, wins, draws: 0, losses: 8 - wins, score: wins / 8 });
+    const l = only([run("a", [rating(8, external(10, 2), external(1, 6)), rating(16, through)])]);
+    const earlier = l.entries.find(e => e.id === "a|8|64")!;
+    const later = l.entries.find(e => e.id === "a|16|64")!;
+    const pExt = (6 + 1 / 6) / (8 + 1 / 3);
+    const pInt = (5 + 2 / 3) / (8 + 4 / 3);
+    const varExt = 1 / ((8 + 1 / 3) * pExt * (1 - pExt));
+    const varInt = 1 / ((8 + 4 / 3) * pInt * (1 - pInt));
+    expect(l.entries.find(e => e.id === "Pikafish|1")!.elo).toBe(0);
+    expect(earlier.elo).toBeCloseTo(400 * Math.log10(pExt / (1 - pExt)), 6);
+    expect(later.elo - earlier.elo).toBeCloseTo(400 * Math.log10(pInt / (1 - pInt)), 6);
+    expect(later.pm).toBeCloseTo((800 / Math.LN10) * Math.sqrt(varExt + varInt), 6);
+    expect(earlier.records.find(r => r.opponent === later.id)).toMatchObject({ score: 3 / 8, wins: 2, draws: 2, losses: 4 });
+
+    const internalOnly = only([run("a", [rating(16, through)])]);
+    expect(internalOnly.entries.find(e => e.id === earlier.id)).toMatchObject({ elo: 0, pm: 0 });
+    expect(elo(internalOnly, later.id)).toBeCloseTo(400 * Math.log10(6 / 4), 6);
+  });
+
+  it("keeps the fit finite for hundreds of checkpoint ratings", () => {
+    const ratings = Array.from({ length: 400 }, (_, i) => {
+      const budget = 1 + i % 24;
+      const matches = [vs(i, budget * 16, budget, 80)];
+      for (const step of [1, 4]) if (i >= step) {
+        matches.push(match({ kind: "internal", anchor: `Checkpoint r${i + 1 - step}`,
+          opponent_milestone: i + 1 - step, anchor_budget: matches[0].our_budget, games: 40, score: 0.55 }));
+      }
+      return rating(i + 1, ...matches);
+    });
+    const l = only([run("long", ratings)]);
+    expect(l.entries).toHaveLength(424);
+    expect(l.unlinked).toBe(0);
+    expect(l.entries.every(e => Number.isFinite(e.elo) && Number.isFinite(e.pm))).toBe(true);
+  });
+
   it("stays finite on clean sweeps and does not call a tiny sample the best", () => {
     const l = only([
       run("a", [
@@ -255,5 +294,23 @@ describe("eval report normalisation", () => {
 
   it("drops the driver's 0.5 placeholder when no games were played", () => {
     expect(normalizeMatches({ win_rate: 0.5, games_played: 0, summary: {} })).toEqual([]);
+  });
+
+  it("preserves checkpoint rounds and separates gomoku rules using the replay records", () => {
+    const rows = normalizeMatches({ win_rate: 0, games_played: 8,
+      summary: {
+        rapfi_rows: [{ rule_name: "renju", our_evals: 64, rapfi_max_node: 10, games: 8, wins: 0, draws: 0, losses: 8 }],
+        internal_rows: [{ opponent_milestone: 624, our_evals: 64, opponent_evals: 64, games: 4, wins: 2, draws: 1, losses: 1 }],
+      },
+      internal_games: [
+        { rule: "renju", result: "win" }, { rule: "renju", result: "draw" },
+        { rule: "standard", result: "win" }, { rule: "standard", result: "loss" },
+      ],
+    });
+    expect(rows).toMatchObject([
+      { kind: "external", anchor_budget: 10, games: 8, score: 0 },
+      { kind: "internal", anchor: "Checkpoint r624", opponent_milestone: 624, rule: "renju", games: 2, score: 0.75 },
+      { kind: "internal", anchor: "Checkpoint r624", opponent_milestone: 624, rule: "standard", games: 2, score: 0.5 },
+    ]);
   });
 });

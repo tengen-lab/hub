@@ -9,6 +9,7 @@ export interface EvalMatch {
   our_budget: number | null;
   anchor_budget: number | null;
   rule: string | null;
+  opponent_milestone?: number;
   games: number;
   wins: number | null;
   draws: number | null;
@@ -58,6 +59,7 @@ export function normalizeMatches(args: {
   games_played: number;
   summary: unknown;
   sample_opponent?: string | null;
+  internal_games?: unknown[];
 }): EvalMatch[] {
   const summary = (args.summary && typeof args.summary === "object" ? args.summary : {}) as Record<
     string,
@@ -73,13 +75,10 @@ export function normalizeMatches(args: {
     if (name) out.push(fromRow(r, name, "opponent_visits"));
   }
   const rows = out.filter((m): m is EvalMatch => m !== null);
-  if (rows.length) return rows;
-
-  // 没有逐对手明细时退回到顶层胜率。scale 评测脚本不写顶层胜率，驱动会补 0.5 和 0 盘，这里必须丢弃。
-  if (args.games_played <= 0 || args.win_rate === null) return [];
-  const anchor = String(summary.opponent ?? args.sample_opponent ?? "unknown") || "unknown";
-  return [
-    {
+  // 旧报告只有总战绩时，用实际盘数。0 盘是驱动的占位值。
+  if (!rows.length && args.games_played > 0 && args.win_rate !== null) {
+    const anchor = String(summary.opponent ?? args.sample_opponent ?? "unknown") || "unknown";
+    rows.push({
       anchor,
       kind: anchorKind(anchor),
       our_budget: num(summary.our_evals),
@@ -90,8 +89,33 @@ export function normalizeMatches(args: {
       draws: num(summary.draws),
       losses: num(summary.losses),
       score: args.win_rate,
-    },
-  ];
+    });
+  }
+  let offset = 0;
+  for (const raw of list(summary.internal_rows)) {
+    const r = (raw ?? {}) as Record<string, unknown>;
+    const milestone = r.opponent_milestone;
+    if (typeof milestone !== "number" || !Number.isSafeInteger(milestone) || milestone < 1) continue;
+    const m = fromRow(r, `Checkpoint r${milestone}`, "opponent_evals");
+    if (!m) continue;
+    m.opponent_milestone = milestone;
+    // 五子棋按实际对局的规则归档，每份内战明细可以包含一种或多种规则。
+    const games = args.internal_games?.slice(offset, offset + m.games);
+    offset += m.games;
+    const rules = new Map<string, [number, number, number]>();
+    for (const g of games ?? []) {
+      const game = g as { rule: string; result: string };
+      const counts = rules.get(game.rule) ?? [0, 0, 0];
+      counts[game.result === "win" ? 0 : game.result === "draw" ? 1 : 2]++;
+      rules.set(game.rule, counts);
+    }
+    if (!rules.size) rows.push(m);
+    else for (const [rule, [wins, draws, losses]] of rules) {
+      const games = wins + draws + losses;
+      rows.push({ ...m, rule, games, wins, draws, losses, score: (wins + draws / 2) / games });
+    }
+  }
+  return rows;
 }
 
 function parse(raw: unknown): unknown {
