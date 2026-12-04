@@ -202,10 +202,10 @@ const onlySmoke = (run: RatedRun) => {
 };
 
 function Runs({ ov }: { ov: Overview }) {
-  const shown = ov.runs.filter((r) => r.status !== "archived");
+  const shown = ov.runs.filter((r) => r.status !== "archived" && r.status !== "paused");
   const main = shown.filter((r) => !onlySmoke(r));
   const smoke = shown.filter(onlySmoke);
-  if (!shown.length) return <p className="quiet">训练线都已归档。</p>;
+  if (!shown.length) return <p className="quiet">训练线都已暂停或归档。</p>;
   return (
     <>
       {main.map((r) => (
