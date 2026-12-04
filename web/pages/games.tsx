@@ -29,7 +29,7 @@ export function Games() {
         })),
   });
   const items = import.meta.env.DEV && demo
-    ? collectKifu(Object.values(demoData().details))
+    ? collectKifu(runs.map((r) => demoData().details[r.id]))
     : collectKifu(results.flatMap((q) => q.data ?? []));
   const pending = !overview || results.some((q) => q.isPending);
   const kinds = KINDS.filter((k) => items.some((i) => gameSpec(i.game)?.kind === k));
@@ -61,7 +61,7 @@ export function Games() {
       ) : (
         <div className="empty">
           <h3>还没有棋谱</h3>
-          <p>里程碑评测完成后，样局会自动出现在这里。</p>
+          <p>训练线完成评测后，这里会显示留存的棋谱。</p>
         </div>
       )}
     </>

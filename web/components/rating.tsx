@@ -27,7 +27,7 @@ export function Spark({ summary, history }: { summary: StrengthSummary; history:
       className="spark"
       viewBox={`0 0 ${W} ${H}`}
       role="img"
-      aria-label={`${label}从第 ${x0} 轮的 ${fmt(pts[0].score)} 到第 ${x1} 轮的 ${fmt(latest.score)}`}
+      aria-label={`${label}从第${x0}轮的 ${fmt(pts[0].score)} 到第${x1}轮的 ${fmt(latest.score)}`}
     >
       {!history && <>
       <line className="c-grid" x1={PAD} x2={W - PAD} y1={Y(0.5)} y2={Y(0.5)} />

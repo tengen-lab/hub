@@ -174,8 +174,12 @@ export function Shell() {
         <Outlet />
       </main>
       <footer className="foot">
-        <Link to="/guide">说明</Link>
-        {import.meta.env.DEV && <DemoToggle className="link" />}
+        <span>天元训练中心</span>
+        <nav aria-label="页脚导航">
+          <Link to="/guide">说明</Link>
+          <a href="https://github.com/tengen-lab">GitHub</a>
+          {import.meta.env.DEV && <DemoToggle className="link" />}
+        </nav>
       </footer>
       <Theater />
       <div className={toast ? "toast on" : "toast"} role="status" aria-live="polite">

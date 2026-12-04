@@ -11,7 +11,7 @@ import { DemoChip, Seg } from "../ui";
 
 const signed = (v: number) => (v < -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const nameOf = (e: LadderEntry) => (e.kind === "anchor" ? e.name : e.run.title);
-const subOf = (e: LadderEntry) => (e.kind === "anchor" ? budgetText(e.budget) : `第 ${e.milestone} 轮`);
+const subOf = (e: LadderEntry) => (e.kind === "anchor" ? budgetText(e.budget) : `第${e.milestone}轮`);
 
 function Row({
   e,
@@ -109,7 +109,7 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
           <Seg
             label="天元每步"
             value={String(active)}
-            options={budgets.map((b) => [String(b), `${int(b)} 次评估`] as const)}
+            options={budgets.map((b) => [String(b), `${int(b)}次评估`] as const)}
             onChange={setBudget}
           />
         )}

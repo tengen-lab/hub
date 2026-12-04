@@ -9,7 +9,7 @@ import { FreshKey, KeyTable } from "../components/keys";
 import { cnText, nodeHardware, roundText } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import type { AdminState, AdminUser, Me } from "../types";
-import { ActionButton, Ago, Field, Form, Section, Seg, Stamp, Status, Table } from "../ui";
+import { ActionButton, Ago, Field, Form, numeric, Section, Seg, Stamp, Status, Table } from "../ui";
 import { setRunStatus } from "./run";
 
 const ORDER = { pending: 0, approved: 1, suspended: 2, rejected: 3 };
@@ -50,7 +50,7 @@ function Users({ list }: { list: AdminUser[] }) {
     return act(u, "重新启用", "approved", {}, "primary");
   };
   return (
-    <Table head={["用户", "邮箱", "状态", "学习权限", "评测权限", "贡献评估", "注册时间", ""]}>
+    <Table head={["用户", "邮箱", "状态", "学习权限", "评测权限", numeric("贡献评估"), "注册时间", ""]}>
       {list
         .toSorted((a, b) => ORDER[a.approval_status] - ORDER[b.approval_status])
         .map((u) => (
@@ -67,7 +67,7 @@ function Users({ list }: { list: AdminUser[] }) {
             </td>
             <td>{u.can_learn || u.role === "admin" ? "有" : "无"}</td>
             <td>{u.can_evaluate || u.role === "admin" ? "有" : "无"}</td>
-            <td className="num">{cnText(u.evals_contributed)}</td>
+            <td className="num r">{cnText(u.evals_contributed)}</td>
             <td>
               <Stamp t={u.created_at} />
             </td>
@@ -86,7 +86,7 @@ function Users({ list }: { list: AdminUser[] }) {
 
 const Runs = ({ list }: { list: AdminState["runs"] }) =>
   list.length ? (
-    <Table head={["训练线", "规格", "进度", "状态", ""]}>
+    <Table head={["训练线", "规格", numeric("进度"), "状态", ""]}>
       {list.map((r) => (
         <tr key={r.id}>
           <td>
@@ -97,7 +97,7 @@ const Runs = ({ list }: { list: AdminState["runs"] }) =>
           <td className="num">
             {r.game} · {r.arm}
           </td>
-          <td className="num">
+          <td className="num r">
             {roundText(r)}
           </td>
           <td>

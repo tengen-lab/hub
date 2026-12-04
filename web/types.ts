@@ -76,6 +76,8 @@ export interface ClusterNode {
   current_run_id: string | null;
   current_role: WorkerRole | null;
   last_sps: number;
+  actor_sps: number | null;
+  learner_round_seconds: number | null;
   evals_contributed: number;
   games_contributed: number;
   last_seen_at: string;
@@ -283,7 +285,8 @@ export interface AdminState {
 export interface ReplayItem {
   game: string;
   record: SampleGame;
-  eyebrow: string;
-  title: string;
+  arm: string;
+  milestone: number;
+  at: string | null;
   demo: boolean;
 }

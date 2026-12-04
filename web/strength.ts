@@ -73,7 +73,7 @@ const ANCHOR_NAMES: Record<string, string> = {
   unknown: "未注明的对手",
 };
 const anchorName = (m: EvalMatch) => ANCHOR_NAMES[m.anchor] || m.anchor;
-export const budgetText = (b: number | null) => (b ? `每步 ${b.toLocaleString("en-US")} 节点` : "");
+export const budgetText = (b: number | null) => (b ? `每步${b.toLocaleString("en-US")}节点` : "");
 const RULE_SHORT: Record<string, string> = { freestyle: "自由规则", standard: "标准规则", renju: "连珠禁手" };
 export const ruleShort = (r: string | null) => (r ? RULE_SHORT[r] || r : "");
 

@@ -1,11 +1,18 @@
 // 算力：节点、贡献榜。
 import { Link } from "@tanstack/react-router";
-import { cnText, hours, int, nodeHardware, parseJson, ROLE } from "../format";
+import { cnText, hours, int, ROLE } from "../format";
 import { useOverview, useTitle } from "../hooks";
-import type { Overview, WorkerRole } from "../types";
-import { Ago, Section, Status, Table } from "../ui";
+import type { ClusterNode, Overview } from "../types";
+import { Ago, numeric, Section, Status, Table } from "../ui";
 
-const right = (text: string) => ({ text, right: true }) as const;
+function speedText(node: ClusterNode) {
+  if (node.status !== "online") return "—";
+  if (node.current_role === "actor") return node.actor_sps === null ? "待实测" : `${int(node.actor_sps)}评估/秒`;
+  if (node.current_role === "learner") {
+    return node.learner_round_seconds === null ? "待实测" : `${int(node.learner_round_seconds)}秒/轮`;
+  }
+  return "—";
+}
 
 function NodeTable({ ov }: { ov: Overview }) {
   if (!ov.nodes.length)
@@ -25,14 +32,13 @@ function NodeTable({ ov }: { ov: Overview }) {
     <Table
       head={[
         "节点",
+        "当前状态",
+        numeric("近期速度"),
         "归属",
         "硬件",
-        "支持角色",
-        "当前状态",
-        right("速度（次/秒）"),
-        right("累计评估"),
-        right("累计棋局"),
-        right("最近心跳"),
+        numeric("自对弈评估"),
+        numeric("自对弈棋局"),
+        numeric("最近心跳"),
       ]}
     >
       {ov.nodes.map((n) => (
@@ -40,28 +46,22 @@ function NodeTable({ ov }: { ov: Overview }) {
           <td>
             <b>{n.node_name}</b>
           </td>
-          <td>{n.owner_name}</td>
-          <td className="num">{nodeHardware(n)}</td>
           <td>
-            {parseJson<WorkerRole[]>(n.roles_json, [])
-              .map((r) => ROLE[r] ?? r)
-              .join("、")}
-          </td>
-          <td>
-            <Status s={n.status} label={n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined} />
-            {n.status === "online" && n.current_role && <> {ROLE[n.current_role]}</>}
+            <Status s={n.status} label={
+              n.status === "online" && n.current_role ? ROLE[n.current_role] :
+                n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined
+            } />
             {n.status === "online" && n.current_run_id && titles.has(n.current_run_id) && (
-              <>
-                {" "}
-                <Link to="/runs/$id" params={{ id: n.current_run_id }}>
-                  {titles.get(n.current_run_id)}
-                </Link>
-              </>
+              <Link className="node-run" to="/runs/$id" params={{ id: n.current_run_id }}>
+                {titles.get(n.current_run_id)}
+              </Link>
             )}
           </td>
-          <td className="num r">{n.last_sps && n.status !== "offline" ? int(n.last_sps) : "—"}</td>
-          <td className="num r">{cnText(n.evals_contributed)}</td>
-          <td className="num r">{cnText(n.games_contributed)}</td>
+          <td className="num r">{speedText(n)}</td>
+          <td>{n.owner_name}</td>
+          <td>{n.gpu_name || "CPU"}</td>
+          <td className="num r">{n.evals_contributed ? cnText(n.evals_contributed) : "—"}</td>
+          <td className="num r">{n.games_contributed ? cnText(n.games_contributed) : "—"}</td>
           <td className="r">
             <Ago t={n.last_seen_at} />
           </td>
@@ -84,11 +84,11 @@ function Leaderboard({ ov }: { ov: Overview }) {
       head={[
         "",
         "贡献者",
-        "自对弈评估",
-        right("棋局"),
-        right("评测对局"),
-        right("GPU 小时"),
-        right("在线节点"),
+        numeric("自对弈评估"),
+        numeric("棋局"),
+        numeric("评测对局"),
+        numeric("GPU 小时"),
+        numeric("在线节点"),
       ]}
     >
       {list.map((u, i) => (
@@ -98,7 +98,7 @@ function Leaderboard({ ov }: { ov: Overview }) {
             <b>{u.display_name}</b>
             {u.role === "admin" && <span className="quiet"> 管理员</span>}
           </td>
-          <td className="rank-bar">
+          <td className="rank-bar r">
             <span className="num">{cnText(u.evals_contributed)}</span>
             <i style={{ width: `${((100 * u.evals_contributed) / max).toFixed(1)}%` }} />
           </td>

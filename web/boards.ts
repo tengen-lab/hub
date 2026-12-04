@@ -70,7 +70,7 @@ export function ruleLabel(gameId: string, rule: string) {
 /** 先手在协议里写作 black；象棋的先手是红方。 */
 export function sideName(gameId: string, first: boolean) {
   if (gameSpec(gameId)?.kind === "xiangqi") return first ? "红方" : "黑方";
-  return first ? "黑棋" : "白棋";
+  return first ? "黑方" : "白方";
 }
 
 // ---------------------------------------------------------------- 象棋着法表

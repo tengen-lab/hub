@@ -43,7 +43,7 @@ export interface ChartSpec {
   tipTitle(x: number): string;
 }
 
-const PAD = { l: 54, r: 18, t: 20, b: 30 };
+const PAD = { l: 54, r: 22, t: 16, b: 36 };
 
 export function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
   const step0 = Math.max((hi - lo || 1) / count, minStep);
@@ -229,7 +229,7 @@ export function Chart({
 
   useLayoutEffect(() => {
     const el = host.current!;
-    const measure = () => setW(Math.max(280, Math.round(el.clientWidth)));
+    const measure = () => setW(Math.round(el.clientWidth));
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -295,7 +295,7 @@ export function Chart({
         {g.xTicks.map((t) => (
           <g key={t}>
             <path className="c-cross" d={`M${g.X(t)} ${g.bottom - 3}v6M${g.X(t) - 3} ${g.bottom}h6`} />
-            <text className="c-tick" x={g.X(t)} y={g.bottom + 17} textAnchor="middle">
+            <text className="c-tick" x={g.X(t)} y={g.bottom + 24} textAnchor={g.X(t) > w - 36 ? "end" : "middle"}>
               {spec.xFmt(t)}
             </text>
           </g>
@@ -367,4 +367,4 @@ export function Chart({
 }
 
 /** 刻度上的中文数量级，去掉多余的 .00 */
-export const tickCn = (v: number) => cnText(v).replace(/\.0+(?= |$)/, "");
+export const tickCn = (v: number) => cnText(v).replace(/\.0+(?=[万亿]|$)/, "");

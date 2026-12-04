@@ -11,12 +11,15 @@ export type ClimbAxis = "evals" | "date";
 const evalsAt = (e: NetEntry) => (e.run.total_evals / Math.max(1, e.run.current_round)) * e.milestone;
 const signed = (v: number) => (v < -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 
-/** 标签太近时依次往下推，保持原来的上下顺序。 */
-function spread(ys: number[], gap: number) {
+/** 为每个标签预留一行，在绘图区内保持原来的上下顺序。 */
+function spread(ys: number[], gap: number, top: number, bottom: number) {
   const order = ys.map((y, i) => [y, i] as const).sort((a, b) => a[0] - b[0]);
   const out = [...ys];
-  let last = -Infinity;
-  for (const [y, i] of order) last = out[i] = Math.max(y, last + gap);
+  let last = top - gap;
+  order.forEach(([y, i], row) => {
+    const max = bottom - (order.length - row - 1) * gap;
+    last = out[i] = Math.min(max, Math.max(y, last + gap));
+  });
   return out;
 }
 
@@ -65,13 +68,13 @@ export function Climb({
         .sort((a, b) => a.x - b.x),
     );
     const xs = lines.flat().map((p) => p.x);
-    const pad = { l: 60, r: narrow ? 18 : 118, t: 30, b: 34 };
-    const x0 = axis === "evals" ? 0 : Math.min(...xs);
+    const pad = { l: 59, r: 30, t: 18, b: 38 };
+    const x0 = axis === "evals" || !xs.length ? 0 : Math.min(...xs);
     const x1 = Math.max(...xs, x0 + 1);
     const all = entries.map((e) => e.elo);
-    const top = Math.max(...entries.map((e) => e.elo + (e.kind === "anchor" ? e.pm : 0)));
+    const top = Math.max(...all);
     const low = Math.min(...all);
-    const room = (top - low || 100) * 0.06;
+    const room = (top - low || 100) * 0.04;
     const X = (v: number) => pad.l + ((v - x0) / (x1 - x0)) * (w - pad.l - pad.r);
     const Y = (v: number) => pad.t + ((top + room - v) / (top - low + 2 * room)) * (h - pad.t - pad.b);
     const pts = lines.map((l) => l.map(({ e, x }) => ({ e, x: X(x), y: Y(e.elo) })));
@@ -90,12 +93,7 @@ export function Climb({
       ends,
       xTicks,
       yTicks: niceTicks(low, top, 6),
-      // 线名正好压在梯级上时往上挪，避免被横线穿过
-      endY: spread(
-        ends.map((p) => (anchors.some((a) => Math.abs(Y(a.elo) - p.y) < 10) ? p.y - 17 : p.y)),
-        18,
-      ),
-      rungY: spread(anchors.map((a) => Y(a.elo)), 20),
+      rungY: spread(anchors.map((a) => Y(a.elo) - 6), 20, pad.t, h - pad.b - 6),
     };
   }, [entries, axis, w, h, narrow]);
 
@@ -118,9 +116,11 @@ export function Climb({
   const hit = hover ? flat.find((p) => p.e.id === hover) : undefined;
 
   return (
+    <figure className="climb-figure">
     <div
       className="climb"
       ref={host}
+      style={{ minHeight: entries.filter((e) => e.kind === "anchor").length * 20 + 64 }}
       onPointerMove={(ev) => {
         const id = near(ev);
         setHover(id);
@@ -171,22 +171,12 @@ export function Climb({
             </g>
           ))}
 
-          {g.anchors.map((a, i) => {
+          {g.anchors.map((a) => {
             const y = g.Y(a.elo);
-            const half = y - g.Y(a.elo + a.pm);
             return (
               <g key={a.id} className={active === a.id ? "rung on" : "rung"}>
-                {half > 0 && (
-                  <rect className="rung-band" x={g.pad.l} width={w - g.pad.l - g.pad.r} y={y - half} height={2 * half} />
-                )}
                 <line x1={g.pad.l} x2={w - g.pad.r} y1={y} y2={y} />
                 <circle cx={g.pad.l} cy={y} r={9} fill="url(#st-white)" />
-                <text x={g.pad.l + 18} y={g.rungY[i] - 7}>
-                  {a.name}
-                  <tspan className="rung-sub" dx="8">
-                    {narrow ? a.budget && int(a.budget) : budgetText(a.budget)}
-                  </tspan>
-                </text>
               </g>
             );
           })}
@@ -214,25 +204,18 @@ export function Climb({
                     </g>
                   );
                 })}
-                {!narrow && (
-                  <text className="climb-name" x={end.x + 18} y={g.endY[g.ends.indexOf(end)] + 5}>
-                    {run.title}
-                  </text>
-                )}
-                {/* 窄屏右边没有留白：靠右的线名写在棋子左下，其余写在右下 */}
-                {narrow && (
-                  <text
-                    className="climb-name"
-                    x={end.x > w * 0.6 ? end.x + 8 : end.x + 12}
-                    y={end.y + (end.x > w * 0.6 ? 30 : 22)}
-                    textAnchor={end.x > w * 0.6 ? "end" : "start"}
-                  >
-                    {run.title}
-                  </text>
-                )}
               </g>
             );
           })}
+          {g.anchors.map((a, i) => (
+            <g key={a.id} className="rung">
+              <path className="rung-leader" d={`M${g.pad.l + 8} ${g.Y(a.elo)}h5L${g.pad.l + 23} ${g.rungY[i] + 3}`} />
+              <text x={g.pad.l + 26} y={g.rungY[i]}>
+                {a.name}
+                <tspan className="rung-sub" dx="8">{budgetText(a.budget)}</tspan>
+              </text>
+            </g>
+          ))}
         </svg>
       )}
       {hit && (
@@ -245,7 +228,7 @@ export function Climb({
           }}
         >
           <div className="c-tip-x">
-            {hit.e.run.title} · 第 {hit.e.milestone} 轮
+            {hit.e.run.title} · 第{hit.e.milestone}轮
           </div>
           <div className="c-tip-row">
             <b className="num">{signed(hit.e.elo)}</b>
@@ -267,5 +250,16 @@ export function Climb({
         </div>
       )}
     </div>
+    {g && g.ends.length > 0 && <figcaption className="climb-key">
+      {g.ends.map(({ e }) => (
+        <button key={e.run.id} className="link" type="button"
+          onPointerEnter={() => onFocus(e.id)} onPointerLeave={() => onFocus(null)}
+          onFocus={() => onFocus(e.id)} onBlur={() => onFocus(null)}
+          onClick={() => onPick(e.id)}>
+          <i aria-hidden="true" />{e.run.title}
+        </button>
+      ))}
+    </figcaption>}
+    </figure>
   );
 }

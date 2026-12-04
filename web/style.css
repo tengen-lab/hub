@@ -35,6 +35,9 @@
     "Noto Sans SC", "Microsoft YaHei", monospace;
   --gutter: clamp(16px, 3.4vw, 48px);
   --page: 1440px;
+  --control-height: 42px;
+  --control-gap: 10px;
+  --section-gap: clamp(28px, 3.6vw, 48px);
   /* 页眉、页脚的内容和正文同一条左右边线；百分比按各自所在的整行宽度算 */
   --edge: max(var(--gutter), calc((100% - var(--page)) / 2 + var(--gutter)));
 }
@@ -166,13 +169,11 @@ main:focus {
 ::selection {
   background: color-mix(in srgb, var(--cinnabar) 26%, transparent);
 }
-.num,
-code {
-  font-family: var(--mono);
+.num {
   font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum";
 }
 code {
+  font-family: var(--mono);
   font-size: 0.92em;
 }
 .quiet {
@@ -348,7 +349,7 @@ main {
   max-width: var(--page);
   margin: 0 auto;
   width: 100%;
-  padding: 0 var(--gutter) 88px;
+  padding: 0 var(--gutter) var(--section-gap);
 }
 
 /* ---------- 首屏：文字在左，棋盘压在网格上 ---------- */
@@ -457,7 +458,7 @@ main {
 .figs small {
   font: 400 13px var(--sans);
   color: var(--ink-2);
-  margin-left: 5px;
+  margin-left: 0.16em;
 }
 .fig-main {
   grid-column: 1 / -1;
@@ -509,6 +510,7 @@ main {
   color: var(--ink-2);
   background: var(--paper);
   padding: 2px 0;
+  gap: 4px;
 }
 .plate .chip-demo {
   margin: 0 8px 0 0;
@@ -532,7 +534,7 @@ main {
 .ticker {
   display: grid;
   grid-template-columns: 1fr 2fr;
-  border-block: 1px solid var(--rule-2);
+  border-top: 1px solid var(--rule);
 }
 .tk {
   padding: 12px 20px 13px;
@@ -560,7 +562,7 @@ main {
 
 /* ---------- 栏目 ---------- */
 .sec {
-  padding-top: 72px;
+  padding-top: var(--section-gap);
 }
 .sec-label,
 .tab-h {
@@ -573,7 +575,7 @@ main {
   line-height: 1.3;
 }
 .tab-h {
-  margin-top: 52px;
+  margin-top: var(--section-gap);
   font-family: var(--serif);
 }
 .sec-body {
@@ -583,9 +585,12 @@ main {
 .page-head + .first {
   padding-top: 26px;
 }
-.sec-label + .sec-body > .scroll:first-child .ledger,
-.tab-h + .scroll .ledger {
+.sec-body > .table-wrap:first-child .ledger,
+.tab-h + .table-wrap .ledger {
   border-top: 0;
+}
+.ticker + .sec {
+  padding-top: 14px;
 }
 .split {
   display: grid;
@@ -619,7 +624,7 @@ main {
   display: grid;
   grid-template-columns: minmax(200px, 1fr) minmax(220px, 0.9fr) minmax(280px, 1.5fr);
   gap: 16px clamp(24px, 4vw, 64px);
-  align-items: center;
+  align-items: start;
   padding: 26px 0;
   border-top: 1px solid var(--rule);
   position: relative;
@@ -635,6 +640,9 @@ main {
 .run h3 {
   font-size: 25px;
   margin: 2px 0 8px;
+}
+.run h3:first-child {
+  margin-top: 0;
 }
 .run h3 a {
   text-decoration: none;
@@ -653,6 +661,7 @@ main {
 .run-state {
   display: flex;
   gap: 16px;
+  flex-wrap: wrap;
   font-size: 14px;
   color: var(--ink-2);
 }
@@ -687,6 +696,7 @@ main {
   display: block;
   width: 100%;
   overflow: visible;
+  margin-top: -4px;
 }
 .smoke {
   border-top: 1px solid var(--rule);
@@ -791,7 +801,7 @@ main {
 .btn {
   font: 14px/1.4 var(--sans);
   padding: 8px 16px;
-  min-height: 38px;
+  min-height: var(--control-height);
   border: 1px solid var(--ink);
   background: none;
   color: var(--ink);
@@ -851,10 +861,12 @@ main {
   display: inline-flex;
   align-items: center;
   font-size: 13.5px;
+  max-width: 100%;
 }
 .seg > span {
   color: var(--ink-3);
-  margin-right: 10px;
+  margin-right: var(--control-gap);
+  flex: none;
 }
 .seg button {
   font: inherit;
@@ -862,7 +874,7 @@ main {
   border: 1px solid var(--rule-2);
   color: var(--ink-2);
   padding: 4px 12px;
-  min-height: 30px;
+  min-height: var(--control-height);
   cursor: pointer;
   margin-left: -1px;
 }
@@ -877,6 +889,7 @@ main {
 .controls {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 10px 28px;
   margin-bottom: 14px;
 }
@@ -897,7 +910,7 @@ main {
 .field.inline {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--control-gap);
   margin-bottom: 18px;
   color: var(--ink-2);
   flex-wrap: wrap;
@@ -909,16 +922,52 @@ select {
   background: var(--raise);
   border: 1px solid var(--rule-2);
   border-radius: 0;
-  padding: 7px 11px;
-  min-height: 40px;
+  padding: 5px 11px;
+  min-height: var(--control-height);
   width: 100%;
   min-width: 0;
 }
 select {
   max-width: 100%;
+  padding-right: 28px;
 }
 .field.inline select {
   width: auto;
+}
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  select:not([multiple], [size]),
+  select:not([multiple], [size])::picker(select) {
+    appearance: base-select;
+  }
+  select:not([multiple], [size]) {
+    padding-right: 12px;
+    cursor: pointer;
+  }
+  select::picker-icon {
+    margin-inline-start: 12px;
+    color: var(--ink-2);
+  }
+  select::picker(select) {
+    position-area: bottom span-right;
+    justify-self: start;
+    position-try-order: normal;
+    position-try-fallbacks: flip-block;
+    min-width: anchor-size(width);
+    max-width: calc(100vw - 2 * var(--gutter));
+    margin-top: 4px;
+    border: 1px solid var(--rule-2);
+    background: var(--raise);
+    color: var(--ink);
+    box-shadow: 0 6px 14px rgb(0 0 0 / 0.16);
+  }
+  select option {
+    padding: 7px 11px;
+    white-space: normal;
+    cursor: pointer;
+  }
+  select option:is(:hover, :focus-visible, :checked) {
+    background: var(--paper-2);
+  }
 }
 input[type="checkbox"],
 input[type="radio"] {
@@ -957,7 +1006,7 @@ input[type="radio"] {
 .form.row .quiet {
   flex-basis: 100%;
 }
-.form.row + .scroll,
+.form.row + .table-wrap,
 .form.row + .quiet {
   margin-top: 18px;
 }
@@ -1025,6 +1074,14 @@ input[type="radio"] {
 .scroll {
   overflow-x: auto;
 }
+.table-wrap {
+  min-width: 0;
+}
+.scroll-hint {
+  color: var(--ink-3);
+  font-size: 12.5px;
+  margin: 0 0 4px;
+}
 .ledger {
   width: 100%;
   border-collapse: collapse;
@@ -1052,6 +1109,19 @@ input[type="radio"] {
 .ledger .r {
   text-align: right;
 }
+.ledger :is(th, td):last-child {
+  padding-right: 0;
+}
+.is-wide .ledger :is(th, td):first-child:not([colspan]) {
+  position: sticky;
+  left: 0;
+  background: var(--paper);
+  box-shadow: 1px 0 var(--rule);
+  z-index: 1;
+}
+.is-wide .ledger tr:hover td:first-child {
+  background: var(--paper-2);
+}
 .ledger .dim {
   color: var(--ink-3);
 }
@@ -1070,14 +1140,22 @@ input[type="radio"] {
 }
 .rank-bar {
   width: 34%;
-  min-width: 180px;
+  min-width: 105px;
 }
 .rank-bar i {
   display: block;
   height: 4px;
   margin-top: 4px;
+  margin-left: auto;
   background: var(--ink);
   min-width: 1px;
+}
+.node-run {
+  display: block;
+  max-width: 12em;
+  color: var(--ink-2);
+  font-size: 13px;
+  white-space: normal;
 }
 
 /* ---------- 训练线档案 ---------- */
@@ -1137,7 +1215,7 @@ input[type="radio"] {
   gap: 6px 8px;
 }
 .ev-head h3 {
-  font: 600 17px var(--mono);
+  font: 600 17px var(--sans);
   margin-right: 4px;
 }
 .ev-step {
@@ -1174,6 +1252,14 @@ input[type="radio"] {
   margin-top: 12px;
   gap: 6px;
 }
+.ev-games {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.ev-games li {
+  padding: 9px 0;
+  border-top: 1px solid var(--rule);
+}
 .ev-others {
   margin-top: 16px;
   border-top: 1px solid var(--rule);
@@ -1200,6 +1286,9 @@ input[type="radio"] {
   text-underline-offset: 4px;
 }
 .ev-wait {
+  display: flex;
+  align-items: center;
+  gap: var(--control-gap);
   font-size: 13.5px;
   color: var(--ochre);
 }
@@ -1215,9 +1304,10 @@ input[type="radio"] {
 }
 .panel figcaption {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 12px;
+  gap: 2px 12px;
 }
 .panel h4 {
   font-size: 15px;
@@ -1231,6 +1321,7 @@ input[type="radio"] {
   gap: 2px 18px;
   font-size: 12.5px;
   color: var(--ink-2);
+  margin-top: 6px;
 }
 .panel-legend span {
   display: inline-flex;
@@ -1251,11 +1342,14 @@ input[type="radio"] {
   cursor: pointer;
   font-size: 13.5px;
   color: var(--ink-2);
-  padding: 4px 0;
+  padding: 7px 0;
   width: max-content;
 }
 .twin[open] summary {
   margin-bottom: 8px;
+}
+.twin {
+  margin-block: 14px;
 }
 .twin .scroll {
   max-height: 420px;
@@ -1283,6 +1377,31 @@ input[type="radio"] {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px clamp(24px, 4vw, 56px);
+}
+.usage > .two {
+  margin-top: var(--section-gap);
+}
+.usage-facts h3 {
+  font-size: 17px;
+  margin-bottom: 8px;
+}
+.usage-facts .facts {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 20px;
+}
+.shard-id {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+.shard-id summary {
+  cursor: pointer;
+  width: max-content;
+}
+.shard-id code {
+  display: block;
+  max-width: 14ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .two h4,
 .sec-body > div > h4 {
@@ -1570,6 +1689,7 @@ input[type="radio"] {
 
 /* ---------- 回放 ---------- */
 .theater {
+  --board-max-height: min(70dvh, 720px);
   border: 0;
   padding: 0;
   width: min(1180px, 96vw);
@@ -1593,27 +1713,24 @@ input[type="radio"] {
   align-content: center;
   gap: 14px;
 }
-.th-board {
-  display: grid;
-  place-items: center;
+.th-frame {
+  margin-inline: auto;
+  width: min(100%, calc(var(--board-max-height) * var(--board-ratio)));
 }
-.th-board .board {
-  width: auto;
+.th-frame .board {
+  width: 100%;
   height: auto;
-  max-width: 100%;
-  max-height: min(74vh, 720px);
-  aspect-ratio: auto;
 }
 .th-controls {
   display: grid;
   gap: 8px;
-  width: min(100%, 640px);
-  margin: 0 auto;
+  margin-top: 12px;
 }
 .th-buttons {
   display: flex;
   justify-content: center;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .th-buttons button {
@@ -1648,6 +1765,7 @@ input[type="radio"] {
 #th-range {
   -webkit-appearance: none;
   appearance: none;
+  margin: 0;
   border: 0;
   padding: 0;
   background: none;
@@ -1694,10 +1812,6 @@ input[type="radio"] {
 }
 .th-head h2 {
   font-size: 20px;
-}
-.th-eyebrow {
-  font-size: 12.5px;
-  color: var(--ink-3);
 }
 .th-close {
   font: 13.5px var(--sans);
@@ -1825,6 +1939,29 @@ input[type="radio"] {
 .kifu .num {
   font-size: 12.5px;
 }
+.game-summary dl > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0 0.6em;
+}
+.game-summary dt,
+.game-meta {
+  color: var(--ink-3);
+}
+.game-summary dd {
+  overflow-wrap: anywhere;
+}
+.game-meta {
+  font-size: 0.92em;
+}
+.game-win {
+  margin-inline-start: 0.5em;
+  padding-inline: 0.3em;
+  color: var(--celadon);
+  border: 1px solid currentColor;
+  font-size: 0.92em;
+  white-space: nowrap;
+}
 
 /* ---------- 天梯：横着的梯级是外部引擎（白子），往上爬的是天元（黑子） ---------- */
 .ladder {
@@ -1832,6 +1969,28 @@ input[type="radio"] {
   grid-template-columns: minmax(0, 1fr) 330px;
   gap: 0 clamp(20px, 2.6vw, 40px);
   align-items: start;
+}
+.climb-figure {
+  min-width: 0;
+  border-top: 1px solid var(--ink);
+}
+.climb-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 13.5px;
+}
+.climb-key button {
+  text-align: start;
+  max-width: 100%;
+}
+.climb-key i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--ink);
 }
 .climb {
   position: relative;
@@ -1849,9 +2008,9 @@ input[type="radio"] {
 .rung.on line {
   stroke: var(--ink);
 }
-.rung-band {
-  fill: var(--paper-2);
-  opacity: 0.75;
+.rung-leader {
+  fill: none;
+  stroke: var(--rule-2);
 }
 .rung circle {
   stroke: var(--rule-2);
@@ -1892,14 +2051,6 @@ input[type="radio"] {
   fill: var(--paper);
   stroke: var(--cinnabar);
   stroke-width: 2.5;
-}
-.climb-name {
-  font: 700 15px var(--serif);
-  fill: var(--ink);
-  paint-order: stroke;
-  stroke: var(--paper);
-  stroke-width: 5px;
-  stroke-linejoin: round;
 }
 .lad {
   border-bottom: 1px solid var(--rule);
@@ -2214,9 +2365,17 @@ input[type="radio"] {
   padding: 18px 0 22px;
   border-top: 1px solid var(--rule);
   display: flex;
-  gap: 24px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 24px;
   font-size: 13px;
   color: var(--ink-3);
+}
+.foot nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
 }
 .theme {
   width: 32px;
@@ -2240,12 +2399,14 @@ input[type="radio"] {
 }
 
 /* ---------- 窄屏 ---------- */
-@media (max-width: 1180px) {
+@media (max-width: 900px) {
   .run {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
   .run .spark {
     grid-column: 1 / -1;
+    max-width: 420px;
+    margin-top: 0;
   }
 }
 @media (max-width: 860px) {
@@ -2308,9 +2469,6 @@ input[type="radio"] {
     gap: 20px 32px;
     margin-top: 28px;
   }
-  .sec {
-    padding-top: 48px;
-  }
   .two-up,
   .two,
   .split,
@@ -2330,10 +2488,9 @@ input[type="radio"] {
   .climb {
     height: 460px;
   }
-  .climb-name {
-    font-size: 13.5px;
-  }
   .theater[open] {
+    --board-max-height: 58dvh;
+    --theater-gutter: 16px;
     grid-template-columns: minmax(0, 1fr);
     width: 100vw;
     max-height: 100dvh;
@@ -2341,14 +2498,13 @@ input[type="radio"] {
     align-content: start;
   }
   .th-stage {
-    padding: 12px;
-  }
-  .th-board .board {
-    max-height: 58vh;
+    padding: var(--theater-gutter);
   }
   .th-side {
+    width: min(100%, calc(var(--board-max-height) * var(--board-ratio) + 2 * var(--theater-gutter)));
+    margin-inline: auto;
     max-height: none;
-    padding: 16px;
+    padding: var(--theater-gutter);
   }
   .th-moves {
     max-height: 240px;
@@ -2358,6 +2514,10 @@ input[type="radio"] {
   }
 }
 @media (max-width: 560px) {
+  .usage-facts .facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 16px;
+  }
   .run {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
@@ -2419,6 +2579,9 @@ input[type="radio"] {
 .c-bar.train { fill: var(--ink); }
 .c-bar.transfer { fill: var(--celadon); }
 .c-bar.other { fill: var(--rule-2); }
+.key.train { background: var(--ink); }
+.key.transfer { background: var(--celadon); }
+.key.other { background: var(--rule-2); }
 .c-tip-row i.train { background: var(--ink); }
 .c-tip-row i.transfer { background: var(--celadon); }
 .c-tip-row i.other { background: var(--rule-2); }

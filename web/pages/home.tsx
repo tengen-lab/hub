@@ -1,11 +1,11 @@
 // 首页：总览、训练线、公告。
 import { Link } from "@tanstack/react-router";
 import { useMemo } from "react";
-import { buildTimeline, gameSpec, sideName, type Timeline } from "../boards";
+import { buildTimeline, gameSpec, type Timeline } from "../boards";
 import { Board } from "../components/board";
+import { GameSummary } from "../components/game-summary";
 import { NoticeList } from "../components/notices";
 import { Spark } from "../components/rating";
-import { opponentName, resultText } from "../components/theater";
 import { cn, cnText, hours, int, money, pct, ROLE, roundText } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
@@ -17,15 +17,9 @@ import { DemoChip, Section, Status } from "../ui";
 // ---------------------------------------------------------------- 首屏
 
 /** 最近一盘评测样局，棋盘按那盘棋的棋种画。 */
-function LatestGame({ s, tl, demo }: { s: NonNullable<Overview["latest_sample"]>; tl: Timeline; demo: boolean }) {
-  const open = () =>
-    replay.set({
-      game: s.game,
-      record: s.record,
-      eyebrow: `第 ${s.milestone} 轮里程碑评测`,
-      title: s.run_title,
-      demo,
-    });
+function LatestGame({ s, tl, arm, demo }: { s: NonNullable<Overview["latest_sample"]>; tl: Timeline; arm: string; demo: boolean }) {
+  const item = { game: s.game, record: s.record, arm, milestone: s.milestone, at: s.completed_at, demo };
+  const open = () => replay.set(item);
   return (
     <figure className="plate">
       <button type="button" className="plate-btn" aria-label="回放这盘棋" onClick={open}>
@@ -33,12 +27,9 @@ function LatestGame({ s, tl, demo }: { s: NonNullable<Overview["latest_sample"]>
       </button>
       <figcaption>
         <span>
-          {demo && <DemoChip />}最近一盘评测样局 · {s.run_title}，第 {s.milestone} 轮
+          {demo && <DemoChip />}最近一盘{tl.spec.name}评测
         </span>
-        <span>
-          天元执{sideName(s.game, s.record.tengen_color !== "white")}，对 {opponentName(s.record.opponent)}，
-          {tl.labels.length} 手，天元{resultText(s.record)}
-        </span>
+        <GameSummary item={item} moves={tl.total} />
         <button type="button" className="link" onClick={open}>
           逐手回放
         </button>
@@ -52,11 +43,12 @@ const COUNT = ["零", "一", "两", "三", "四", "五", "六", "七", "八", "�
 function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
   const s = ov.summary;
   const sample = ov.latest_sample;
-  const tl = sample && buildTimeline(sample.game, sample.record);
+  const sampleRun = sample && ov.runs.find((r) => r.id === sample.run_id && r.status !== "archived");
+  const tl = sample && sampleRun && buildTimeline(sample.game, sample.record);
   const [l1, l2] = !s.total_runs
     ? ["训练还没开始"]
     : s.active_runs
-      ? [COUNT[s.active_runs] ? `${COUNT[s.active_runs]}条训练线，` : `${s.active_runs} 条训练线，`, "正在从零学棋。"]
+      ? [`${COUNT[s.active_runs] ?? s.active_runs}条训练线，`, "正在从零学棋。"]
       : ["当前没有运行中的训练线，", "历史记录完整保留。"];
   const [evals, unit] = cn(s.total_evals);
   const { estimated, gpu_hour_rate: rate, currency, basis } = s.cost;
@@ -109,7 +101,7 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
           )}
         </dl>
       </div>
-      {sample && tl && <LatestGame s={sample} tl={tl} demo={demo} />}
+      {sample && sampleRun && tl && <LatestGame s={sample} tl={tl} arm={sampleRun.arm} demo={demo} />}
       {!s.total_runs && <i className="stone" aria-hidden="true" />}
     </div>
   );
@@ -122,12 +114,15 @@ function Ticker({ ov }: { ov: Overview }) {
     (r) => [r, ROLE[r], live.filter((n) => n.status === "online" && n.current_role === r).length] as const,
   );
   const idle = live.filter((n) => !n.current_role || n.status === "idle").length;
+  const actors = live.filter((n) => n.status === "online" && n.current_role === "actor");
+  const measured = actors.filter((n) => n.actor_sps !== null).length;
   return (
     <dl className="ticker">
       <div className="tk">
-        <dt>当前速度</dt>
+        <dt>当前自对弈速度</dt>
         <dd className="num">
-          <b>{int(s.live_sps)}</b> 次评估/秒
+          {actors.length && !measured ? "等待实测" : <><b>{int(s.live_sps)}</b>次评估/秒</>}
+          {measured > 0 && measured < actors.length && <small>（{measured}/{actors.length}台已实测）</small>}
         </dd>
       </div>
       <div className="tk tk-nodes">
@@ -157,7 +152,7 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
     <div className="run-strength">
       <p className="run-vs">历代权重</p>
       <p className="run-win num"><b>{int(Math.round(current.elo))}</b><span>天梯分</span></p>
-      <p className="run-elo num">{current.pm ? `± ${int(Math.round(current.pm))}　` : ""}第 {int(current.milestone)} 轮</p>
+      <p className="run-elo num">{current.pm ? `± ${int(Math.round(current.pm))}　` : ""}第{int(current.milestone)}轮</p>
     </div>
   );
   const p = summary.strongest || summary.latest;
@@ -183,12 +178,11 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
 }
 
 function RunEntry({ run, summary, history }: { run: RatedRun; summary: StrengthSummary; history: CheckpointHistory | null }) {
+  const game = gameSpec(run.game)?.name ?? run.game;
   return (
     <article className="run">
       <div className="run-id">
-        <p className="run-game">
-          {gameSpec(run.game)?.name ?? run.game}
-        </p>
+        {!run.title.includes(game.replace(/^中国/, "")) && <p className="run-game">{game}</p>}
         <h3>
           <Link to="/runs/$id" params={{ id: run.id }}>
             {run.title}

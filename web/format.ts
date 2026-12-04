@@ -1,7 +1,7 @@
 // 纯格式化：数量级、时间、金额和固定标签。
 import type { ClusterNode, CostCurrency, NoticeKind, RegistrationMode, WorkerRole } from "./types";
 
-/** 中文数量级：1.84 亿 / 32.8 万 / 9,120。返回 [数字, 单位]。 */
+/** 中文数量级：1.84亿 / 32.8万 / 9,120。返回 [数字, 单位]。 */
 export function cn(n: number | null | undefined): [string, string] {
   const v = Number(n || 0);
   const a = Math.abs(v);
@@ -11,7 +11,7 @@ export function cn(n: number | null | undefined): [string, string] {
   if (a >= 1e5) return [trim(v / 1e4), "万"];
   return [Math.round(v).toLocaleString("en-US"), ""];
 }
-export const cnText = (n: number | null | undefined) => cn(n).filter(Boolean).join(" ");
+export const cnText = (n: number | null | undefined) => cn(n).join("");
 export const int = (n: number | null | undefined) => Math.round(Number(n || 0)).toLocaleString("en-US");
 export const pct = (p: number, d = 1) => `${(100 * p).toFixed(d)}%`;
 export const nodeHardware = (node: Pick<ClusterNode, "gpu_name" | "actor_backend">) =>
@@ -44,13 +44,17 @@ export const stampText = (t: string) => shifted(t, 8).slice(5, 16).replace("T", 
 export const utcText = (t: string) => `${new Date(t).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 export const timeOf = (t: string) => shifted(t, 8).slice(11, 16);
 export const dayOf = (t: string) => shifted(t, 8).slice(0, 10);
+export const gameStampText = (t: string) => {
+  const stamp = stampText(t);
+  return `${Number(stamp.slice(0, 2))}月${Number(stamp.slice(3, 5))}日 ${stamp.slice(6)}`;
+};
 
 export function agoText(t: string, now = Date.now()) {
   const s = Math.max(0, (now - new Date(t).getTime()) / 1000);
-  if (s < 60) return `${Math.floor(s)} 秒前`;
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
+  if (s < 60) return `${Math.floor(s)}秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)}分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)}小时前`;
+  return `${Math.floor(s / 86400)}天前`;
 }
 
 export const STATUS: Record<string, [string, string]> = {
@@ -69,7 +73,7 @@ export const STATUS: Record<string, [string, string]> = {
   archived: ["已归档", "mute"],
   offline: ["离线", "mute"],
   leased: ["进行中", "ok"],
-  consumed: ["已吸收", "ink"],
+  consumed: ["已用于学习", "ink"],
   quarantined: ["已隔离", "bad"],
   rejected: ["已拒绝", "bad"],
   suspended: ["已停用", "bad"],
@@ -90,7 +94,7 @@ export const NOTICE: Record<NoticeKind, string> = {
 };
 /** 总轮数为 0 表示一直训，没有终点。 */
 export const roundText = (r: { current_round: number; target_rounds: number }) =>
-  r.target_rounds > 0 ? `第 ${r.current_round} / ${r.target_rounds} 轮` : `第 ${r.current_round} 轮`;
+  r.target_rounds > 0 ? `第${r.current_round}/${r.target_rounds}轮` : `第${r.current_round}轮`;
 
 export const REG_MODE: Record<RegistrationMode, [string, string]> = {
   approval: ["审批制", "注册后需管理员审批"],

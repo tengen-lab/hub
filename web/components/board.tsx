@@ -37,12 +37,17 @@ const Label = ({
 );
 const seq = (n: number) => Array.from({ length: n }, (_, i) => i);
 
-export const Board = memo(function Board(props: Props) {
-  const { spec, coords = true, label } = props;
+export function boardSize(spec: GameSpec, coords: boolean) {
   const cellBased = spec.kind === "othello";
   const pad = coords ? 44 : 30;
   const w = (cellBased ? spec.cols : spec.cols - 1) * C + pad * 2;
   const h = (cellBased ? spec.rows : spec.rows - 1) * C + pad * 2;
+  return { pad, w, h };
+}
+
+export const Board = memo(function Board(props: Props) {
+  const { spec, coords = true, label } = props;
+  const { pad, w, h } = boardSize(spec, coords);
   const Inner = spec.kind === "xiangqi" ? Xiangqi : Stones;
   return (
     <svg className={`board board-${spec.kind}`} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={label}>

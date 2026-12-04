@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
-import { Section, Stamp, Table } from "../ui";
+import { numeric, Section, Stamp, Table } from "../ui";
 
 interface FileRow {
   id: string;
@@ -168,12 +168,12 @@ export function StoragePanel() {
               >
                 清理可删的旧权重
               </button>
-              <Table head={["轮次", "文件", "大小", "日期", "状态", "清理"]}>
+              <Table head={[numeric("轮次"), "文件", numeric("大小"), "日期", "状态", "清理"]}>
                 {r.files.map((f) => (
                   <tr key={f.id}>
-                    <td>{f.round}</td>
+                    <td className="num r">{f.round}</td>
                     <td>{names[f.kind]}</td>
-                    <td>{bytes(f.stored_bytes ?? f.size_bytes)}</td>
+                    <td className="num r">{bytes(f.stored_bytes ?? f.size_bytes)}</td>
                     <td>
                       <Stamp t={f.created_at} />
                     </td>

@@ -35,7 +35,7 @@ export function NoticeList({
                   {n.run_title}
                 </Link>
               )}
-              {n.round !== null && <span>第 {n.round} 轮</span>}
+              {n.round !== null && <span>第{n.round}轮</span>}
             </span>
           </li>
         ))}

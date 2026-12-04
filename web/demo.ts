@@ -234,7 +234,7 @@ export function demoData(): DemoData {
         kind: n.kind,
         round: n.round,
         body: n.body,
-        author_name: "示例管理员",
+        author_name: n.kind === "restart" || n.kind === "preemption" ? null : "示例管理员",
         occurred_at: iso(hourAt(n.round)),
         created_at: iso(hourAt(n.round)),
       }))
@@ -259,6 +259,14 @@ export function demoData(): DemoData {
         node_name: ["spin-a100-01", "lab-2080ti-a", "wsl-4090"][i % 3],
       })),
       active_leases: live ? c.leases : [],
+      ...(live ? { supply: {
+        pending_rows: 7210,
+        in_flight_rows: 33120,
+        limit_rows: 110000,
+        needed_rows: 16384,
+        round_seconds: c.wall,
+        shard_seconds: 86,
+      } } : {}),
       usage: {
         lease_seconds: gpuSec,
         breakdown: [
@@ -588,7 +596,7 @@ export function demoData(): DemoData {
       title: "4 路黑白棋最小验证",
       game: "othello4",
       arm: "mini",
-      status: "completed",
+      status: "archived",
       priority: 1,
       round: 2,
       target: 2,
@@ -620,9 +628,10 @@ export function demoData(): DemoData {
         },
       ],
       samples: { 2: ["ot4"] },
+      notices: [{ kind: "note", round: 2, body: "这条流程验证线已归档。" }],
       leases: [],
     }),
-  ];
+  ].filter((r) => r.status !== "archived");
 
   const node = (
     id: number,
@@ -648,6 +657,8 @@ export function demoData(): DemoData {
     current_run_id: run,
     current_role: role,
     last_sps: sps,
+    actor_sps: st === "online" && role === "actor" && sps > 0 ? sps : null,
+    learner_round_seconds: st === "online" && role === "learner" ? 84 : null,
     evals_contributed: evals,
     games_contributed: games,
     last_seen_at: iso(seenH),
@@ -760,7 +771,7 @@ export function demoData(): DemoData {
       online_nodes: online.length,
       total_nodes: nodes.length,
       approved_contributors: leaderboard.length,
-      live_sps: online.reduce((a, n) => a + n.last_sps, 0),
+      live_sps: nodes.reduce((a, n) => a + (n.actor_sps ?? 0), 0),
       total_evals: runs.reduce((a, r) => a + r.total_evals, 0),
       total_games: runs.reduce((a, r) => a + r.total_games, 0),
       registration_mode: "invite",
@@ -781,6 +792,7 @@ export function demoData(): DemoData {
     games: [],
     notices: runs
       .flatMap((r) => details[r.id].notices)
+      .filter((n) => n.author_name || !["restart", "preemption"].includes(n.kind))
       .sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1)),
     latest_sample: {
       run_id: "demo-go9",

@@ -1,4 +1,4 @@
-import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useRef, useState } from "react";
+import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useLayoutEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { agoText, stampText, STATUS, utcText } from "./format";
 import { toast, useNow } from "./store";
@@ -80,6 +80,8 @@ export function Seg<T extends string>({
   );
 }
 
+export const numeric = (text: string) => ({ text, right: true }) as const;
+
 export const Table = ({
   head,
   className = "",
@@ -88,26 +90,46 @@ export const Table = ({
   head: (string | { text: string; right: true })[];
   className?: string;
   children: ReactNode;
-}) => (
-  <div className="scroll">
-    <table className={`ledger ${className}`}>
-      <thead>
-        <tr>
-          {head.map((h, i) =>
-            typeof h === "string" ? (
-              <th key={i}>{h}</th>
-            ) : (
-              <th key={i} className="r">
-                {h.text}
-              </th>
-            ),
-          )}
-        </tr>
-      </thead>
-      <tbody>{children}</tbody>
-    </table>
-  </div>
-);
+}) => {
+  const scroller = useRef<HTMLDivElement>(null);
+  const [wide, setWide] = useState(false);
+  useLayoutEffect(() => {
+    const el = scroller.current!;
+    const measure = () => setWide(el.scrollWidth > el.clientWidth);
+    const observer = new ResizeObserver(measure);
+    measure();
+    observer.observe(el);
+    observer.observe(el.firstElementChild!);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className="table-wrap">
+      {wide && <p className="scroll-hint">左右滑动查看全部列 ↔</p>}
+      <div
+        ref={scroller}
+        className={wide ? "scroll is-wide" : "scroll"}
+        tabIndex={wide ? 0 : undefined}
+        role={wide ? "region" : undefined}
+        aria-label={wide ? "可横向滚动的表格" : undefined}
+      >
+        <table className={`ledger ${className}`}>
+          <thead>
+            <tr>
+              {head.map((h, i) =>
+                typeof h === "string" ? (
+                  <th key={i} scope="col">{h}</th>
+                ) : (
+                  <th key={i} scope="col" className="r">{h.text}</th>
+                ),
+              )}
+            </tr>
+          </thead>
+          <tbody>{children}</tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
 
 export const Facts = ({ items }: { items: [string, ReactNode][] }) => (
   <dl className="facts">
