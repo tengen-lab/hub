@@ -13,7 +13,8 @@ const ladderSide = (us: "first" | "second") => {
       ${us === "first" ? "1 AS first, l.first_score" : "0 AS first, 1-l.first_score"} AS score, l.ending, l.opening, 'standard' AS rule,
       l.moves_json AS moves, l.played_at AS at
     FROM ladder_players us JOIN ladder_games l ON l.${us}=us.id JOIN ladder_players them ON them.id=l.${them}
-    WHERE us.game=?1 AND us.run_id IS NOT NULL AND them.run_id IS NULL`;
+      JOIN training_runs r ON r.id=us.run_id AND r.status<>'archived'
+    WHERE us.game=?1 AND them.run_id IS NULL`;
 };
 const samples = (internal: boolean) => `SELECT g.value->>'$.game_id' AS id, e.run_id, e.milestone,
     CASE instr(g.value->>'$.opponent',' (') WHEN 0 THEN g.value->>'$.opponent' ELSE substr(g.value->>'$.opponent',1,instr(g.value->>'$.opponent',' (')-1) END AS opponent,

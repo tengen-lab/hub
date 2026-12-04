@@ -24,8 +24,9 @@ export async function getPublicLadder(env: Env, game: string): Promise<PublicLad
   const [pool, players, pairs] = await Promise.all([
     env.DB.prepare("SELECT conditions_json, updated_at FROM ladder_pools WHERE game=?").bind(game)
       .first<{ conditions_json: string; updated_at: string }>(),
+    // 归档的训练线退出天梯，棋谱仍留在库里。
     env.DB.prepare(`SELECT id, engine, name, version, search_limit, run_id, milestone, details_json, created_at
-      FROM ladder_players WHERE game=?`).bind(game).all<Omit<LadderPlayer, "details"> & { details_json: string }>(),
+      FROM ladder_players WHERE game=? AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM training_runs WHERE status='archived'))`).bind(game).all<Omit<LadderPlayer, "details"> & { details_json: string }>(),
     env.DB.prepare("SELECT first, second, wins, draws, losses, first_ms, second_ms FROM ladder_pairs WHERE game=?")
       .bind(game).all<LadderPair>(),
   ]);
@@ -48,8 +49,9 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
   return results.map(({ moves_json, ...g }) => ({ ...g, moves: JSON.parse(moves_json) }));
 }
 
-/** 每条在练的线最近一个评测完成、文件还在的权重，供天梯机下载参赛。 */
+/** 每条在练的线最近一个评测完成、文件还在的权重，供天梯机下载参赛；archived 是已归档、不再安排对局的线。 */
 export async function ladderCheckpoints(env: Env, origin: string, game: string) {
+  const archived = await env.DB.prepare("SELECT id FROM training_runs WHERE game=? AND status='archived'").bind(game).all<{ id: string }>();
   const { results } = await env.DB.prepare(
     `SELECT r.id AS run_id, COALESCE(NULLIF(substr(trim(r.title),1,80),''),r.arm) AS title, r.arm, r.seed, e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256
      FROM training_runs r JOIN eval_results e ON e.id=(
@@ -58,9 +60,12 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string) 
        ORDER BY x.milestone DESC LIMIT 1)
      WHERE r.game=? AND r.status='active'`,
   ).bind(game).all<{ run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string }>();
-  return Promise.all(results.map(async ({ checkpoint_key, ...c }) => ({
-    ...c, download: await issueBlobDownloadUrl(env, origin, checkpoint_key),
-  })));
+  return {
+    archived: archived.results.map((r) => r.id),
+    checkpoints: await Promise.all(results.map(async ({ checkpoint_key, ...c }) => ({
+      ...c, download: await issueBlobDownloadUrl(env, origin, checkpoint_key),
+    }))),
+  };
 }
 
 /** 重复上传同一盘不会重复计数，天梯机断线后可以整批重传。任何一项不合格，整批都不写。 */

@@ -400,7 +400,7 @@ app.use("/api/v1/ladder-runner/*", workerOnly, async (c, next) => {
 });
 
 app.get("/api/v1/ladder-runner/checkpoints/:game", async (c) =>
-  c.json({ checkpoints: await ladderCheckpoints(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.req.param("game")) }),
+  c.json(await ladderCheckpoints(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.req.param("game"))),
 );
 
 app.post("/api/v1/ladder-runner/results", async (c) => saveLadderResults(c.env, (await readJson(c.req.raw)) ?? {}));

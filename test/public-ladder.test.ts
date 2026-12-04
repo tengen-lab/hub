@@ -140,3 +140,19 @@ it("lists our games against other engines, filtered in the path and scored from 
   for (const path of ["other/all/all/1", "rivals/won/all/1", "rivals/all/all/0", "rivals/all/all/x"])
     expect((await ctx.request(`/api/v1/ladder/library/xiangqi/${path}`)).status).toBe(400);
 });
+
+it("takes an archived run off the ladder and out of the library but keeps its games", async () => {
+  const { ctx, post, read, key } = await setup();
+  const db = ctx.env.DB;
+  await db.prepare(`INSERT INTO training_runs (id, title, game, arm, status, created_at, updated_at)
+    VALUES ('old','Old','xiangqi','XQ_b4c384','archived','2026-12-04','2026-12-04'), ('live','Live','xiangqi','XQ_b6c512','active','2026-12-04','2026-12-04')`).run();
+  const of = (run: string) => player(`${run}:r16@e64`, { engine: run, run_id: run, milestone: 16, search_limit: "evals 64" });
+  await post({ game: "xiangqi", conditions, players: [of("old"), of("live"), player("a@n10")], games: [
+    game("old:r16@e64", "a@n10", 0, 1), game("a@n10", "live:r16@e64", 0, 1),
+  ] });
+  expect((await (await read()).json<any>()).players.map((p: any) => p.id).sort()).toEqual(["a@n10", "live:r16@e64"]);
+  const library = await (await ctx.request("/api/v1/ladder/library/xiangqi/rivals/all/all/1")).json<any>();
+  expect(library.games.map((g: any) => g.run_id)).toEqual(["live"]);
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(2);
+  expect((await (await ctx.request("/api/v1/ladder-runner/checkpoints/xiangqi", { key })).json<any>()).archived).toEqual(["old"]);
+});
