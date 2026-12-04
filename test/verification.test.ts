@@ -383,6 +383,11 @@ describe("evaluation verification", () => {
       .bind(JSON.stringify({ roles: ["learner"], games: ["xiangqi"], driver: "rust_rollout" }), incompatible.nodeId).run();
     const offline = await node("offline-verifier", ["learner"], [], undefined, true, true);
     await db.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01' WHERE id=?").bind(offline.nodeId).run();
+    const excluding = await node("excluding-verifier", ["learner"], [], undefined, true, true);
+    const excluded = await ctx.request("/api/v1/tasks/lease", { key: excluding.key, body: {
+      node_id: excluding.nodeId, roles: ["learner"], games: [], live_sessions: [], exclude_runs: [run.id],
+    } });
+    expect(await excluded.json()).toMatchObject({ lease: null });
     expect(await lease(ctx, evaluator, "evaluator")).toBeNull();
     const fallbackEvaluator = await node("pairs-with-pikafish", ["evaluator"], ["pikafish"], undefined, true, true);
     const fallback = (await lease(ctx, fallbackEvaluator, "evaluator"))!;
@@ -432,6 +437,22 @@ describe("evaluation verification", () => {
       matches: internal_rows.map(row => ({ kind: "internal", games: row.games, opponent_milestone: row.opponent_milestone })),
     });
     expect((await overview(ctx)).latest_sample).toMatchObject({ milestone: 13, record: games[0] });
+  });
+
+  it("verifies without yielding to a learner holding another run's session", async () => {
+    const { ctx, run, admin, learner, node } = await setup({ milestone_interval: 1 });
+    await learnRound(ctx, learner);
+    const created = await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: {
+      game: "go9", arm: "b3c128", milestone_interval: 2,
+    } });
+    const otherRun = (await created.json() as { run: { id: string } }).run.id;
+    const other = await node("other-learner", ["learner"]);
+    expect((await learnRound(ctx, other)).payload.run.id).toBe(otherRun);
+    const evaluator = await node("engine", ["evaluator"], ["katago"]);
+    await submitReport(ctx, evaluator, JSON.stringify(report()));
+
+    const v = await lease(ctx, learner, "learner");
+    expect(v?.payload).toMatchObject({ kind: "verify_eval", run: { id: run.id }, milestone: 1 });
   });
 
   it("verifies a finished evaluation before the next round even when games are ready to learn", async () => {

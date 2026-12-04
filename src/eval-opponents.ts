@@ -3,7 +3,8 @@ import { fit, sigmoid } from "./bradley-terry";
 const MAX_PAIRS = 50;
 
 /** Reserve one paired opening per opponent, then apportion the rest by largest remainder. */
-export function allocatePairs(weights: number[], budget: number): number[] {
+export function allocatePairs(weights: number[], game: string): number[] {
+  const budget = game === "gomoku15_multirule" ? 26 : 80;
   const pairs = weights.map(() => 1);
   let remaining = Math.min(budget, MAX_PAIRS * weights.length) - weights.length;
   let eligible = weights.map((_, i) => i);
@@ -33,7 +34,6 @@ export type InternalResult = { milestone: number; opponent: number; games: numbe
 
 export function milestonePairCounts(milestones: number[], history: InternalResult[], game: string): number[] {
   if (!milestones.length) return [];
-  if (milestones.length === 1) return [MAX_PAIRS];
   const rounds = [...new Set(history.flatMap(m => [m.milestone, m.opponent]))].sort((a, b) => b - a);
   const parent = new Map(rounds.map(round => [round, round]));
   const root = (round: number) => {
@@ -82,5 +82,5 @@ export function milestonePairCounts(milestones: number[], history: InternalResul
     const diff = estimates[0] - score;
     return sigmoid(diff) * sigmoid(-diff);
   });
-  return allocatePairs(weights, game === "gomoku15_multirule" ? 26 : 80);
+  return allocatePairs(weights, game);
 }

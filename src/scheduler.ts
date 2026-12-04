@@ -298,7 +298,8 @@ export async function leaseNextTask(
       .bind(nowIso, busy.own, node.id, previous).run();
     activeCount -= reclaimed.meta.changes;
   }
-  const requestInfo = JSON.stringify({ roles: body.roles, games: body.games, run_id: body.run_id ?? null, driver: body.driver ?? "pytorch" });
+  const requestInfo = JSON.stringify({ roles: body.roles, games: body.games, run_id: body.run_id ?? null,
+    driver: body.driver ?? "pytorch", exclude_runs: body.exclude_runs });
   const seenBefore = new Date(now.getTime()-SEEN_INTERVAL_SEC*1000).toISOString();
   await env.DB.prepare(
       `UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE session_node=?1 AND NOT EXISTS
@@ -431,7 +432,7 @@ export async function leaseNextTask(
       if (!wantedRoles.has(verify ? "learner" : "evaluator")) continue;
       const engine = smoke ? null : GAME_CATALOG.find(g => g.game_id === run.game)?.external_engine ?? null;
       const canPlayExternal = !engine || (Array.isArray(engines) && engines.includes(engine));
-      const hasOtherVerifier = (needsInternal: boolean, needsPairs: boolean) => env.DB.prepare(
+      const hasOtherVerifier = (needsInternal: boolean, needsPairs: boolean, sessionFree = false) => env.DB.prepare(
         `SELECT 1 FROM node_presence n JOIN user_profiles p ON p.user_id=n.user_id,service_settings s
          WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
          AND (NOT ?6 OR json_type(n.capabilities_json,'$.internal_eval')='true')
@@ -439,9 +440,11 @@ export async function leaseNextTask(
          AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
          AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
          AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
+         AND (?8=0 OR NOT EXISTS (SELECT 1 FROM training_runs WHERE session_node=n.id))
          AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
+           ?4 NOT IN (SELECT value FROM json_each(n.dispatch_json,'$.exclude_runs')) AND
            (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
-      ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(needsInternal), Number(needsPairs)).first();
+      ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(needsInternal), Number(needsPairs), Number(sessionFree)).first();
       const canAssignPairs = !verify && Boolean(engine) && run.arm !== SMOKE_ARM &&
         ((opponentPairs && wantedRoles.has("learner")) || Boolean(await hasOtherVerifier(true, true)));
       const internalOnly = `(?12 AND e.attempt=1 AND EXISTS (
@@ -485,7 +488,7 @@ export async function leaseNextTask(
       if (!e) continue;
       const assigned = JSON.parse(e.opponents_json) as EvalOpponent[];
       const assignedPairs = assigned.some(o => o.pairs !== undefined);
-      if (verify && holding && await hasOtherVerifier(assigned.length > 0, assignedPairs)) continue;
+      if (verify && holding && await hasOtherVerifier(assigned.length > 0, assignedPairs, true)) continue;
 
       type OpponentFile = EvalOpponent & { size_bytes: number };
       let opponents: OpponentFile[] = [];

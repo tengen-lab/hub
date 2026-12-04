@@ -9,14 +9,14 @@ describe("milestone opening pairs", () => {
     expect(milestonePairCounts(milestones, [], "gomoku15_multirule")).toEqual(counts);
     expect(milestonePairCounts(milestones, [], "gomoku15_multirule")).toEqual(counts);
     expect(milestonePairCounts([1], [], "xiangqi")).toEqual([50]);
-    expect(milestonePairCounts([1], [], "gomoku15_multirule")).toEqual([50]);
+    expect(milestonePairCounts([1], [], "gomoku15_multirule")).toEqual([26]);
     expect(milestonePairCounts([], [], "xiangqi")).toEqual([]);
   });
 
   it("reserves a pair per opponent and redistributes any quota above 50", () => {
-    expect(allocatePairs([1, 0.001, 0], 80)).toEqual([50, 29, 1]);
-    expect(allocatePairs([1, 0], 80)).toEqual([50, 30]);
-    expect(allocatePairs([1, 1, 0], 80)).toEqual([40, 39, 1]);
+    expect(allocatePairs([1, 0.001, 0], "go9")).toEqual([50, 29, 1]);
+    expect(allocatePairs([1, 0], "go9")).toEqual([50, 30]);
+    expect(allocatePairs([1, 1, 0], "go9")).toEqual([40, 39, 1]);
   });
 
   it("favors an even match and estimates unmeasured opponents from adjacent generations", () => {

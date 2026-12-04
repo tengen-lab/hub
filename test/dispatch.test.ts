@@ -33,7 +33,7 @@ it("skips excluded runs for this poll only after an unsupported network failure"
   const node = await ctx.env.DB.prepare("SELECT verification_reason,self_check_failure,dispatch_json FROM worker_nodes WHERE id=?")
     .bind(learner.nodeId).first<{verification_reason:string|null; self_check_failure:string|null; dispatch_json:string}>();
   expect(node).toMatchObject({ verification_reason: null, self_check_failure: null });
-  expect(JSON.parse(node!.dispatch_json)).not.toHaveProperty("exclude_runs");
+  expect(JSON.parse(node!.dispatch_json).exclude_runs).toEqual([run.id, other]);
   expect((await take(ctx, learner, ["learner"])).lease.run_id).toBe(run.id);
 });
 

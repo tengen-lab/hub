@@ -50,11 +50,13 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   const idle=await m.measure("idle",()=>lease(ctx,learner,"learner"));
   expect(idle.written).toBe(0);
   expect(idle.read).toBeLessThanOrEqual(26);
-  const excluded = await m.measure("idle with excluded run", () => ctx.request("/api/v1/tasks/lease", {
+  const excludeRun = () => ctx.request("/api/v1/tasks/lease", {
     key: learner.key, body: {node_id: learner.nodeId, roles:["learner"], games:[], live_sessions:learner.sessions, exclude_runs:[run.id]},
-  }));
+  });
+  const excluded = await m.measure("idle with changed exclusions", excludeRun);
   expect(await excluded.result.json()).toMatchObject({lease:null, reason:"waiting_for_work"});
-  expect(excluded.written).toBe(0);
+  expect(excluded.written).toBe(1);
+  expect((await m.measure("idle with unchanged exclusions", excludeRun)).written).toBe(0);
   await raw.prepare("UPDATE worker_nodes SET last_seen_at='2000-01-01' WHERE id=?").bind(learner.nodeId).run();
   const touch=await m.measure("idle contact",()=>lease(ctx,learner,"learner"));expect(touch.written).toBe(1);
   expect(touch.read).toBeLessThanOrEqual(26);
