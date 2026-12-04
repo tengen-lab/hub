@@ -48,7 +48,8 @@ export function machineLanes(d: RunDetail, now: number): Lane[] {
   const seen = [...d.metrics.flatMap((m) => m.telemetry?.machines ?? []), ...(d.evaluation_machines ?? [])];
   for (const lane of lanes.values()) {
     const live = d.active_leases.find((l) => l.node_id === lane.id);
-    lane.rate = (lane.role === "actor" && live?.last_sps) || (seen.findLast((n) => n.node_id === lane.id && n.role === lane.role && n.rate !== null)?.rate ?? null);
+    const ran = live ? (Date.parse(live.heartbeat_at) - Date.parse(live.leased_at)) / 1000 : 0;
+    lane.rate = (lane.role === "actor" && live?.last_sps) || (lane.role === "evaluator" && live && ran > 0 && live.last_games_done / ran) || (seen.findLast((n) => n.node_id === lane.id && n.role === lane.role && n.rate !== null)?.rate ?? null);
     lane.tasks.sort((a, b) => a.from - b.from);
     let busy = 0;
     let end = lane.tasks[0].from;

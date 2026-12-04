@@ -19,9 +19,9 @@ it("gives every machine one lane with its gaps, failed work and the task still r
       task("fast", "actor", 10, 6),
       task("gpu", "learner", 40, 4, { task_kind: "verify_eval", milestone: 928 }),
     ],
-    active_leases: [lease("fast", "actor", 4, { last_sps: 900 }), lease("slow", "actor", 5, { last_sps: 100 }), lease("gpu", "learner", 4), lease("judge", "evaluator", 2, { milestone: 944 })],
+    active_leases: [lease("fast", "actor", 4, { last_sps: 900 }), lease("slow", "actor", 5, { last_sps: 100 }), lease("gpu", "learner", 4), lease("judge", "evaluator", 2, { milestone: 944, last_games_done: 30, heartbeat_at: at(1) })],
   }, now);
-  expect(lanes.map((l) => [l.name, l.rate, Math.round(l.busy * 100)])).toEqual([["gpu", null, 100], ["fast", 900, 80], ["slow", 100, 100], ["judge", null, 100]]);
+  expect(lanes.map((l) => [l.name, l.rate, Math.round(l.busy * 100)])).toEqual([["gpu", null, 100], ["fast", 900, 80], ["slow", 100, 100], ["judge", 0.5, 100]]);
   // 窗口开始前就在做的任务从窗口左边画起
   expect(lanes[0].tasks[0]).toMatchObject({ kind: "eval", text: "复核第928轮", from: now - WINDOW_MS, open: false });
   expect(lanes[2].tasks.map((t) => [t.wasted, t.open])).toEqual([[false, false], [true, false], [false, true]]);
