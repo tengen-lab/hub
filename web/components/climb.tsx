@@ -2,7 +2,7 @@
 import { type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { dayOf, int, pct } from "../format";
 import type { AnchorEntry, LadderEntry, NetEntry } from "../ladder";
-import { budgetText } from "../strength";
+import { Measure } from "../ui";
 import { niceTicks, tickCn } from "./chart";
 
 export type ClimbAxis = "evals" | "date";
@@ -212,7 +212,9 @@ export function Climb({
               <path className="rung-leader" d={`M${g.pad.l + 8} ${g.Y(a.elo)}h5L${g.pad.l + 23} ${g.rungY[i] + 3}`} />
               <text x={g.pad.l + 26} y={g.rungY[i]}>
                 {a.name}
-                <tspan className="rung-sub" dx="8">{budgetText(a.budget)}</tspan>
+                {a.budget ? <tspan className="rung-sub" dx="8">
+                  每步{int(a.budget)}<tspan dx="0.15em">节点</tspan>
+                </tspan> : null}
               </text>
             </g>
           ))}
@@ -241,7 +243,7 @@ export function Climb({
                 <div className="c-tip-row" key={a.id}>
                   <b className="num">{pct(r.score, 0)}</b>
                   <span>
-                    对 {a.name} {a.budget && int(a.budget)}
+                    对 {a.name} {a.budget ? <Measure value={int(a.budget)} unit="节点" /> : null}
                   </span>
                 </div>
               )

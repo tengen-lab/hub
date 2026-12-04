@@ -7,11 +7,13 @@ import { int, pct } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, ladderPools, type LadderEntry, type LadderPool } from "../ladder";
 import { budgetText, ruleShort } from "../strength";
-import { DemoChip, Seg } from "../ui";
+import { DemoChip, Measure, Seg } from "../ui";
 
 const signed = (v: number) => (v < -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const nameOf = (e: LadderEntry) => (e.kind === "anchor" ? e.name : e.run.title);
-const subOf = (e: LadderEntry) => (e.kind === "anchor" ? budgetText(e.budget) : `第${e.milestone}轮`);
+const subOf = (e: LadderEntry) => e.kind === "anchor"
+  ? <span className="unit-text">{budgetText(e.budget)}</span>
+  : `第${e.milestone}轮`;
 
 function Row({
   e,
@@ -109,7 +111,7 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
           <Seg
             label="天元每步"
             value={String(active)}
-            options={budgets.map((b) => [String(b), `${int(b)}次评估`] as const)}
+            options={budgets.map((b) => [String(b), <Measure value={int(b)} unit="次评估" />] as const)}
             onChange={setBudget}
           />
         )}
@@ -141,8 +143,8 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
             ))}
           </ol>
           <p className="lad-base">
-            {base && `0 分 = ${nameOf(base)} ${subOf(base)}`}
-            {unlinked > 0 && ` · 另有 ${unlinked} 个权重没有共同对手，未列入`} · <Link to="/guide">怎么算的</Link>
+            {base && <><Measure value="0" unit="分" /> = {nameOf(base)} {subOf(base)}</>}
+            {unlinked > 0 && <> · 另有<Measure value={unlinked} unit="个权重" />没有共同对手，未列入</>} · <Link to="/guide">怎么算的</Link>
           </p>
         </div>
       </div>

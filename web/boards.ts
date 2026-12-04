@@ -55,16 +55,16 @@ export function gameSpec(gameId: string): GameSpec | null {
 }
 
 const RULE_LABELS: Record<string, string> = {
-  freestyle: "Freestyle · 无禁手，长连也算胜",
-  standard: "Standard · 恰好五连才算胜",
-  renju: "Renju · 黑棋有禁手",
-  tromp_taylor: "Tromp–Taylor · 数子",
+  freestyle: "无禁手",
+  standard: "标准",
+  renju: "连珠禁手",
+  tromp_taylor: "数子",
 };
 
 export function ruleLabel(gameId: string, rule: string) {
   const spec = gameSpec(gameId);
   if (spec?.kind === "gomoku" || rule === "tromp_taylor") return RULE_LABELS[rule] || String(rule || "");
-  return rule === "standard" ? "标准规则" : String(rule || "");
+  return rule === "standard" ? "标准" : String(rule || "");
 }
 
 /** 先手在协议里写作 black；象棋的先手是红方。 */

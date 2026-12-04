@@ -1,6 +1,6 @@
 import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useLayoutEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { agoText, stampText, STATUS, utcText } from "./format";
+import { agoText, cn, stampText, STATUS, utcText } from "./format";
 import { toast, useNow } from "./store";
 
 // ---------------------------------------------------------------- 时间
@@ -17,7 +17,7 @@ export const Stamp = ({ t }: { t: string | null | undefined }) =>
 export function Ago({ t }: { t: string | null | undefined }) {
   const now = useNow();
   return t ? (
-    <time className="num" dateTime={t} title={utcText(t)}>
+    <time className="num unit-text" dateTime={t} title={utcText(t)}>
       {agoText(t, now)}
     </time>
   ) : (
@@ -26,6 +26,15 @@ export function Ago({ t }: { t: string | null | undefined }) {
 }
 
 // ---------------------------------------------------------------- 小件
+
+export function Measure({ value, unit = "" }: { value: ReactNode; unit?: string }) {
+  const [amount, scale] = typeof value === "number" ? cn(value) : [value, ""];
+  return (
+    <span className="measure">
+      {amount}{(scale || unit) && <span className="measure-unit">{scale}{unit}</span>}
+    </span>
+  );
+}
 
 export function Status({ s, label, tone }: { s: string; label?: string; tone?: string }) {
   const [text, cls] = STATUS[s] ?? [s || "—", "mute"];
@@ -65,7 +74,7 @@ export function Seg<T extends string>({
 }: {
   label: string;
   value: T;
-  options: readonly (readonly [T, string])[];
+  options: readonly (readonly [T, ReactNode])[];
   onChange(v: T): void;
 }) {
   return (

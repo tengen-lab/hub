@@ -1,15 +1,17 @@
 // 算力：节点、贡献榜。
 import { Link } from "@tanstack/react-router";
-import { cnText, hours, int, ROLE } from "../format";
+import { hours, int, ROLE } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import type { ClusterNode, Overview } from "../types";
-import { Ago, numeric, Section, Status, Table } from "../ui";
+import { Ago, Measure, numeric, Section, Status, Table } from "../ui";
 
-function speedText(node: ClusterNode) {
+function nodeSpeed(node: ClusterNode) {
   if (node.status !== "online") return "—";
-  if (node.current_role === "actor") return node.actor_sps === null ? "待实测" : `${int(node.actor_sps)}评估/秒`;
+  if (node.current_role === "actor") {
+    return node.actor_sps === null ? "待实测" : <Measure value={int(node.actor_sps)} unit="评估/秒" />;
+  }
   if (node.current_role === "learner") {
-    return node.learner_round_seconds === null ? "待实测" : `${int(node.learner_round_seconds)}秒/轮`;
+    return node.learner_round_seconds === null ? "待实测" : <Measure value={int(node.learner_round_seconds)} unit="秒/轮" />;
   }
   return "—";
 }
@@ -57,11 +59,11 @@ function NodeTable({ ov }: { ov: Overview }) {
               </Link>
             )}
           </td>
-          <td className="num r">{speedText(n)}</td>
+          <td className="num r">{nodeSpeed(n)}</td>
           <td>{n.owner_name}</td>
           <td>{n.gpu_name || "CPU"}</td>
-          <td className="num r">{n.evals_contributed ? cnText(n.evals_contributed) : "—"}</td>
-          <td className="num r">{n.games_contributed ? cnText(n.games_contributed) : "—"}</td>
+          <td className="num r">{n.evals_contributed ? <Measure value={n.evals_contributed} /> : "—"}</td>
+          <td className="num r">{n.games_contributed ? <Measure value={n.games_contributed} /> : "—"}</td>
           <td className="r">
             <Ago t={n.last_seen_at} />
           </td>
@@ -99,10 +101,10 @@ function Leaderboard({ ov }: { ov: Overview }) {
             {u.role === "admin" && <span className="quiet"> 管理员</span>}
           </td>
           <td className="rank-bar r">
-            <span className="num">{cnText(u.evals_contributed)}</span>
+            <span className="num"><Measure value={u.evals_contributed} /></span>
             <i style={{ width: `${((100 * u.evals_contributed) / max).toFixed(1)}%` }} />
           </td>
-          <td className="num r">{cnText(u.games_contributed)}</td>
+          <td className="num r"><Measure value={u.games_contributed} /></td>
           <td className="num r">{int(u.eval_matches_contributed)}</td>
           <td className="num r">{hours(u.gpu_seconds)}</td>
           <td className="num r">{u.active_nodes ?? 0}</td>

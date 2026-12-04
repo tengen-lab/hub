@@ -13,7 +13,7 @@ it("names both sides and marks the engine that won a red-side loss", () => {
   expect(gameRecord(item)).toEqual({
     sides: [
       { side: "红方", name: "XQ_b6c512 · 第640轮", won: false },
-      { side: "黑方", name: "Pikafish · 每步500节点", won: true },
+      { side: "黑方", name: "Pikafish", budget: { value: "500", unit: "节点" }, won: true },
     ],
     result: "",
     rule: "",
@@ -35,11 +35,14 @@ it("shows a draw explicitly and preserves the rule for Gomoku and Go", () => {
   expect(gomoku).toMatchObject({
     sides: [
       { side: "黑方", won: false },
-      { side: "白方", name: "Rapfi · 每步1,024节点", won: false },
+      { side: "白方", name: "Rapfi", budget: { value: "1,024", unit: "节点" }, won: false },
     ],
-    rule: "Renju · 黑棋有禁手",
+    rule: "连珠禁手",
     result: "和棋",
   });
   expect(gameRecord({ ...item, game: "go9", record: { ...record, opponent: "KataGo (visits=128)", rule: "tromp_taylor" } }))
-    .toMatchObject({ rule: "Tromp–Taylor · 数子", sides: [{ side: "黑方" }, { side: "白方", name: "KataGo · 每步128次搜索" }] });
+    .toMatchObject({
+      rule: "数子",
+      sides: [{ side: "黑方" }, { side: "白方", name: "KataGo", budget: { value: "128", unit: "次搜索" } }],
+    });
 });

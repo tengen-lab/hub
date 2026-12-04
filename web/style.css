@@ -172,6 +172,15 @@ main:focus {
 .num {
   font-variant-numeric: tabular-nums;
 }
+.measure {
+  white-space: nowrap;
+}
+.measure-unit {
+  margin-inline-start: 0.15em;
+}
+.unit-text {
+  text-autospace: ideograph-numeric;
+}
 code {
   font-family: var(--mono);
   font-size: 0.92em;
@@ -455,10 +464,9 @@ main {
   font-weight: 600;
   white-space: nowrap;
 }
-.figs small {
+.figs .measure-unit {
   font: 400 13px var(--sans);
   color: var(--ink-2);
-  margin-left: 0.16em;
 }
 .fig-main {
   grid-column: 1 / -1;
@@ -471,8 +479,9 @@ main {
   font-weight: 600;
   letter-spacing: -0.045em;
 }
-.fig-main small {
+.fig-main .measure-unit {
   font-size: 18px;
+  margin-inline-start: 4px;
 }
 .figs .fig-note {
   font-size: 12.5px;
@@ -687,6 +696,10 @@ main {
 .run-win span {
   font: 14px var(--sans);
   color: var(--ink-2);
+}
+.run-win .measure-unit,
+.tk .measure-unit {
+  margin-inline-start: 4px;
 }
 .run-elo {
   font-size: 13.5px;
@@ -940,6 +953,9 @@ select {
     appearance: base-select;
   }
   select:not([multiple], [size]) {
+    height: var(--control-height);
+    align-items: center;
+    padding-block: 0;
     padding-right: 12px;
     cursor: pointer;
   }
@@ -1109,6 +1125,9 @@ input[type="radio"] {
 .ledger .r {
   text-align: right;
 }
+.ledger .r:has(+ :not(.r)) {
+  padding-inline-end: 36px;
+}
 .ledger :is(th, td):last-child {
   padding-right: 0;
 }
@@ -1247,6 +1266,12 @@ input[type="radio"] {
 }
 .ev-facts dt {
   color: var(--ink-3);
+}
+.ev-facts dd {
+  text-align: end;
+}
+.ev-facts .ev-previous dd {
+  white-space: nowrap;
 }
 .ev .btn-row {
   margin-top: 12px;
@@ -1388,20 +1413,6 @@ input[type="radio"] {
 .usage-facts .facts {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-bottom: 20px;
-}
-.shard-id {
-  color: var(--ink-3);
-  font-size: 12px;
-}
-.shard-id summary {
-  cursor: pointer;
-  width: max-content;
-}
-.shard-id code {
-  display: block;
-  max-width: 14ch;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 .two h4,
 .sec-body > div > h4 {
@@ -1569,8 +1580,9 @@ input[type="radio"] {
   font-size: 13.5px;
   white-space: nowrap;
 }
-.c-tip-row span {
+.c-tip-row > span {
   opacity: 0.8;
+  text-autospace: ideograph-numeric;
 }
 .c-tip-note {
   margin-top: 5px;
@@ -1953,6 +1965,9 @@ input[type="radio"] {
 }
 .game-meta {
   font-size: 0.92em;
+}
+.game-meta time {
+  white-space: nowrap;
 }
 .game-win {
   margin-inline-start: 0.5em;
@@ -2514,6 +2529,9 @@ input[type="radio"] {
   }
 }
 @media (max-width: 560px) {
+  .node-run {
+    display: none;
+  }
   .usage-facts .facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0 16px;

@@ -43,7 +43,7 @@ function Freshness() {
       title="点击开启或暂停每 30 秒自动刷新"
       onClick={toggle}
     >
-      {text}
+      <span className="unit-text">{text}</span>
     </button>
   );
 }

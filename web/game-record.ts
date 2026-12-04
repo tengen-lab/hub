@@ -15,17 +15,23 @@ export function gameRecord({ game, record, arm, milestone }: Pick<ReplayItem, "g
   const engine = /^(.+?)\s*\(\s*(nodes|visits|depth)\s*=\s*(\d+(?:,\d{3})*)\s*\)$/i.exec(name);
   const budget = { nodes: "节点", visits: "次搜索", depth: "层" };
   const opponent = checkpoint
-    ? round(Number(checkpoint[1]))
+    ? { name: round(Number(checkpoint[1])) }
     : engine
-      ? `${engine[1]} · 每步${int(Number(engine[3].replaceAll(",", "")))}${budget[engine[2].toLowerCase() as keyof typeof budget]}`
-      : (OPPONENT[name] ?? name) || "未注明";
+      ? {
+          name: engine[1],
+          budget: {
+            value: int(Number(engine[3].replaceAll(",", ""))),
+            unit: budget[engine[2].toLowerCase() as keyof typeof budget],
+          },
+        }
+      : { name: (OPPONENT[name] ?? name) || "未注明" };
   // 象棋旧记录也用 black / white 表示先手 / 后手。
   const tengenFirst = !["white", "后手", "黑方"].includes(record.tengen_color?.toLowerCase() ?? "");
   const win = record.result === "win" ? tengenFirst : record.result === "loss" ? !tengenFirst : null;
   return {
     sides: [true, false].map((first) => ({
       side: sideName(game, first),
-      name: first === tengenFirst ? round(milestone) : opponent,
+      ...(first === tengenFirst ? { name: round(milestone) } : opponent),
       won: first === win,
     })),
     result: record.result === "draw" ? "和棋" : win === null ? "结果未注明" : "",

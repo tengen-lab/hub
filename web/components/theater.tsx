@@ -3,6 +3,7 @@ import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { buildTimeline, sideName, type Timeline } from "../boards";
 import { replay, useStore } from "../store";
 import type { ReplayItem } from "../types";
+import { Measure } from "../ui";
 import { Board, boardSize } from "./board";
 import { GameSummary } from "./game-summary";
 
@@ -149,7 +150,7 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
         )}
         {tl.broken && (
           <p className="th-broken">
-            这盘棋共{tl.total}手，可回放前{tl.broken - 1}手。
+            这盘棋共<Measure value={tl.total} unit="手" />，可回放前<Measure value={tl.broken - 1} unit="手" />。
           </p>
         )}
         <div className="th-opts">

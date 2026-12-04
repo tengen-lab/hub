@@ -1,5 +1,5 @@
 // 手写 SVG 曲线：细网格、误差棒、十字准线读数、键盘左右移动。
-import { type KeyboardEvent, type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cnText } from "../format";
 
 export interface ChartPoint {
@@ -21,7 +21,7 @@ export interface ChartSeries {
 }
 export interface TipRow {
   cls?: string;
-  value: string;
+  value: ReactNode;
   name: string;
 }
 export interface ChartSpec {
@@ -40,7 +40,7 @@ export interface ChartSpec {
   marks?: { x: number; kind: "seal" | "ring"; text: string }[];
   notes?: { x: number; text: string }[];
   tip(x: number): TipRow[];
-  tipTitle(x: number): string;
+  tipTitle(x: number): ReactNode;
 }
 
 const PAD = { l: 54, r: 22, t: 16, b: 36 };

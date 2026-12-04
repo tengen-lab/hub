@@ -6,13 +6,13 @@ import { Board } from "../components/board";
 import { GameSummary } from "../components/game-summary";
 import { NoticeList } from "../components/notices";
 import { Spark } from "../components/rating";
-import { cn, cnText, hours, int, money, pct, ROLE, roundText } from "../format";
+import { cn, hours, int, money, pct, ROLE, roundText } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
 import { replay } from "../store";
 import { anchorText, eloText, informativeOpponent, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
-import { DemoChip, Section, Status } from "../ui";
+import { DemoChip, Measure, Section, Status } from "../ui";
 
 // ---------------------------------------------------------------- 首屏
 
@@ -20,6 +20,7 @@ import { DemoChip, Section, Status } from "../ui";
 function LatestGame({ s, tl, arm, demo }: { s: NonNullable<Overview["latest_sample"]>; tl: Timeline; arm: string; demo: boolean }) {
   const item = { game: s.game, record: s.record, arm, milestone: s.milestone, at: s.completed_at, demo };
   const open = () => replay.set(item);
+  const numbered = /^(\d+) (.+)$/.exec(tl.spec.name);
   return (
     <figure className="plate">
       <button type="button" className="plate-btn" aria-label="回放这盘棋" onClick={open}>
@@ -27,7 +28,7 @@ function LatestGame({ s, tl, arm, demo }: { s: NonNullable<Overview["latest_samp
       </button>
       <figcaption>
         <span>
-          {demo && <DemoChip />}最近一盘{tl.spec.name}评测
+          {demo && <DemoChip />}最近一盘{numbered ? <Measure value={numbered[1]} unit={numbered[2]} /> : tl.spec.name}评测
         </span>
         <GameSummary item={item} moves={tl.total} />
         <button type="button" className="link" onClick={open}>
@@ -72,22 +73,19 @@ function Hero({ ov, demo }: { ov: Overview; demo: boolean }) {
           <div className="fig-main">
             <dt>累计神经网络评估</dt>
             <dd className="num">
-              <b>{evals}</b>
-              <small>{unit}次</small>
+              <Measure value={<b>{evals}</b>} unit={`${unit}次`} />
             </dd>
           </div>
           <div>
             <dt>自对弈棋局</dt>
             <dd className="num">
-              {cnText(s.total_games)}
-              <small>盘</small>
+              <Measure value={s.total_games} unit="盘" />
             </dd>
           </div>
           <div>
             <dt>GPU 用时</dt>
             <dd className="num">
-              {hours(s.total_gpu_seconds)}
-              <small>小时</small>
+              <Measure value={hours(s.total_gpu_seconds)} unit="小时" />
             </dd>
           </div>
           {estimated !== null && rate !== null && (
@@ -121,8 +119,8 @@ function Ticker({ ov }: { ov: Overview }) {
       <div className="tk">
         <dt>当前自对弈速度</dt>
         <dd className="num">
-          {actors.length && !measured ? "等待实测" : <><b>{int(s.live_sps)}</b>次评估/秒</>}
-          {measured > 0 && measured < actors.length && <small>（{measured}/{actors.length}台已实测）</small>}
+          {actors.length && !measured ? "等待实测" : <Measure value={<b>{int(s.live_sps)}</b>} unit="次评估/秒" />}
+          {measured > 0 && measured < actors.length && <small>（<Measure value={`${measured}/${actors.length}`} unit="台" />已实测）</small>}
         </dd>
       </div>
       <div className="tk tk-nodes">
@@ -151,7 +149,7 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
   if (current) return (
     <div className="run-strength">
       <p className="run-vs">历代权重</p>
-      <p className="run-win num"><b>{int(Math.round(current.elo))}</b><span>天梯分</span></p>
+      <p className="run-win num"><Measure value={<b>{int(Math.round(current.elo))}</b>} unit="天梯分" /></p>
       <p className="run-elo num">{current.pm ? `± ${int(Math.round(current.pm))}　` : ""}第{int(current.milestone)}轮</p>
     </div>
   );
@@ -164,14 +162,14 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
     );
   return (
     <div className="run-strength">
-      <p className="run-vs">对 {anchorText(p.match)}</p>
+      <p className="run-vs unit-text">对 {anchorText(p.match)}</p>
       <p className="run-win num">
         <b>{pct(p.match.score).replace("%", "")}</b>
         <small>%</small>
         <span>胜率</span>
       </p>
       <p className="run-elo num">
-        Elo {eloText(p.rate)}　{int(p.match.games)} 盘
+        Elo {eloText(p.rate)}　<Measure value={int(p.match.games)} unit="盘" />
       </p>
     </div>
   );
