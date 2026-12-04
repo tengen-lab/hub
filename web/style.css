@@ -693,7 +693,8 @@ main {
   font-size: 22px;
   margin: 0 10px 0 4px;
 }
-.run-win span {
+.run-win > span:not(.measure),
+.run-win .measure-unit {
   font: 14px var(--sans);
   color: var(--ink-2);
 }
