@@ -174,11 +174,11 @@ function strongest(list: NetEntry[]): NetEntry | null {
 }
 
 const anchorId = (m: EvalMatch) => `${m.anchor}|${m.anchor_budget ?? ""}`;
+const netId = (run: RatedRun, milestone: number, budget: number | null) => `${run.id}|${milestone}|${budget ?? ""}`;
 
-export function buildLadder(pool: LadderPool): Ladder {
+export function buildLadder(pool: LadderPool, focusNet?: string): Ladder {
   const nets = new Map<string, { run: RatedRun; milestone: number; budget: number | null }>();
   const anchors = new Map<string, { name: string; budget: number | null }>();
-  const netId = (run: RatedRun, milestone: number, budget: number | null) => `${run.id}|${milestone}|${budget ?? ""}`;
   const pairs = new Map<string, { first: string; second: string; rec: Omit<LadderRecord, "opponent"> }>();
   for (const { run, milestone, match: m } of pool.matches) {
     const first = netId(run, milestone, m.our_budget);
@@ -221,9 +221,12 @@ export function buildLadder(pool: LadderPool): Ladder {
   };
   for (const p of pairs.values()) parent.set(root(p.first), root(p.second));
   const size = new Map<string, number>();
-  for (const k of nets.keys()) size.set(root(k), (size.get(root(k)) ?? 0) + 1);
+  for (const k of nets.keys()) {
+    const group = root(k);
+    size.set(group, (size.get(group) ?? 0) + 1);
+  }
   const anchored = new Set([...anchors.keys()].map(root));
-  const main = [...size].reduce((a, b) => {
+  const main = focusNet && nets.has(focusNet) ? root(focusNet) : [...size].reduce((a, b) => {
     const external = Number(anchored.has(b[0])) - Number(anchored.has(a[0]));
     return (external || b[1] - a[1]) > 0 ? b : a;
   })[0];
@@ -282,4 +285,26 @@ export function buildLadder(pool: LadderPool): Ladder {
     entries: [...entries, ...rated].sort((a, b) => b.elo - a.elo),
     unlinked: nets.size - netIds.length,
   };
+}
+
+export interface CheckpointHistory {
+  rule: string | null;
+  points: NetEntry[];
+}
+
+export function checkpointHistory(run: RatedRun, pools: LadderPool[], getLadder: (pool: LadderPool) => Ladder = buildLadder): CheckpointHistory | null {
+  let best: CheckpointHistory | null = null;
+  for (const pool of pools) {
+    const latest = pool.matches.findLast(m => m.run.id === run.id && m.match.kind === "internal");
+    if (!latest) continue;
+    const pointsFrom = (board: Ladder) => board.entries.filter((e): e is NetEntry =>
+      e.kind === "net" && e.run.id === run.id && e.budget === latest.match.our_budget);
+    const focus = netId(run, latest.milestone, latest.match.our_budget);
+    let points = pointsFrom(getLadder(pool));
+    if (!points.some(e => e.id === focus)) points = pointsFrom(buildLadder(pool, focus));
+    if (points.length >= 2 && points.length > (best?.points.length ?? 0)) {
+      best = { rule: pool.rule, points: points.sort((a, b) => a.milestone - b.milestone) };
+    }
+  }
+  return best;
 }

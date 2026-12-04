@@ -65,7 +65,7 @@ export function Climb({
         .sort((a, b) => a.x - b.x),
     );
     const xs = lines.flat().map((p) => p.x);
-    const pad = { l: 52, r: narrow ? 18 : 118, t: 30, b: 34 };
+    const pad = { l: 60, r: narrow ? 18 : 118, t: 30, b: 34 };
     const x0 = axis === "evals" ? 0 : Math.min(...xs);
     const x1 = Math.max(...xs, x0 + 1);
     const all = entries.map((e) => e.elo);
@@ -141,7 +141,7 @@ export function Climb({
           height={h}
           viewBox={`0 0 ${w} ${h}`}
           role="img"
-          aria-label={`登梯图：${g.pts.length} 条训练线相对 ${g.anchors.length} 个外部引擎档位的 Elo 变化`}
+          aria-label={`登梯图：${g.pts.length} 条训练线的天梯分`}
           style={{ cursor: hover ? "pointer" : undefined }}
         >
           <defs>
@@ -157,7 +157,7 @@ export function Climb({
             </radialGradient>
           </defs>
           {g.yTicks.map((t) => (
-            <text key={t} className="c-tick" x={g.pad.l - 22} y={g.Y(t) + 4} textAnchor="end">
+            <text key={t} className="c-tick" x={g.pad.l - 14} y={g.Y(t) + 4} textAnchor="end">
               {signed(t)}
             </text>
           ))}

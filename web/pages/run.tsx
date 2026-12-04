@@ -11,12 +11,15 @@ import { resultText } from "../components/theater";
 import { demoData, isDemoId } from "../demo";
 import { cnText, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
+import { checkpointHistory, ladderPools, type CheckpointHistory } from "../ladder";
 import { recentMachines } from "../machine-timing";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
   eloText,
+  informativeOpponent,
   type RatedPoint,
+  ruleShort,
   splitLossIsSynthetic,
   type StrengthSummary,
   summarize,
@@ -129,6 +132,141 @@ const wdl = (m: RatedPoint["match"], sep = " / ") =>
 // ---------------------------------------------------------------- 棋力
 
 type Metric = "win" | "elo";
+const CHECKPOINTS = "checkpoints";
+
+const ladderScore = (elo: number, pm: number) => `${int(Math.round(elo))}${pm ? ` ± ${int(Math.round(pm))}` : ""}`;
+
+function CheckpointStrength({
+  d,
+  history,
+  picked,
+  onPick,
+}: {
+  d: RunDetail;
+  history: CheckpointHistory;
+  picked: number | undefined;
+  onPick(round: number): void;
+}) {
+  const { points, rule } = history;
+  const latest = points.at(-1)!;
+  const p = points.find((n) => n.milestone === picked) ?? latest;
+  const i = points.indexOf(p);
+  const e = d.evals.find((x) => x.milestone === p.milestone);
+  const previous =
+    d.evals.findLast((x) => x.milestone < p.milestone)?.milestone ??
+    points[i - 1]?.milestone;
+  const previousPoint = points.find((n) => n.milestone === previous);
+  const direct = p.records.find((r) => r.opponent === previousPoint?.id);
+  const spec: ChartSpec = {
+    label: "历代权重天梯分",
+    empty: "还没有评测结果",
+    xFmt: (x) => `第 ${int(x)} 轮`,
+    xInt: true,
+    yFmt: int,
+    series: [
+      {
+        cls: "ink",
+        dots: true,
+        points: points.map((n) => ({
+          x: n.milestone,
+          y: n.elo,
+          lo: n.elo - n.pm,
+          hi: n.elo + n.pm,
+        })),
+      },
+    ],
+    marks: [{ x: latest.milestone, kind: "ring", text: "最新" }],
+    tipTitle: (x) => `第 ${int(x)} 轮`,
+    tip: (x) => {
+      const n = points.find((q) => q.milestone === x)!;
+      return [
+        { cls: "ink", name: "天梯分", value: ladderScore(n.elo, n.pm) },
+        { name: "对局", value: `${int(n.games)} 盘` },
+      ];
+    },
+  };
+  return (
+    <>
+      <div className="strength">
+        <Chart
+          id="c-checkpoints"
+          spec={spec}
+          height={460}
+          selected={p.milestone}
+          onSelect={onPick}
+        />
+        <aside className="ev" aria-label="评测详情">
+          <div className="ev-head">
+            <h3 className="num">第 {int(p.milestone)} 轮</h3>
+            {p === latest && <span className="tag">最新</span>}
+            <span className="ev-step">
+              <button
+                className="btn small"
+                aria-label="上一次评测"
+                disabled={i === 0}
+                onClick={() => onPick(points[i - 1].milestone)}
+              >
+                ←
+              </button>
+              <button
+                className="btn small"
+                aria-label="下一次评测"
+                disabled={p === latest}
+                onClick={() => onPick(points[i + 1].milestone)}
+              >
+                →
+              </button>
+            </span>
+          </div>
+          <p className="ev-win num">
+            <b>{int(Math.round(p.elo))}</b>
+            <span>{p.pm ? `± ${int(Math.round(p.pm))}` : "起点"} · 天梯分</span>
+          </p>
+          <dl className="ev-facts">
+            {rule && (
+              <div>
+                <dt>规则</dt>
+                <dd>{ruleShort(rule)}</dd>
+              </div>
+            )}
+            <div>
+              <dt>天梯对局</dt>
+              <dd className="num">{int(p.games)} 盘</dd>
+            </div>
+            {previous !== undefined && (
+              <div>
+                <dt>对上一个里程碑（第 {int(previous)} 轮）</dt>
+                <dd className="num">
+                  {direct
+                    ? `${direct.wins} 胜 ${direct.draws} 和 ${direct.losses} 负 · ${pct(direct.score)}`
+                    : "暂无对局"}
+                </dd>
+              </div>
+            )}
+            {e?.completed_at && (
+              <div>
+                <dt>完成于</dt>
+                <dd>
+                  <Stamp t={e.completed_at} />
+                </dd>
+              </div>
+            )}
+          </dl>
+        </aside>
+      </div>
+      <DataTable
+        head={["轮次", "天梯分", "盘数"]}
+        rows={points
+          .toReversed()
+          .map((n) => [
+            `第 ${int(n.milestone)} 轮`,
+            ladderScore(n.elo, n.pm),
+            int(n.games),
+          ])}
+      />
+    </>
+  );
+}
 
 function strengthSpec({ group, latest, strongest }: StrengthSummary, metric: Metric): ChartSpec {
   const points = group?.points ?? [];
@@ -326,63 +464,130 @@ function Evaluation({
 }
 
 function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const { overview } = useOverview();
   const [anchor, setAnchor] = useState<string>();
   const [metric, setMetric] = useState<Metric>("win");
   const [picked, setPicked] = useState<number>();
   const summary = useMemo(() => summarize(d.evals, anchor), [d.evals, anchor]);
   const spec = useMemo(() => strengthSpec(summary, metric), [summary, metric]);
   const { groups, group, latest, strongest } = summary;
+  const cluster = import.meta.env.DEV && demo ? demoData().overview : overview;
+  const history = useMemo(() => {
+    const run = {
+      ...d.run,
+      status:
+        d.run.status === "archived" ? ("completed" as const) : d.run.status,
+      ratings: d.evals,
+    };
+    const runs = [...(cluster?.runs ?? []).filter((r) => r.id !== run.id), run];
+    return checkpointHistory(run, ladderPools(runs));
+  }, [d.run, d.evals, cluster?.runs]);
+  const checkpoints =
+    history &&
+    (anchor === CHECKPOINTS ||
+      !group ||
+      (!anchor && !informativeOpponent(groups)));
   const pending = d.evals.filter((e) => e.status !== "completed");
-  const wait = pending.length ? pending.map((e) => (
-    <p key={e.milestone} className="ev-wait num">第 {e.milestone} 轮<Status s={e.status} /></p>
-  )) : null;
-  if (!group || !latest) return wait || <p className="quiet">还没有评测结果。</p>;
-  const p = group.points.find((x) => x.milestone === picked) ?? strongest ?? latest;
+  const wait = pending.length
+    ? pending.map((e) => (
+        <p key={e.milestone} className="ev-wait num">
+          第 {e.milestone} 轮<Status s={e.status} />
+        </p>
+      ))
+    : null;
+  if (!checkpoints && (!group || !latest))
+    return wait || <p className="quiet">还没有评测结果。</p>;
+  const p =
+    group?.points.find((x) => x.milestone === picked) ?? strongest ?? latest;
   return (
     <>
       <div className="controls">
-        {groups.length > 1 ? (
+        {groups.length + Number(Boolean(history)) > 1 ? (
           <label className="field inline">
             对手
-            <select value={group.key} onChange={(ev) => setAnchor(ev.target.value)}>
+            <select
+              value={checkpoints ? CHECKPOINTS : group?.key}
+              onChange={(ev) => setAnchor(ev.target.value)}
+            >
               {groups.map((g) => (
                 <option key={g.key} value={g.key}>
                   {anchorText(g.match)}
                 </option>
               ))}
+              {history && <option value={CHECKPOINTS}>历代权重</option>}
             </select>
           </label>
         ) : (
-          <p className="run-vs">对 {anchorText(group.match)}</p>
+          <p className="run-vs">
+            {checkpoints
+              ? "历代权重"
+              : group && `对 ${anchorText(group.match)}`}
+          </p>
         )}
-        <Seg<Metric>
-          label="纵轴"
-          value={metric}
-          options={[
-            ["win", "胜率"],
-            ["elo", "Elo 分差"],
-          ]}
-          onChange={setMetric}
-        />
+        {!checkpoints && (
+          <Seg<Metric>
+            label="纵轴"
+            value={metric}
+            options={[
+              ["win", "胜率"],
+              ["elo", "Elo 分差"],
+            ]}
+            onChange={setMetric}
+          />
+        )}
         {wait}
       </div>
-      <div className="strength">
-        <Chart id="c-strength" spec={spec} height={460} selected={p.milestone} onSelect={setPicked} />
-        <Evaluation d={d} demo={demo} p={p} summary={summary} onPick={setPicked} onAnchor={setAnchor} />
-      </div>
-      <DataTable
-        head={["轮次", "盘数", "胜 / 和 / 负", "胜率", "误差范围", "Elo 分差"]}
-        rows={group.points
-          .toReversed()
-          .map((q) => [
-            `第 ${q.milestone} 轮`,
-            int(q.match.games),
-            wdl(q.match),
-            pct(q.match.score),
-            `${pct(q.rate.lo)} – ${pct(q.rate.hi)}`,
-            eloText(q.rate),
-          ])}
-      />
+      {checkpoints ? (
+        <CheckpointStrength
+          d={d}
+          history={history}
+          picked={picked}
+          onPick={setPicked}
+        />
+      ) : (
+        group &&
+        p && (
+          <>
+            <div className="strength">
+              <Chart
+                id="c-strength"
+                spec={spec}
+                height={460}
+                selected={p.milestone}
+                onSelect={setPicked}
+              />
+              <Evaluation
+                d={d}
+                demo={demo}
+                p={p}
+                summary={summary}
+                onPick={setPicked}
+                onAnchor={setAnchor}
+              />
+            </div>
+            <DataTable
+              head={[
+                "轮次",
+                "盘数",
+                "胜 / 和 / 负",
+                "胜率",
+                "误差范围",
+                "Elo 分差",
+              ]}
+              rows={group.points
+                .toReversed()
+                .map((q) => [
+                  `第 ${q.milestone} 轮`,
+                  int(q.match.games),
+                  wdl(q.match),
+                  pct(q.match.score),
+                  `${pct(q.rate.lo)} – ${pct(q.rate.hi)}`,
+                  eloText(q.rate),
+                ])}
+            />
+          </>
+        )
+      )}
     </>
   );
 }

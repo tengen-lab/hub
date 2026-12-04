@@ -91,6 +91,7 @@ export function groupRatings(ratings: Rating[]): RatingGroup[] {
   const groups = new Map<string, RatingGroup>();
   for (const e of ratings || []) {
     for (const m of e.matches || []) {
+      if (m.kind === "internal" && m.opponent_milestone !== undefined) continue;
       const k = key(m);
       if (!groups.has(k)) groups.set(k, { key: k, match: m, points: [] });
       const r = rate(m);
@@ -116,9 +117,15 @@ export function groupRatings(ratings: Rating[]): RatingGroup[] {
   });
 }
 
+export function informativeOpponent(groups: RatingGroup[]) {
+  const external = groups.filter(g => g.match.kind === "external");
+  const newest = Math.max(...external.map(g => last(g).milestone));
+  return external.find(g => last(g).milestone === newest && last(g).match.score > 0.05 && last(g).match.score < 0.95);
+}
+
 export function summarize(ratings: Rating[], groupKey?: string): StrengthSummary {
   const groups = groupRatings(ratings);
-  const group = groups.find((g) => g.key === groupKey) || groups[0] || null;
+  const group = groups.find((g) => g.key === groupKey) || informativeOpponent(groups) || groups[0] || null;
   if (!group) return { groups, group: null, latest: null, strongest: null };
   const latest = last(group);
   const strongest = group.points

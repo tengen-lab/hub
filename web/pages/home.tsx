@@ -1,5 +1,6 @@
 // 首页：总览、训练线、公告。
 import { Link } from "@tanstack/react-router";
+import { useMemo } from "react";
 import { buildTimeline, gameSpec, sideName, type Timeline } from "../boards";
 import { Board } from "../components/board";
 import { NoticeList } from "../components/notices";
@@ -7,8 +8,9 @@ import { Spark } from "../components/rating";
 import { opponentName, resultText } from "../components/theater";
 import { cn, cnText, hours, int, money, pct, ROLE, roundText } from "../format";
 import { useOverview, useTitle } from "../hooks";
+import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
 import { replay } from "../store";
-import { anchorText, eloText, type StrengthSummary, summarize } from "../strength";
+import { anchorText, eloText, informativeOpponent, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
 import { DemoChip, Section, Status } from "../ui";
 
@@ -149,7 +151,15 @@ function Ticker({ ov }: { ov: Overview }) {
 
 // ---------------------------------------------------------------- 训练线
 
-function Headline({ summary }: { summary: StrengthSummary }) {
+function Headline({ summary, history }: { summary: StrengthSummary; history: CheckpointHistory | null }) {
+  const current = history?.points.at(-1);
+  if (current) return (
+    <div className="run-strength">
+      <p className="run-vs">历代权重</p>
+      <p className="run-win num"><b>{int(Math.round(current.elo))}</b><span>天梯分</span></p>
+      <p className="run-elo num">{current.pm ? `± ${int(Math.round(current.pm))}　` : ""}第 {int(current.milestone)} 轮</p>
+    </div>
+  );
   const p = summary.strongest || summary.latest;
   if (!p)
     return (
@@ -172,8 +182,7 @@ function Headline({ summary }: { summary: StrengthSummary }) {
   );
 }
 
-function RunEntry({ run }: { run: RatedRun }) {
-  const s = summarize(run.ratings);
+function RunEntry({ run, summary, history }: { run: RatedRun; summary: StrengthSummary; history: CheckpointHistory | null }) {
   return (
     <article className="run">
       <div className="run-id">
@@ -190,8 +199,8 @@ function RunEntry({ run }: { run: RatedRun }) {
           <span className="num">{roundText(run)}</span>
         </p>
       </div>
-      <Headline summary={s} />
-      <Spark summary={s} />
+      <Headline summary={summary} history={history} />
+      <Spark summary={summary} history={history} />
     </article>
   );
 }
@@ -202,6 +211,20 @@ const onlySmoke = (run: RatedRun) => {
 };
 
 function Runs({ ov }: { ov: Overview }) {
+  const previews = useMemo(() => {
+    const pools = ladderPools(ov.runs);
+    const ladders = new Map<string, Ladder>();
+    return new Map(ov.runs.map(run => {
+      const summary = summarize(run.ratings);
+      const history = informativeOpponent(summary.groups) || run.status === "paused" || run.status === "archived" ? null :
+        checkpointHistory(run, pools, pool => {
+          const ladder = ladders.get(pool.key) ?? buildLadder(pool);
+          ladders.set(pool.key, ladder);
+          return ladder;
+        });
+      return [run.id, { summary, history }];
+    }));
+  }, [ov.runs]);
   const shown = ov.runs.filter((r) => r.status !== "archived" && r.status !== "paused");
   const main = shown.filter((r) => !onlySmoke(r));
   const smoke = shown.filter(onlySmoke);
@@ -209,7 +232,7 @@ function Runs({ ov }: { ov: Overview }) {
   return (
     <>
       {main.map((r) => (
-        <RunEntry key={r.id} run={r} />
+        <RunEntry key={r.id} run={r} {...previews.get(r.id)!} />
       ))}
       {smoke.length > 0 && (
         <div className="smoke">

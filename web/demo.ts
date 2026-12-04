@@ -174,6 +174,17 @@ export function demoData(): DemoData {
               score: (wins + draws / 2) / n,
             };
           });
+      if (c.id === "demo-xq" && !pendingNow) {
+        for (const offset of [1, 4]) {
+          const opponent_milestone = m - offset * c.milestone;
+          if (opponent_milestone < c.milestone) continue;
+          const games = 40, draws = 8;
+          const wins = Math.min(30, 16 + offset * 2 + Math.round(t * 5 + gauss(r) * 2));
+          matches.push({ anchor: `Checkpoint r${opponent_milestone}`, opponent_milestone, kind: "internal",
+            our_budget: 64, anchor_budget: 64, rule: null, games, wins, draws, losses: games - wins - draws,
+            score: (wins + draws / 2) / games });
+        }
+      }
       const samples = (c.samples[m] || []).map((k, i) => record(k, `${c.id}_m${m}`, i + 1));
       evalRows.push({
         id: evalRows.length + 1,
@@ -428,52 +439,10 @@ export function demoData(): DemoData {
       bumps: [{ at: 58, size: 0.3, decay: 6 }],
       stalls: [58],
       pending: true,
-      anchors: [
-        {
-          anchor: "Pikafish",
-          kind: "external",
-          anchor_budget: 256,
-          our_budget: 64,
-          rule: null,
-          draw: 0.42,
-          from: 0.01,
-          to: 0.44,
-          games: 100,
-        },
-        {
-          anchor: "Pikafish",
-          kind: "external",
-          anchor_budget: 100,
-          our_budget: 64,
-          rule: null,
-          draw: 0.4,
-          from: 0.03,
-          to: 0.63,
-          games: 100,
-        },
-        {
-          anchor: "Pikafish",
-          kind: "external",
-          anchor_budget: 1024,
-          our_budget: 64,
-          rule: null,
-          draw: 0.35,
-          from: 0.005,
-          to: 0.23,
-          games: 100,
-        },
-        {
-          anchor: "本线第 8 轮网络",
-          kind: "internal",
-          anchor_budget: 64,
-          our_budget: 64,
-          rule: null,
-          draw: 0.2,
-          from: 0.5,
-          to: 0.97,
-          games: 60,
-        },
-      ],
+      anchors: [{
+        anchor: "Pikafish", kind: "external", anchor_budget: 1, our_budget: 64, rule: null,
+        draw: 0, from: 0.00001, to: 0.00001, games: 100,
+      }],
       samples: { 88: ["xqR", "xqB"] },
       notices: [
         {
