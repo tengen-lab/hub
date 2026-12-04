@@ -33,6 +33,7 @@ export type InternalResult = { milestone: number; opponent: number; games: numbe
 
 export function milestonePairCounts(milestones: number[], history: InternalResult[], game: string): number[] {
   if (!milestones.length) return [];
+  if (milestones.length === 1) return [MAX_PAIRS];
   const rounds = [...new Set(history.flatMap(m => [m.milestone, m.opponent]))].sort((a, b) => b - a);
   const parent = new Map(rounds.map(round => [round, round]));
   const root = (round: number) => {

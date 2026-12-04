@@ -149,7 +149,8 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   const { games, sample_games: samples, ...summary } = report;
   const { games_played: played, win_rate: rate, elo_estimate: elo, wins, draws, losses } = summary;
   const internal = summary.internal_rows ?? [];
-  const rules = game === "gomoku15_multirule" && (opponents.some(o => o.pairs !== undefined) ||
+  const hasPairs = opponents.some(o => o.pairs !== undefined);
+  const rules = game === "gomoku15_multirule" && (hasPairs ||
     (Array.isArray(internal) && internal.length === 3 * opponents.length)) ? ["freestyle", "standard", "renju"] : [null];
   const tiers = opponents.flatMap(opponent => rules.map(rule => ({ opponent, rule })));
   if (!Array.isArray(internal) || internal.length !== tiers.length || !internal.every((r, i) => {
@@ -167,7 +168,8 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   if (summary.milestone !== milestone || summary.game !== game ||
       !count(played) || !count(wins) || !count(draws) || !count(losses) || wins + draws + losses !== played ||
       (rate !== null && typeof rate !== "number") ||
-      (played === 0 ? internalGames === 0 || rate !== null :
+      (played === 0 ? game !== "xiangqi" || !hasPairs || internalGames === 0 || rate !== null ||
+        summary.engine !== null || elo !== null || summary.ladder_version !== 3 :
         rate === null || !Number.isFinite(rate) || rate < 0 || rate > 1) ||
       !(elo === null || (typeof elo === "number" && Number.isFinite(elo))) ||
       !Array.isArray(samples) || samples.length > 6 || !samples.every((s: unknown) =>
@@ -193,10 +195,17 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   for (const [i, row] of internal.entries()) {
     const batch = internalRecords.slice(offset, offset + row.games);
     offset += row.games;
-    const { rule } = tiers[i];
-    if (!batch.every(g => object(g) && typeof g.rule === "string" && g.opponent === `Checkpoint r${row.opponent_milestone}` &&
-      (rule === null || g.rule === rule) &&
-      ["win", "draw", "loss"].includes(String(g.result)))) {
+    const rule = played === 0 ? "standard" : tiers[i].rule;
+    let wins = 0, draws = 0, losses = 0;
+    for (const g of batch) {
+      if (!object(g) || typeof g.rule !== "string" || g.opponent !== `Checkpoint r${row.opponent_milestone}` ||
+          (rule !== null && g.rule !== rule)) break;
+      if (g.result === "win") wins++;
+      else if (g.result === "draw") draws++;
+      else if (g.result === "loss") losses++;
+      else break;
+    }
+    if (wins !== row.wins || draws !== row.draws || losses !== row.losses) {
       return { error: "内战棋谱与对手或评测结果不符" } as const;
     }
   }
@@ -205,5 +214,5 @@ export async function readEvalReport(env: Env, upload: UploadRow, game: string, 
   // D1 limits a row to 2 MB. Full games belong only in the report object.
   const json = [summary, samples, matches].map((v) => JSON.stringify(v));
   if (new TextEncoder().encode(json.join("")).length > 1_950_000) return { error: "评测摘要超过存储上限" } as const;
-  return { played, rate, elo, summary, samples, matches };
+  return { played, totalGames: played + internalGames, rate, elo, summary, samples, matches };
 }

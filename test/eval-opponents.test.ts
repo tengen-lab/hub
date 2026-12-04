@@ -9,6 +9,7 @@ describe("milestone opening pairs", () => {
     expect(milestonePairCounts(milestones, [], "gomoku15_multirule")).toEqual(counts);
     expect(milestonePairCounts(milestones, [], "gomoku15_multirule")).toEqual(counts);
     expect(milestonePairCounts([1], [], "xiangqi")).toEqual([50]);
+    expect(milestonePairCounts([1], [], "gomoku15_multirule")).toEqual([50]);
     expect(milestonePairCounts([], [], "xiangqi")).toEqual([]);
   });
 

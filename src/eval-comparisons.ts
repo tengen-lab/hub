@@ -56,7 +56,9 @@ export async function resolveEvaluation(db: D1Database, admin: Identity, id: num
       `UPDATE uploads SET status = 'issued' WHERE id = (SELECT report_key FROM eval_results WHERE id = ?2) AND ${guard}`,
     ).bind(id, discarded));
     stmts.push(db.prepare(
-      `UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed - (SELECT games_played FROM eval_results WHERE id = ?2)
+      `UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed - (
+         SELECT games_played + COALESCE((SELECT SUM(value->>'$.games') FROM json_each(summary_json, '$.internal_rows')), 0)
+         FROM eval_results WHERE id = ?2)
        WHERE user_id = (SELECT user_id FROM eval_results WHERE id = ?2) AND ${guard}`,
     ).bind(id, discarded));
   }
