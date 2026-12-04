@@ -69,16 +69,13 @@ function Kpis({ d, ms }: { d: RunDetail; ms: RoundMetric[] }) {
 
 const ABOUT: Record<string, string> = {
   "t-ladder": "和历代权重混战排出的分数，最能说明有没有变强。浅色带是误差。",
-  "t-loss": "猜着法和猜胜负的总误差。损失走平而天梯分还在涨，不用担心；两个都走平才要查。",
+  "t-loss": "猜着法和猜胜负的总误差。损失走平而天梯分还在涨，不用担心；两个都走平才要查。红点是一步都没更新的轮次。",
   "t-policy": "猜下一手的误差，越低越好。棋谱变难时会暂时回升。",
   "t-value": "猜胜负的误差，越低越好。棋风突然变化时会鼓起来，再学回去。",
   "t-fresh-policy": "新棋谱学之前先测一次，和学过的比。差距越拉越大，就是在死记硬背。",
   "t-top1": "网络第一眼选的着法，和搜索之后的首选一样的比例。",
   "t-value-acc": "只看一眼局面，猜中这盘胜、和、负的比例。",
   "t-grad": "每一步想改动多大。底色是平时水平的一半到两倍，范围外标红。",
-  "t-lr": "每一步实际迈多大，按计划慢慢变小，应该是平滑的曲线。",
-  "t-weights": "网络参数的总量，应该缓慢平滑地变化，突然跳一下才有问题。",
-  "t-steps": "每轮学习更新多少步，应该一直不变。掉到 0 标红，说明那一轮什么都没学。",
   "t-results": "自对弈里先手胜、和、后手胜各占多少。一方突然占绝大多数，或和棋猛增，要查。",
   "t-length": "自对弈平均一盘多少手。刚开始乱走会很长，会收官后变短。",
   "t-reuse": "最近 10 轮平均。底色是计划的一半到计划值：高于它容易死记硬背，低于它是棋谱用不完。",
@@ -189,11 +186,11 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
     const synthetic = splitLossIsSynthetic(ms);
     const total = ms.map((m) => m.loss_total);
     const times = reuse(ms);
-    const steps = learn("steps");
+    /** 一步都没更新的轮次，这一轮等于没学 */
+    const idle = xs.filter((_, i) => ms[i].telemetry?.learning?.steps === 0);
     const grad = learn("grad_norm");
     const measured = grad.filter((v) => v !== undefined).sort((a, b) => a - b);
     const usual = measured[measured.length >> 1] ?? 0;
-    const lr = learn("lr").map((v) => v && v * 1e4);
     const length = learn("avg_game_length");
     const [p10, p90] = [learn("game_length_p10"), learn("game_length_p90")];
     const names = new Map([...d.active_leases, ...(d.recent_tasks ?? [])].map((l) => [l.node_id, l.node_name]));
@@ -228,7 +225,7 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
             return <>{int(ladder[i].elo)}{gain !== null && <small>{signed(gain)}</small>}</>;
           },
         } : null,
-        { ...one("t-loss", "总损失", total, f3)!, height: 200 },
+        { ...one("t-loss", "总损失", total, f3, { alerts: idle })!, height: 200 },
       ],
       learning: [
         !synthetic ? one("t-policy", "策略损失", ms.map((m) => m.loss_policy), f3) : null,
@@ -237,9 +234,6 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         pair("t-top1", "猜中搜索首选", learn("policy_top1"), learn("fresh_policy_top1"), percent, percent),
         one("t-value-acc", "猜中胜负", learn("fresh_value_accuracy"), percent, { yFmt: percent }),
         one("t-grad", "梯度", grad, num3, { yMin: 0, normal: { lo: usual / 2, hi: usual * 2, alert: true } }),
-        one("t-lr", "学习率 × 10⁻⁴", lr, (v) => v.toFixed(2), {}, false),
-        one("t-weights", "权重大小", learn("weight_norm"), int, { yFmt: int }, false),
-        one("t-steps", "每轮更新", steps, (v) => <Measure value={int(v)} unit="步" />, { yMin: 0, yFmt: int, normal: { lo: 1, hi: Infinity, alert: true } }, false),
       ],
       data: [
         stacked("t-results", "对局结果", [
@@ -280,11 +274,12 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
       <section className="res-sec"><div className="res-head"><h3>学习</h3></div><div className="plots">{draw(plots.learning)}</div></section>
       <section className="res-sec"><div className="res-head"><h3>棋谱</h3></div><div className="plots">{draw(plots.data)}</div></section>
       <DataTable
-        head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "梯度", "每盘手数", "新局面", "耗时（秒）"]}
+        head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "梯度", "学习率", "权重大小", "更新步数", "每盘手数", "新局面", "耗时（秒）"]}
         rows={ms.slice(-60).reverse().map((m) => {
           const t = m.telemetry?.learning;
           return [m.round, cnText(m.total_evals), fmtP(m.total_flops / 1e15), f3(m.loss_total), f3(m.loss_policy), f3(m.loss_value),
-            t?.grad_norm === undefined ? "—" : num3(t.grad_norm), t?.avg_game_length === undefined ? "—" : int(t.avg_game_length), int(m.rows_added), m.wall_sec.toFixed(0)];
+            ...([[t?.grad_norm, num3], [t?.lr, (v: number) => v.toExponential(2)], [t?.weight_norm, int], [t?.steps, int]] as const).map(([v, fmt]) => (v === undefined ? "—" : fmt(v))),
+            t?.avg_game_length === undefined ? "—" : int(t.avg_game_length), int(m.rows_added), m.wall_sec.toFixed(0)];
         })}
       />
       {d.notices.length > 0 && (
