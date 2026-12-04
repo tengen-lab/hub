@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { actorBudget, learnerRetryDelay, nextBatchEta, supplyLimit } from "../src/dispatch";
+import { upload } from "./helpers";
 import {
   setup,
   lease,
@@ -130,6 +131,10 @@ it("sizes a node's work from its measured rate, and uses rows for arrivals and l
   expect(actorBudget(65536, 4, 32, 100)).toBe(32000);
   expect(actorBudget(65536, 4, 32, 2000)).toBe(180000);
   expect(actorBudget(65536, 4, 32, 10000)).toBe(262144);
+  // Slow transfers make each batch longer, never shorter.
+  expect(actorBudget(65536, 4, 32, 1000, 30)).toBe(90000);
+  expect(actorBudget(65536, 4, 32, 1000, 240)).toBe(240000);
+  expect(actorBudget(65536, 4, 32, 2000, 240)).toBe(262144);
   expect(
     nextBatchEta(100, [
       { seconds: 40, rows: 12 },
@@ -174,6 +179,34 @@ it("sizes a node's work from its measured rate, and uses rows for arrivals and l
     (await lease(ctx, await node("cold", ["actor"]), "actor"))!.payload
       .target_evals,
   ).toBe(64000);
+});
+
+it("keeps batches large when a node spends most of its time on transfers", async () => {
+  const { ctx, learner, actor } = await setup({ samples_per_round: 65536 });
+  await learnRound(ctx, learner);
+  const db = ctx.env.DB;
+  const speed = () => db.prepare("SELECT actor_seconds AS total, actor_play_seconds AS play, actor_evals AS evals FROM node_run_speeds WHERE node_id=?")
+    .bind(actor.nodeId).first<{ total: number; play: number; evals: number }>();
+  const play = async () => {
+    const l = (await lease(ctx, actor, "actor"))!;
+    await db.prepare("UPDATE task_leases SET leased_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-280 seconds') WHERE id=?").bind(l.lease_id).run();
+    await upload(ctx, actor, l.lease_id, "shard", `shard_${l.lease_id}`);
+    const evals = l.payload.target_evals;
+    const res = await ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, { key: actor.key, body: {
+      node_id: actor.nodeId, timings: { run: evals / 1600, total: 280 },
+      report: { kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: evals, rows_count: evals / 32 },
+    } });
+    expect(res.status).toBe(200);
+    return evals;
+  };
+  expect(await play()).toBe(64000);
+  const first = (await speed())!;
+  expect(first.total).toBeGreaterThan(279);
+  expect(first.play).toBeCloseTo(40, 3);
+  // 1600 evals/s while playing and 240 s of transfers: the next batch must not shrink.
+  expect(await play()).toBeGreaterThan(250000);
+  const second = (await speed())!;
+  expect(second.evals / second.play).toBeCloseTo(1600, 0);
 });
 
 it("uses training defaults and rejects invalid run parameters", async () => {

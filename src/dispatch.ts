@@ -19,15 +19,17 @@ export function supplyLimit(
 
 export const TARGET_SHARD_SEC = 90;
 
+/** evalsPerSec 只算下棋的时间。传输越慢，一次下得越多，免得机器大部分时间在等网络。 */
 export function actorBudget(
   samples: number,
   reuse: number,
   evalsPerRow: number,
   evalsPerSec: number | null,
+  transferSec = 0,
 ) {
   if (evalsPerSec === null) return 64000;
   const halfRound = Math.floor(((samples / reuse) * evalsPerRow) / 2);
-  return Math.max(32000, Math.min(halfRound, Math.round(TARGET_SHARD_SEC * evalsPerSec)));
+  return Math.max(32000, Math.min(halfRound, Math.round(Math.max(TARGET_SHARD_SEC, transferSec) * evalsPerSec)));
 }
 
 // An actor using the current model must finish before the learner passes its last usable round.

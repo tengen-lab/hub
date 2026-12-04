@@ -36,7 +36,7 @@ export async function runSupply(
       .bind(run.id, at),
     db
       .prepare(
-        "SELECT node_id,actor_seconds,actor_evals,actor_rows FROM node_run_speeds WHERE run_id=? AND actor_evals>0",
+        "SELECT node_id,actor_seconds,COALESCE(actor_play_seconds,actor_seconds) AS play_seconds,actor_evals,actor_rows FROM node_run_speeds WHERE run_id=? AND actor_evals>0",
       )
       .bind(run.id),
     db
@@ -48,9 +48,14 @@ export async function runSupply(
   const speeds = new Map(
     rates.results.map((r) => [
       String(r.node_id),
-      Number(r.actor_evals) / Number(r.actor_seconds),
+      {
+        rate: Number(r.actor_evals) / Number(r.play_seconds),
+        transfer: Math.max(0, Number(r.actor_seconds) - Number(r.play_seconds)),
+      },
     ]),
   );
+  const shardSeconds = (node: { rate: number; transfer: number }, evals: number) =>
+    node.transfer + evals / node.rate;
   const recent = rates.results.reduce<{ rows: number; evals: number }>(
     (v, r) => ({
       rows: v.rows + Number(r.actor_rows),
@@ -64,16 +69,17 @@ export async function runSupply(
     run.samples_per_round,
     run.reuse,
     evalsPerRow,
-    speed,
+    speed?.rate ?? null,
+    speed?.transfer,
   );
   const estimatedRows = Math.max(1, Math.round(targetEvals / evalsPerRow));
-  const ownSeconds = speed ? targetEvals / speed : null;
+  const ownSeconds = speed ? shardSeconds(speed, targetEvals) : null;
   let sustainedRowsPerSec = 0;
   const arrivals = active.results.map((l) => {
     const leaseNodeId = String(l.node_id);
-    const rate = speeds.get(leaseNodeId);
+    const node = speeds.get(leaseNodeId);
     const evals = Number(l.evals);
-    const duration = rate && evals > 0 ? evals / rate : TARGET_SHARD_SEC;
+    const duration = node && evals > 0 ? shardSeconds(node, evals) : TARGET_SHARD_SEC;
     const rows = Number(l.rows);
     if (leaseNodeId !== nodeId && rows > 0 && duration > 0) {
       sustainedRowsPerSec += rows / duration;
