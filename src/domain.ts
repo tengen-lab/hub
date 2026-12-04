@@ -158,3 +158,28 @@ export interface LadderGame {
   second_ms: number;
   played_at: string;
 }
+
+/** 棋谱库里的一盘，从天元（历代内战从较新的权重）一侧记录。 */
+export interface LibraryGame {
+  id: string;
+  run_id: string;
+  arm: string | null;
+  milestone: number;
+  opponent: string;
+  /** "nodes 1000" 这样的计算量；权重之间的对局没有 */
+  search_limit: string | null;
+  first: boolean;
+  score: number;
+  ending: string;
+  opening: number | null;
+  rule: string;
+  moves: number[];
+  at: string;
+}
+
+export interface GameLibrary {
+  page_size: number;
+  /** 全部对局按对手汇总，不受筛选影响 */
+  tally: { opponent: string; wins: number; draws: number; losses: number }[];
+  games: LibraryGame[];
+}

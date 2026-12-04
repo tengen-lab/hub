@@ -1,17 +1,18 @@
 // 公开天梯：一家一行，同一把分数尺子；点开看各档算力和对每个对手的战绩。
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ladderGamesQuery } from "../api";
 import { sideName } from "../boards";
 import { int, pct } from "../format";
 import {
-  buildPublicBoard, expected, type Family, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, type Tally, thinkTime, versionText,
+  buildPublicBoard, expected, type Family, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, sum, type Tally, tallyText, thinkTime, versionText,
 } from "../public-ladder";
 import { replay } from "../store";
 import type { PublicLadder } from "../types";
 import { Ago, Measure, Section } from "../ui";
 import { niceTicks } from "./chart";
+import { CrossTable, type Versus, VersusKey, VersusList } from "./versus";
 
 const signed = (v: number) => (v <= -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const Limit = ({ p }: { p: RatedPlayer }) => {
@@ -31,7 +32,6 @@ const Split = ({ t }: { t: Tally }) => (
     {t.losses > 0 && <i className="l" style={{ flexGrow: t.losses }} />}
   </span>
 );
-const tallyText = (t: Tally) => `${t.wins}胜 ${t.draws}和 ${t.losses}负`;
 
 // ---------------------------------------------------------------- 一句话结论
 
@@ -87,12 +87,31 @@ function Track({ f, x }: { f: Family; x(elo: number): string }) {
   );
 }
 
+/** 一边倒的对手收成一行，需要时再展开。 */
+function Swept({ title, rows }: { title: string; rows: Versus[] }) {
+  if (!rows.length) return null;
+  if (rows.length === 1) return <VersusList action="看棋谱：" head={false} rows={rows} />;
+  return (
+    <details className="vs-more">
+      <summary><span>{title}的 {rows.length} 个对手</span><span className="num">{tallyText(sum(rows.map((r) => r.t)))}</span></summary>
+      <VersusList action="看棋谱：" head={false} rows={rows} />
+    </details>
+  );
+}
+
 function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(a: string, b: string): void }) {
-  const list = [...f.players, ...f.past.toSorted((a, b) => b.milestone! - a.milestone!)];
+  const newer = (a: RatedPlayer, b: RatedPlayer) => b.milestone! - a.milestone!;
+  const list = [...f.entering.toSorted(newer), ...f.players, ...f.past.toSorted(newer)];
   const [picked, setPicked] = useState(f.best.id);
   const player = list.find((p) => p.id === picked) ?? f.best;
   const rivals = [...player.records].map(([id, t]) => ({ p: board.players.get(id)!, t })).filter(({ p }) => p.engine !== f.id)
-    .sort((a, b) => b.p.elo - a.p.elo);
+    .sort((a, b) => b.p.elo - a.p.elo)
+    .map(({ p, t }): Versus => ({
+      id: p.id, t, expected: expected(player.elo - p.elo), onPick: () => onGames(player.id, p.id),
+      label: `${p.name} ${p.run_id ? versionText(p) : limitText(p.search_limit)}`,
+      name: <>{p.name} <small>{p.run_id ? versionText(p) : <Limit p={p} />}</small></>,
+    }));
+  const score = (r: Versus) => scoreOf(r.t);
   const { author, source, license, method } = f.best.details;
   return (
     <div className="sd-detail">
@@ -102,7 +121,7 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
           {list.map((p) => (
             <li key={p.id}>
               <button type="button" aria-pressed={p === player} onClick={() => setPicked(p.id)}>
-                <span>{f.ours && <>{versionText(p)} · </>}<Limit p={p} /></span>
+                <span>{f.ours ? versionText(p) : <Limit p={p} />}{p.provisional && <small> 定级中</small>}</span>
                 <span className="num">{signed(p.elo)} <small>± {Math.round(p.pm)}</small></span>
                 <span className="num sd-think"><Think p={p} /></span>
               </button>
@@ -110,24 +129,17 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
           ))}
         </ul>
         <p className="sd-about">
-          {(f.ours ? ["不看人类棋谱，自己和自己下棋训练"] : [author, method, license]).filter(Boolean).join(" · ")}
+          {(f.ours ? ["不看人类棋谱，自己和自己下棋训练", limitText(f.best.search_limit)] : [author, method, license]).filter(Boolean).join(" · ")}
           {source && <> · <a href={source} target="_blank" rel="noopener">源码</a></>}
           {f.best.run_id && <> · <Link to="/runs/$id" params={{ id: f.best.run_id }}>训练线</Link></>}
         </p>
       </div>
       <div>
-        <h3>{f.ours ? versionText(player) : limitText(player.search_limit)}的战绩</h3>
-        <ul className="sd-rivals">
-          {rivals.map(({ p, t }) => (
-            <li key={p.id}>
-              <button type="button" onClick={() => onGames(player.id, p.id)} aria-label={`看对 ${p.name} 的棋谱，${tallyText(t)}`}>
-                <span className="sd-rival">{p.name} <small>{p.run_id ? versionText(p) : <Limit p={p} />}</small></span>
-                <span className="num sd-tally">{tallyText(t)}</span>
-                <Split t={t} />
-              </button>
-            </li>
-          ))}
-        </ul>
+        <h3>{f.ours ? versionText(player) : limitText(player.search_limit)}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
+        <Swept title="全负" rows={rivals.filter((r) => score(r) === 0)} />
+        <VersusList action="看棋谱：" rows={rivals.filter((r) => score(r) > 0 && score(r) < 1)} />
+        <Swept title="全胜" rows={rivals.filter((r) => score(r) === 1)} />
+        <VersusKey />
       </div>
     </div>
   );
@@ -175,7 +187,8 @@ function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b:
                 <i className="lad-dot" aria-hidden="true" />
                 <span className="sd-name">
                   <b>{f.name}</b>
-                  <small>{versionText(best)} · <Limit p={best} />{best.provisional && " · 暂定"}</small>
+                  <small>{versionText(best)} · <Limit p={best} />{best.provisional && " · 定级中"}</small>
+                  {!best.provisional && f.entering.length > 0 && <small>{versionText(f.entering.reduce((a, b) => (b.milestone! > a.milestone! ? b : a)))}正在定级</small>}
                 </span>
                 <Track f={f} x={x} />
                 <span className="sd-elo num"><b>{signed(best.elo)}</b><small>± {Math.round(best.pm)}</small></span>
@@ -186,52 +199,6 @@ function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b:
           );
         })}
       </ol>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- 对阵表
-
-function CrossTable({ board, onGames }: { board: PublicBoard; onGames(a: string, b: string): void }) {
-  const [hover, setHover] = useState<[number, number] | null>(null);
-  const list = board.families;
-  return (
-    <div className="cross-wrap" tabIndex={0} role="region" aria-label="对阵表，可横向滚动">
-      <table className="cross" onPointerLeave={() => setHover(null)}>
-        <thead>
-          <tr>
-            <td />
-            {list.map((f, j) => (
-              <th key={f.id} scope="col" className={hover?.[1] === j ? "on" : undefined}><span className="num">{j + 1}</span><span className="sr">{f.name}</span></th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {list.map((f, i) => (
-            <tr key={f.id} className={f.ours ? "ours" : undefined}>
-              <th scope="row" className={hover?.[0] === i ? "on" : undefined}><span className="num">{i + 1}</span> {f.name}</th>
-              {list.map((g, j) => {
-                const t = f.best.records.get(g.best.id);
-                if (i === j) return <td key={g.id} className="self" />;
-                if (!t) return <td key={g.id} className="none" title="还没有对局">·</td>;
-                const score = scoreOf(t);
-                return (
-                  <td key={g.id} onPointerEnter={() => setHover([i, j])}>
-                    {/* 五成以下浅底深字，以上深底浅字，中间留一段空，文字始终看得清 */}
-                    <button type="button" className={score > 0.5 ? "dark" : undefined}
-                      style={{ "--score": `${Math.round(score > 0.5 ? 66 + (score - 0.5) * 48 : score * 50)}%` } as CSSProperties}
-                      title={`${f.name} 对 ${g.name}：${tallyText(t)}`} aria-label={`${f.name} 对 ${g.name}，得分率 ${pct(score, 0)}，${tallyText(t)}`}
-                      onClick={() => onGames(f.best.id, g.best.id)}>
-                      <b className="num">{Math.round(score * 100)}</b>
-                      <small className="num">{t.games}盘</small>
-                    </button>
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }
@@ -304,8 +271,12 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       <p className="lad-base">
         <Measure value="0" unit="分" /> = {board.zero.name} <Limit p={board.zero} /> · 共<Measure value={board.games} unit="盘" /> · <Ago t={data.updated_at} />更新 · <Link to="/guide">怎么算的</Link>
       </p>
-      <Section id="cross" title="对阵" note="各家最强档位两两对局的得分率（%），横行对竖列，墨色越深赢得越多。点格子看棋谱。">
-        <CrossTable board={board} onGames={onGames} />
+      <Section id="cross" title="对阵" note="各家最强档位两两对局的得分率（%），横行对竖列。蓝色是横行占优，橙色是竖列占优，盘数越少颜色越浅。点格子看棋谱。">
+        <CrossTable
+          items={board.families.map((f, i) => ({ id: f.best.id, name: f.name, short: String(i + 1), ours: f.ours }))}
+          tally={(a, b) => board.players.get(a.id)!.records.get(b.id)}
+          onPick={(a, b) => onGames(a.id, b.id)}
+        />
       </Section>
       <Section id="terms" title="比赛条件">
         <dl className="terms">

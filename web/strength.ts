@@ -51,6 +51,13 @@ export function wilson(p: number, n: number, z = Z): [number, number] {
   return [p <= 0 ? 0 : Math.max(0, mid - half), p >= 1 ? 1 : Math.min(1, mid + half)];
 }
 
+/** 标准正态分布函数，误差小于 1e-7（Abramowitz–Stegun 26.2.17）。 */
+export function normal(z: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const tail = Math.exp((-z * z) / 2) / Math.sqrt(2 * Math.PI) *
+    t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+  return z > 0 ? 1 - tail : tail;
+}
 export function rate(match: EvalMatch): Rate {
   const [lo, hi] = wilson(match.score, match.games);
   const elo = eloOf(match.score);

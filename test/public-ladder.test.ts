@@ -104,3 +104,39 @@ it("offers the newest evaluated checkpoint whose file still exists", async () =>
     run_id: "live", title: "Live", arm: "XQ_b6c512", seed: 17, milestone: 32, completed_at: now, sha256: "f", download: expect.stringContaining("live/32"),
   }]);
 });
+
+it("lists our games against other engines, filtered in the path and scored from our side", async () => {
+  const { ctx, post } = await setup();
+  const db = ctx.env.DB;
+  await db.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at) VALUES ('r','R','xiangqi','XQ_b6c512','2026-12-04','2026-12-04')`).run();
+  const ours = player("r:r800@e64", { engine: "r", run_id: "r", milestone: 800, search_limit: "evals 64" });
+  const older = player("r:r752@e64", { engine: "r", run_id: "r", milestone: 752, search_limit: "evals 64" });
+  const at = (g: ReturnType<typeof game>, minute: number) => ({ ...g, played_at: `2026-12-05T12:${10 + minute}:00+00:00` });
+  await post({ game: "xiangqi", conditions, players: [ours, older, player("a@n10", { name: "象眼" }), player("b@n10")], games: [
+    at(game(ours.id, "a@n10", 0, 1), 1), at(game("a@n10", ours.id, 0, 1), 2), at(game("b@n10", ours.id, 0, 0), 3),
+    at(game("a@n10", "b@n10", 0, 1), 4), at(game(ours.id, older.id, 0, 1), 5),
+  ] });
+  const sample = (game_id: string, opponent: string, result: string) => ({ game_id, opponent, result, rule: "standard", tengen_color: "white", moves: [4] });
+  await db.prepare(`INSERT INTO eval_results (run_id, milestone, status, games_played, sample_games_json, completed_at, created_at)
+    VALUES ('r',816,'completed',4,?1,'2026-12-04T00:00:00Z','2026-12-04')`).bind(JSON.stringify([
+    sample("s1", "Pikafish (nodes=100)", "draw"), sample("s2", "Pikafish (nodes=1)", "win"), sample("s3", "Checkpoint r800", "loss"),
+  ])).run();
+  const read = async (path: string) => (await ctx.request(`/api/v1/ladder/library/xiangqi/${path}`)).json<any>();
+
+  const all = await read("rivals/all/all/1");
+  expect(all.games.map((g: any) => [g.opponent, g.search_limit, g.milestone, g.first, g.score, g.arm, g.moves])).toEqual([
+    ["b@n10", "nodes 10", 800, false, 1, "XQ_b6c512", [1, 2, 3]], ["象眼", "nodes 10", 800, false, 0, "XQ_b6c512", [1, 2, 3]],
+    ["象眼", "nodes 10", 800, true, 1, "XQ_b6c512", [1, 2, 3]], ["Pikafish", "nodes 100", 816, false, 0.5, "XQ_b6c512", [4]],
+  ]);
+  const tally = [
+    { opponent: "象眼", wins: 1, draws: 0, losses: 1 }, { opponent: "Pikafish", wins: 0, draws: 1, losses: 0 }, { opponent: "b@n10", wins: 1, draws: 0, losses: 0 },
+  ];
+  expect(all.tally).toEqual(tally);
+  const wins = await read(`rivals/win/${encodeURIComponent("象眼")}/1`);
+  expect(wins.games.map((g: any) => g.id)).toEqual(["r:r800@e64|a@n10|0"]);
+  expect(wins.tally).toEqual(tally);
+  expect((await read("rivals/all/all/2")).games).toEqual([]);
+  expect((await read("checkpoints/all/all/1")).games.map((g: any) => [g.opponent, g.search_limit, g.score])).toEqual([["Checkpoint r800", null, 0]]);
+  for (const path of ["other/all/all/1", "rivals/won/all/1", "rivals/all/all/0", "rivals/all/all/x"])
+    expect((await ctx.request(`/api/v1/ladder/library/xiangqi/${path}`)).status).toBe(400);
+});

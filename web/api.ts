@@ -1,6 +1,6 @@
 // 请求、错误文案与 TanStack Query 查询定义。
-import { MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
-import type { AdminState, AuthMeta, LadderGame, Me, Overview, PublicLadder, RunDetail } from "./types";
+import { keepPreviousData, MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
+import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail } from "./types";
 
 export const POLL_MS = 30_000;
 
@@ -106,6 +106,20 @@ export const ladderGamesQuery = (a: string, b: string) =>
     queryKey: ["ladder-games", a, b],
     queryFn: async () =>
       (await api<{ games: LadderGame[] }>(`/api/v1/ladder/games/${encodeURIComponent(a)}/${encodeURIComponent(b)}`)).games,
+  });
+
+export interface LibraryFilter {
+  game: string;
+  kind: "rivals" | "checkpoints";
+  result: "all" | "win" | "draw" | "loss";
+  opponent: string;
+  page: number;
+}
+export const libraryQuery = ({ game, kind, result, opponent, page }: LibraryFilter) =>
+  queryOptions({
+    queryKey: ["library", game, kind, result, opponent, page],
+    queryFn: () => api<GameLibrary>(`/api/v1/ladder/library/${[game, kind, result, opponent, page].map(encodeURIComponent).join("/")}`),
+    placeholderData: keepPreviousData,
   });
 
 /** null 表示未登录。断网或服务端出错时抛错，保留原来的登录状态。 */

@@ -4,8 +4,10 @@ import type { EvalMatch } from "../src/strength";
 import type {
   ApprovalStatus,
   CostCurrency,
+  GameLibrary,
   LadderGame,
   LadderPlayer,
+  LibraryGame,
   NoticeKind,
   PublicLadder,
   RegistrationMode,
@@ -15,7 +17,7 @@ import type {
   WorkerRole,
 } from "../src/domain";
 
-export type { CostCurrency, EvalMatch, GameCatalogEntry, LadderGame, LadderPlayer, NoticeKind, PublicLadder, RegistrationMode, WorkerRole };
+export type { CostCurrency, EvalMatch, GameCatalogEntry, GameLibrary, LadderGame, LadderPlayer, LibraryGame, NoticeKind, PublicLadder, RegistrationMode, WorkerRole };
 
 export interface SampleGame {
   game_id: string;
@@ -199,6 +201,8 @@ export interface LeaseRow {
   last_evals_done: number;
   last_games_done: number;
   last_sps: number;
+  /** 按分配的开局组数算的总盘数；旧格式的评测没有 */
+  opening_games?: number | null;
   leased_at: string;
   heartbeat_at: string;
   node_name: string;

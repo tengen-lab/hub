@@ -7,7 +7,8 @@ import { ELO, fit, type Obs } from "../src/bradley-terry";
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
 /** 相差超过 1.65 倍标准差（单侧约 95% 把握）才算分得出高下。 */
 const SURE = 1.65;
-const MIN_GAMES = 30;
+/** 新选手先和每名对手各下一组，再补下实力接近的；不到这么多盘还在定级。 */
+const MIN_GAMES = 100;
 
 export interface Tally {
   games: number;
@@ -16,6 +17,9 @@ export interface Tally {
   losses: number;
 }
 export const scoreOf = (t: Tally) => (t.wins + t.draws / 2) / t.games;
+export const tallyText = (t: Tally) => `${t.wins}胜 ${t.draws}和 ${t.losses}负`;
+export const sum = (list: Tally[]): Tally =>
+  list.reduce((a, b) => ({ games: a.games + b.games, wins: a.wins + b.wins, draws: a.draws + b.draws, losses: a.losses + b.losses }), { games: 0, wins: 0, draws: 0, losses: 0 });
 
 export interface RatedPlayer extends LadderPlayer {
   elo: number;
@@ -33,9 +37,10 @@ export interface Family {
   id: string;
   name: string;
   ours: boolean;
-  /** 从强到弱；同一条训练线只列最近一次参赛的轮次，更早的放在 past */
+  /** 从强到弱；同一条训练线只列最近一次定完级的轮次，更早的放在 past，更新的放在 entering */
   players: RatedPlayer[];
   past: RatedPlayer[];
+  entering: RatedPlayer[];
   best: RatedPlayer;
   /** 名次范围，误差分不开时是一段 */
   rank: [number, number];
@@ -106,12 +111,14 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
   const groups = new Map<string, RatedPlayer[]>();
   for (const p of players) groups.set(p.engine, [...(groups.get(p.engine) ?? []), p]);
   const families = [...groups.values()].map((list): Family => {
-    const newest = Math.max(...list.map((p) => p.milestone ?? 0));
-    const current = list.filter((p) => (p.milestone ?? 0) === newest).sort((a, b) => b.elo - a.elo);
+    const round = (p: RatedPlayer) => p.milestone ?? 0;
+    const rated = list.filter((p) => !p.provisional);
+    const newest = Math.max(...(rated.length ? rated : list).map(round));
+    const current = list.filter((p) => round(p) === newest).sort((a, b) => b.elo - a.elo);
     const [best] = current;
     return {
       id: best.engine, name: best.name, ours: best.run_id !== null, players: current,
-      past: list.filter((p) => !current.includes(p)), best, rank: [1, 1],
+      past: list.filter((p) => round(p) < newest), entering: list.filter((p) => round(p) > newest), best, rank: [1, 1],
     };
   }).sort((a, b) => b.best.elo - a.best.elo);
   for (const f of families) {
@@ -135,7 +142,7 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
 
 export const rankText = ([from, to]: [number, number]) => (from === to ? String(from) : `${from}–${to}`);
 
-const LIMIT: Record<string, [string, string]> = { nodes: ["每步", "节点"], depth: ["搜", "层"], evals: ["每步", "次评估"] };
+const LIMIT: Record<string, [string, string]> = { nodes: ["每步", "节点"], visits: ["每步", "次搜索"], depth: ["搜", "层"], evals: ["每步", "次评估"] };
 export function limitParts(limit: string): { before: string; value: string; unit: string } {
   const [kind, amount] = limit.split(" ");
   const [before, unit] = LIMIT[kind] ?? ["", kind];

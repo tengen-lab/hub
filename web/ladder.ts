@@ -47,6 +47,8 @@ export interface Ladder {
   entries: LadderEntry[];
   /** 和其他选手没有共同对手、排不进来的权重数 */
   unlinked: number;
+  /** 两名选手分数差的约 95% 误差半宽。不能用各自的误差相加：它们有共同的对手。 */
+  gap(a: string, b: string): number;
 }
 export interface LadderPool {
   key: string;
@@ -120,7 +122,7 @@ export function buildLadder(pool: LadderPool, focusNet?: string): Ladder {
       },
     });
   }
-  if (!nets.size) return { entries: [], unlinked: 0 };
+  if (!nets.size) return { entries: [], unlinked: 0, gap: () => 0 };
 
   // 只有连在一起的战绩才能比较。优先选有外部档位的一组，再比较权重数。
   const parent = new Map<string, string>([...nets.keys(), ...anchors.keys()].map(k => [k, k]));
@@ -199,12 +201,14 @@ export function buildLadder(pool: LadderPool, focusNet?: string): Ladder {
   return {
     entries: [...entries, ...rated].sort((a, b) => b.elo - a.elo),
     unlinked: nets.size - netIds.length,
+    gap: (a, b) => 2 * Math.sqrt(variance(index.get(a)!, index.get(b)!)) * ELO,
   };
 }
 
 export interface CheckpointHistory {
   rule: string | null;
   points: NetEntry[];
+  gap: Ladder["gap"];
 }
 
 export function checkpointHistory(run: RatedRun, pools: LadderPool[], getLadder: (pool: LadderPool) => Ladder = buildLadder): CheckpointHistory | null {
@@ -215,10 +219,11 @@ export function checkpointHistory(run: RatedRun, pools: LadderPool[], getLadder:
     const pointsFrom = (board: Ladder) => board.entries.filter((e): e is NetEntry =>
       e.kind === "net" && e.run.id === run.id && e.budget === latest.match.our_budget);
     const focus = netId(run, latest.milestone, latest.match.our_budget);
-    let points = pointsFrom(getLadder(pool));
-    if (!points.some(e => e.id === focus)) points = pointsFrom(buildLadder(pool, focus));
+    let board = getLadder(pool);
+    if (!pointsFrom(board).some(e => e.id === focus)) board = buildLadder(pool, focus);
+    const points = pointsFrom(board);
     if (points.length >= 2 && points.length > (best?.points.length ?? 0)) {
-      best = { rule: pool.rule, points: points.sort((a, b) => a.milestone - b.milestone) };
+      best = { rule: pool.rule, points: points.sort((a, b) => a.milestone - b.milestone), gap: board.gap };
     }
   }
   return best;

@@ -23,6 +23,14 @@ const connectSearch = (s: Record<string, unknown>): { user_code?: string; token?
   ...(typeof s.error === "string" ? { error: s.error } : {}),
 });
 
+interface GamesSearch {
+  game?: string;
+  kind?: "checkpoints";
+  result?: "win" | "draw" | "loss";
+  opponent?: string;
+  page?: string;
+}
+
 const routeTree = root.addChildren([
   createRoute({ getParentRoute: () => root, path: "/", component: Home }),
   createRoute({
@@ -45,6 +53,13 @@ const routeTree = root.addChildren([
     getParentRoute: () => root,
     path: "/games",
     component: lazyRouteComponent(() => import("./pages/games"), "Games"),
+    validateSearch: (s: Record<string, unknown>): GamesSearch => ({
+      ...(typeof s.game === "string" ? { game: s.game } : {}),
+      ...(s.kind === "checkpoints" ? { kind: s.kind } : {}),
+      ...(s.result === "win" || s.result === "draw" || s.result === "loss" ? { result: s.result } : {}),
+      ...(typeof s.opponent === "string" ? { opponent: s.opponent } : {}),
+      ...(Number(s.page) > 1 ? { page: String(Math.floor(Number(s.page))) } : {}),
+    }),
   }),
   createRoute({
     getParentRoute: () => root,

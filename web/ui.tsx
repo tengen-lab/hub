@@ -247,3 +247,21 @@ export function ActionButton({
     </button>
   );
 }
+
+export const DataTable = ({ head, rows }: { head: string[]; rows: (string | number)[][] }) =>
+  rows.length ? (
+    <details className="twin">
+      <summary>查看数据表</summary>
+      <Table head={head.map(numeric)}>
+        {rows.map((r) => (
+          <tr key={r[0]}>
+            {r.map((c, i) => (
+              <td key={i} className={i === 0 ? "num r" : "num r unit-text"}>
+                {c}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </Table>
+    </details>
+  ) : null;

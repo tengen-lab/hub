@@ -193,6 +193,8 @@ export async function getRunDetail(env: Env, runId: string) {
     env.DB.prepare(
       `SELECT l.id, l.node_id, l.role, l.task_kind, l.status, l.model_round, l.milestone,
               l.last_evals_done, l.last_games_done, l.last_sps,
+              (SELECT 2*SUM(o.value->>'$.pairs') FROM eval_results e JOIN json_each(e.opponents_json) o
+                WHERE l.task_kind='eval_milestone' AND e.id=l.evaluation_id) AS opening_games,
               l.leased_at, l.heartbeat_at, n.node_name
        FROM task_leases l
        JOIN worker_nodes n ON n.id = l.node_id

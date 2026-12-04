@@ -18,6 +18,8 @@ export interface ChartSeries {
   faint?: ChartPoint[];
   dots?: boolean;
   bars?: boolean;
+  /** 误差画成连续的浅色带。个别误差特别大的点不撑开纵轴，超出部分裁掉 */
+  band?: boolean;
 }
 export interface TipRow {
   cls?: string;
@@ -87,7 +89,11 @@ function layout(spec: ChartSpec, w: number, h: number) {
     x1 += 0.5;
   }
   const ys = spec.series
-    .flatMap((s) => [...s.points, ...(s.faint ?? [])].flatMap((p) => [p.y, p.lo, p.hi]))
+    .flatMap((s) => {
+      const spread = (p: ChartPoint) => (finite(p.lo) && finite(p.hi) ? p.hi - p.lo : 0);
+      const typical = s.points.map(spread).sort((a, b) => a - b)[s.points.length >> 1];
+      return [...s.points, ...(s.faint ?? [])].flatMap((p) => (s.band && spread(p) > 1.5 * typical ? [p.y] : [p.y, p.lo, p.hi]));
+    })
     .filter(finite);
   const log = Boolean(spec.yLog) && Math.min(...ys) > 0;
   const refs = spec.refLine ? [spec.refLine.y] : [];
@@ -155,7 +161,13 @@ function Series({ s, g, w }: { s: ChartSeries; g: Layout; w: number }) {
   return (
     <>
       {s.faint && <path className={`c-faint ${s.cls}`} d={pathOf(s.faint, g)} />}
-      {s.points.map((p) =>
+      {s.band && (
+        <path
+          className="c-band"
+          d={`${pathOf(s.points.map((p) => ({ x: p.x, y: p.hi ?? p.y })), g)}${pathOf(s.points.toReversed().map((p) => ({ x: p.x, y: p.lo ?? p.y })), g).replace("M", "L")}Z`}
+        />
+      )}
+      {!s.band && s.points.map((p) =>
         finite(p.lo) && finite(p.hi) && p.y !== null ? (
           <path
             key={p.x}

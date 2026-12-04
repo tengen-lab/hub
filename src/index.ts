@@ -35,6 +35,7 @@ import {
   profilePermissions,
 } from "./auth";
 import { getDashboardOverview, getRunDetail } from "./dashboard";
+import { getLibrary } from "./library";
 import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
@@ -143,6 +144,11 @@ app.get("/api/v1/runs/:id{.*}", async (c) => {
 app.get("/api/v1/ladder/:game", async (c) => {
   const ladder = await getPublicLadder(c.env, c.req.param("game"));
   return ladder ? c.json(ladder) : c.json({ error: "Ladder not found" }, 404);
+});
+
+app.get("/api/v1/ladder/library/:game/:kind/:result/:opponent/:page", async (c) => {
+  const library = await getLibrary(c.env, c.req.param());
+  return library ? c.json(library) : c.json({ error: "invalid_filter" }, 400);
 });
 
 app.get("/api/v1/ladder/games/:a/:b", async (c) => c.json({ games: await getLadderGames(c.env, c.req.param("a"), c.req.param("b")) }));

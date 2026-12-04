@@ -51,6 +51,14 @@ describe("public ladder", () => {
     expect(buildPublicBoard({ ...data, pairs: [] })).toBeNull();
   });
 
+  it("keeps the last settled checkpoint as the headline while a newer one is being placed", () => {
+    const data = ladder([[player("a@n1"), 0], [player("b@n1"), 100], [net(16), 50], [net(32), 60]], 200);
+    const few = data.pairs.map((x) => (x.first === "net32" || x.second === "net32" ? { ...x, wins: x.wins / 20, losses: x.losses / 20 } : x));
+    const us = (pairs: typeof few) => buildPublicBoard({ ...data, pairs })!.families.find((f) => f.ours)!;
+    expect([us(few).best.id, us(few).entering.map((x) => x.id), us(few).past]).toEqual(["net16", ["net32"], []]);
+    expect([us(data.pairs).best.id, us(data.pairs).entering, us(data.pairs).past.map((x) => x.id)]).toEqual(["net32", [], ["net16"]]);
+  });
+
   it("handles a pool where everyone drew", () => {
     const board = buildPublicBoard(ladder([[player("a@n1"), 0], [player("b@n1"), 0]], 2))!;
     expect(board.high - board.low).toBeLessThan(1e-6);

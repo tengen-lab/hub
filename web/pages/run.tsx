@@ -11,20 +11,20 @@ import { NoticeList } from "../components/notices";
 import { demoData, isDemoId } from "../demo";
 import { cnText, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
-import { checkpointHistory, ladderPools, type CheckpointHistory } from "../ladder";
+import { CheckpointStrength } from "../components/checkpoint-strength";
+import { checkpointHistory, ladderPools } from "../ladder";
 import { recentMachines } from "../machine-timing";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
   eloText,
   type RatedPoint,
-  ruleShort,
   splitLossIsSynthetic,
   type StrengthSummary,
   summarize,
 } from "../strength";
 import type { RoundMetric, RunDetail, SampleGame } from "../types";
-import { ActionButton, Ago, DemoChip, Facts, Measure, numeric, Seg, Stamp, Status, Table } from "../ui";
+import { ActionButton, Ago, DataTable, DemoChip, Facts, Measure, numeric, Seg, Stamp, Status, Table } from "../ui";
 
 // ---------------------------------------------------------------- 曲线设置
 
@@ -105,24 +105,6 @@ function Panel({
   );
 }
 
-const DataTable = ({ head, rows }: { head: string[]; rows: (string | number)[][] }) =>
-  rows.length ? (
-    <details className="twin">
-      <summary>查看数据表</summary>
-      <Table head={head.map(numeric)}>
-        {rows.map((r) => (
-          <tr key={r[0]}>
-            {r.map((c, i) => (
-              <td key={i} className={i === 0 ? "num r" : "num r unit-text"}>
-                {c}
-              </td>
-            ))}
-          </tr>
-        ))}
-      </Table>
-    </details>
-  ) : null;
-
 const wdl = (m: RatedPoint["match"], sep = " / ") =>
   m.wins === null ? "—" : [m.wins, m.draws, m.losses].join(sep);
 
@@ -130,141 +112,6 @@ const wdl = (m: RatedPoint["match"], sep = " / ") =>
 
 type Metric = "win" | "elo";
 const CHECKPOINTS = "checkpoints";
-
-const ladderScore = (elo: number, pm: number) => `${int(Math.round(elo))}${pm ? ` ± ${int(Math.round(pm))}` : ""}`;
-
-function CheckpointStrength({
-  d,
-  history,
-  picked,
-  onPick,
-}: {
-  d: RunDetail;
-  history: CheckpointHistory;
-  picked: number | undefined;
-  onPick(round: number): void;
-}) {
-  const { points, rule } = history;
-  const latest = points.at(-1)!;
-  const p = points.find((n) => n.milestone === picked) ?? latest;
-  const i = points.indexOf(p);
-  const e = d.evals.find((x) => x.milestone === p.milestone);
-  const rivals = p.records
-    .flatMap((r) => points.filter((n) => n.id === r.opponent).map((n) => ({ round: n.milestone, r })))
-    .sort((a, b) => b.round - a.round);
-  const spec: ChartSpec = {
-    label: "历代权重天梯分",
-    empty: "还没有评测结果",
-    xFmt: int,
-    xInt: true,
-    yFmt: int,
-    series: [
-      {
-        cls: "ink",
-        dots: true,
-        points: points.map((n) => ({
-          x: n.milestone,
-          y: n.elo,
-          lo: n.elo - n.pm,
-          hi: n.elo + n.pm,
-        })),
-      },
-    ],
-    marks: [{ x: latest.milestone, kind: "ring", text: "最新" }],
-    tipTitle: (x) => `第${int(x)}轮`,
-    tip: (x) => {
-      const n = points.find((q) => q.milestone === x)!;
-      return [
-        { cls: "ink", name: "天梯分", value: ladderScore(n.elo, n.pm) },
-        { name: "对局", value: <Measure value={int(n.games)} unit="盘" /> },
-      ];
-    },
-  };
-  return (
-    <>
-      <div className="strength">
-        <Chart
-          id="c-checkpoints"
-          spec={spec}
-          height={460}
-          selected={p.milestone}
-          onSelect={onPick}
-        />
-        <aside className="ev" aria-label="评测详情">
-          <div className="ev-head">
-            <h3 className="num">第{int(p.milestone)}轮</h3>
-            {p === latest && <span className="tag">最新</span>}
-            <span className="ev-step">
-              <button
-                className="btn small"
-                aria-label="上一次评测"
-                disabled={i === 0}
-                onClick={() => onPick(points[i - 1].milestone)}
-              >
-                ←
-              </button>
-              <button
-                className="btn small"
-                aria-label="下一次评测"
-                disabled={p === latest}
-                onClick={() => onPick(points[i + 1].milestone)}
-              >
-                →
-              </button>
-            </span>
-          </div>
-          <p className="ev-win num">
-            <b>{int(Math.round(p.elo))}</b>
-            <span>± {int(Math.round(p.pm))} · {p.elo === 0 ? "起点" : "天梯分"}</span>
-          </p>
-          <dl className="ev-facts">
-            {rule && (
-              <div>
-                <dt>规则</dt>
-                <dd>{ruleShort(rule)}</dd>
-              </div>
-            )}
-            <div>
-              <dt>天梯对局</dt>
-              <dd className="num"><Measure value={int(p.games)} unit="盘" /></dd>
-            </div>
-            {e?.completed_at && (
-              <div>
-                <dt>完成于</dt>
-                <dd>
-                  <Stamp t={e.completed_at} />
-                </dd>
-              </div>
-            )}
-          </dl>
-          <h4 className="ev-rivals-head">对历代权重</h4>
-          <ul className="ev-rivals">
-            {rivals.map(({ round, r }) => (
-              <li key={round} title={`${r.wins}胜 ${r.draws}和 ${r.losses}负`}>
-                <button type="button" onClick={() => onPick(round)}>
-                  <span className="num">第{int(round)}轮</span>
-                  <span className="lad-bar" aria-hidden="true"><i style={{ width: pct(r.score) }} /></span>
-                  <b className="num">{pct(r.score, 0)}</b>
-                  <Measure value={int(r.games)} unit="盘" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        </aside>
-      </div>
-      <DataTable
-        head={["轮次", "天梯分", "盘数"]}
-        rows={points
-          .toReversed()
-          .map((n) => [
-            `第${int(n.milestone)}轮`,
-            ladderScore(n.elo, n.pm),
-            int(n.games),
-          ])}
-      />
-    </>
-  );
-}
 
 function strengthSpec({ group, latest, strongest }: StrengthSummary, metric: Metric): ChartSpec {
   const points = group?.points ?? [];
@@ -479,11 +326,17 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
     (!anchor || anchor === CHECKPOINTS || !group);
   const pending = d.evals.filter((e) => e.status !== "completed");
   const wait = pending.length
-    ? pending.map((e) => (
-        <p key={e.milestone} className="ev-wait">
-          <span className="num">第{e.milestone}轮</span><Status s={e.status} />
-        </p>
-      ))
+    ? pending.map((e) => {
+        const job = d.active_leases.find((l) => l.task_kind === "eval_milestone" && l.milestone === e.milestone);
+        // 五子棋每组开局按三种规则各下一遍，总盘数另算，这里只报已下的
+        const total = gameSpec(d.run.game)?.kind === "gomoku" ? null : job?.opening_games;
+        return (
+          <p key={e.milestone} className="ev-wait">
+            <span className="num">第{e.milestone}轮</span><Status s={e.status} />
+            {job && job.last_games_done > 0 && <span className="num">已下 {int(job.last_games_done)}{total ? ` / ${int(total)}` : ""} 盘</span>}
+          </p>
+        );
+      })
     : null;
   if (!checkpoints && (!group || !latest))
     return wait || <p className="quiet">还没有评测结果。</p>;
