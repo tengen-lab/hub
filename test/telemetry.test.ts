@@ -8,7 +8,7 @@ import {
   verdict,
 } from "./training";
 import { upload } from "./helpers";
-import { cleanTimings, summarizeActors, timingFields } from "../src/telemetry";
+import { cleanTimings, overviewTelemetry, summarizeActors, timingFields } from "../src/telemetry";
 
 it("accepts nonnegative inference measurements without counting inference twice in run time", () => {
   const timings = { run: 8, total: 10, inference: 3.25, avg_inference_batch: 12.5 };
@@ -17,6 +17,13 @@ it("accepts nonnegative inference measurements without counting inference twice 
   for (const invalid of [-0.5, Infinity, NaN, "6", true]) {
     expect(cleanTimings({ inference: invalid, avg_inference_batch: invalid, run: 8 })).toEqual({ run: 8 });
   }
+});
+
+it("charts only what the learner measured and averages model age over shards", () => {
+  const actor = (shards: number, avg_age: number) => ({ node_id: "a", shards, avg_age, rows: 10, evals_per_sec: 1, busy_pct: 1, seconds: {}, wait_reason: null });
+  const raw = { learner: { node_id: "l", versions: {}, wait_reason: null, timings: cleanTimings({ steps: 0, grad_norm: 0.123456789, draws: 3, first_wins: 2.5, policy_top1: 1.2, fresh_policy_top1: 0.5, lr: NaN }) }, actors: [actor(3, 1), actor(1, 5)], before_learning: 1 };
+  expect(overviewTelemetry(JSON.stringify(raw))?.learning).toEqual({ steps: 0, grad_norm: 0.12346, draws: 3, fresh_policy_top1: 0.5, model_age: 2 });
+  expect(overviewTelemetry(JSON.stringify({ ...raw, learner: { ...raw.learner, timings: null }, actors: [] }))?.learning).toEqual({});
 });
 
 it("weights reported GPU batch sizes by verified evaluations within each actor", () => {

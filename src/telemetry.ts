@@ -28,6 +28,14 @@ const values = [
   "grad_norm",
   "weight_norm",
   "max_deviation_ratio",
+  "game_length_p10",
+  "game_length_p50",
+  "game_length_p90",
+  "fresh_loss_policy",
+  "fresh_loss_value",
+  "fresh_policy_top1",
+  "fresh_value_accuracy",
+  "policy_top1",
 ] as const;
 const counts = [
   "evals",
@@ -46,7 +54,12 @@ const counts = [
   "shards_rejected",
   "spotcheck_moves",
   "self_check_outliers",
+  "first_wins",
+  "draws",
+  "first_losses",
+  "fresh_positions",
 ] as const;
+const MAX: Partial<Record<(typeof values)[number], number>> = { gpu_util_pct: 100, fresh_policy_top1: 1, fresh_value_accuracy: 1, policy_top1: 1 };
 const verification = ["replay", "recompute", "research"] as const;
 type NumericKey = (typeof values)[number] | (typeof counts)[number];
 export type Timings = Partial<Record<NumericKey, number>> & {
@@ -72,7 +85,7 @@ export function cleanTimings(input: unknown): Timings | null {
   const t: Timings = {};
   for (const k of values) {
     const v = input[k];
-    if (number(v) && (k !== "gpu_util_pct" || v <= 100)) t[k] = v;
+    if (number(v) && v <= (MAX[k] ?? Infinity)) t[k] = v;
   }
   for (const k of counts) {
     const v = input[k];
@@ -263,6 +276,21 @@ export function summarizeActors(
     };
   });
 }
+/** 训练页画图用的一轮指标。这一轮没有上报的不放进来。 */
+const CHARTED = [
+  "grad_norm", "lr", "weight_norm", "steps", "avg_game_length", "game_length_p10", "game_length_p90", "replay_window", "max_deviation_ratio", "shards_rejected",
+  "first_wins", "draws", "first_losses", "fresh_loss_policy", "fresh_loss_value", "fresh_policy_top1", "fresh_value_accuracy", "policy_top1",
+] as const;
+function learning(t: Timings | null, actors: ActorSummary[]) {
+  const out: Partial<Record<(typeof CHARTED)[number] | "model_age", number>> = {};
+  for (const k of CHARTED) {
+    const v = t?.[k];
+    if (v !== undefined) out[k] = Number(v.toPrecision(5));
+  }
+  const shards = actors.reduce((n, a) => n + a.shards, 0);
+  if (shards) out.model_age = actors.reduce((n, a) => n + a.avg_age * a.shards, 0) / shards;
+  return out;
+}
 export function overviewTelemetry(raw: string | null) {
   if (!raw) return null;
   const { learner, actors, before_learning }: RoundTelemetry = JSON.parse(raw);
@@ -293,11 +321,13 @@ export function overviewTelemetry(raw: string | null) {
         };
   return {
     phases,
+    learning: learning(t, actors),
     machines: [
       machineTiming(learner, "learner"),
       ...actors.map((a) => ({
         node_id: a.node_id,
         role: "actor" as const,
+        rows: a.rows,
         rate: a.evals_per_sec,
         busy_pct: a.busy_pct,
         wait_sec: a.seconds.wait_before ?? null,

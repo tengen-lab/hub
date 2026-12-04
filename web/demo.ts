@@ -137,9 +137,10 @@ export function demoData(): DemoData {
         created_at: iso(hourAt(i)),
         ...(c.id === "demo-gm15" && i > c.round - 10 ? { telemetry: {
           phases: { wait: 0, verify: 12, train: 57, transfer: 8, other: 2 },
+          learning: { grad_norm: 0.8 + r() * 0.3, lr: 2.5e-4, weight_norm: 400 + i / 10, steps: 128, avg_game_length: 60 + r() * 4, max_deviation_ratio: 0.1, model_age: 1 + r() },
           machines: [
             { node_id: "node_demo1", role: "learner", rate: 24, busy_pct: 100, wait_sec: 0, wait_reason: null },
-            { node_id: "node_demo2", role: "actor", rate: 9820, busy_pct: 78 + i % 7, wait_sec: 4 + i % 7, wait_reason: "enough_workers" },
+            { node_id: "node_demo2", role: "actor", rows: 8000, rate: 9820, busy_pct: 78 + i % 7, wait_sec: 4 + i % 7, wait_reason: "enough_workers" },
           ],
         } } : {}),
       });

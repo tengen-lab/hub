@@ -4,13 +4,13 @@ import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { api, ApiError, runQuery } from "../api";
 import { gameSpec } from "../boards";
-import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, ema, tickCn } from "../components/chart";
+import { Chart, type ChartSpec } from "../components/chart";
 import { GameSummary } from "../components/game-summary";
 import { collectKifu, type Kifu, KifuCard } from "../components/kifu";
-import { NoticeList } from "../components/notices";
+import { RunTraining } from "../components/run-training";
 import { RunUsage } from "../components/run-usage";
 import { demoData, isDemoId } from "../demo";
-import { cnText, fmtP, int, parseJson, pct, roundText, STATUS } from "../format";
+import { int, parseJson, pct, roundText, STATUS } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
 import { checkpointHistory, ladderPools } from "../ladder";
@@ -19,84 +19,11 @@ import {
   anchorText,
   eloText,
   type RatedPoint,
-  splitLossIsSynthetic,
   type StrengthSummary,
   summarize,
 } from "../strength";
-import type { RoundMetric, RunDetail, SampleGame } from "../types";
+import type { RunDetail, SampleGame } from "../types";
 import { ActionButton, DataTable, DemoChip, Measure, Seg, Stamp, Status } from "../ui";
-
-// ---------------------------------------------------------------- 曲线设置
-
-interface Axis {
-  name: string;
-  value(m: RoundMetric): number;
-  tick(v: number): string;
-  read(v: number): ReactNode;
-}
-const AXES = {
-  round: { name: "轮次", value: (m) => m.round, tick: int, read: (v) => `第${int(v)}轮` },
-  evals: { name: "累计评估", value: (m) => m.total_evals, tick: tickCn, read: (v) => <Measure value={v} unit="次评估" /> },
-  pflops: {
-    name: "PetaFLOPs",
-    value: (m) => m.total_flops / 1e15,
-    tick: fmtP,
-    read: (v) => <Measure value={fmtP(v)} unit="PFLOPs" />,
-  },
-} satisfies Record<string, Axis>;
-
-interface Prefs {
-  x: keyof typeof AXES;
-  y: "linear" | "log";
-  ema: "0" | "0.6" | "0.9";
-}
-
-function usePrefs() {
-  const [prefs, setPrefs] = useState<Prefs>(() => ({
-    x: "round",
-    y: "linear",
-    ema: "0",
-    ...parseJson<Partial<Prefs>>(localStorage.getItem("tengen-chart"), {}),
-  }));
-  const update = (patch: Partial<Prefs>) => {
-    const next = { ...prefs, ...patch };
-    localStorage.setItem("tengen-chart", JSON.stringify(next));
-    setPrefs(next);
-  };
-  return [prefs, update] as const;
-}
-
-const NO_FLOPS = "当前驱动未上报计算量，请改用轮次或累计评估作为横轴";
-const missingFlops = (d: RunDetail, p: Prefs) =>
-  p.x === "pflops" && d.metrics.length > 0 && !d.metrics.at(-1)!.total_flops;
-
-const f3 = (v: number) => v.toFixed(3);
-const num3 = (v: number) => Number(v.toPrecision(3)).toString();
-
-function Panel({
-  id,
-  title,
-  now,
-  legend,
-  spec,
-}: {
-  id: string;
-  title: string;
-  now?: ReactNode;
-  legend?: ReactNode;
-  spec: ChartSpec;
-}) {
-  return (
-    <figure className="panel">
-      <figcaption>
-        <h4>{title}</h4>
-        <span className="panel-now num">{now}</span>
-      </figcaption>
-      <Chart id={id} spec={spec} />
-      {legend && <div className="panel-legend">{legend}</div>}
-    </figure>
-  );
-}
 
 const wdl = (m: RatedPoint["match"], sep = " / ") =>
   m.wins === null ? "—" : [m.wins, m.draws, m.losses].join(sep);
@@ -297,25 +224,25 @@ function Evaluation({
   );
 }
 
-function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
+/** 历代权重的天梯分，棋力页和训练页共用 */
+function useHistory(d: RunDetail, demo: boolean) {
   const { overview } = useOverview();
+  const cluster = import.meta.env.DEV && demo ? demoData().overview : overview;
+  return useMemo(() => {
+    const run = { ...d.run, status: d.run.status === "archived" ? ("completed" as const) : d.run.status, ratings: d.evals };
+    const runs = [...(cluster?.runs ?? []).filter((r) => r.id !== run.id), run];
+    return checkpointHistory(run, ladderPools(runs));
+  }, [d.run, d.evals, cluster?.runs]);
+}
+
+function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   const [anchor, setAnchor] = useState<string>();
   const [metric, setMetric] = useState<Metric>("win");
   const [picked, setPicked] = useState<number>();
   const summary = useMemo(() => summarize(d.evals, anchor), [d.evals, anchor]);
   const spec = useMemo(() => strengthSpec(summary, metric), [summary, metric]);
   const { groups, group, latest, strongest } = summary;
-  const cluster = import.meta.env.DEV && demo ? demoData().overview : overview;
-  const history = useMemo(() => {
-    const run = {
-      ...d.run,
-      status:
-        d.run.status === "archived" ? ("completed" as const) : d.run.status,
-      ratings: d.evals,
-    };
-    const runs = [...(cluster?.runs ?? []).filter((r) => r.id !== run.id), run];
-    return checkpointHistory(run, ladderPools(runs));
-  }, [d.run, d.evals, cluster?.runs]);
+  const history = useHistory(d, demo);
   const checkpoints =
     history &&
     (!anchor || anchor === CHECKPOINTS || !group);
@@ -435,161 +362,6 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   );
 }
 
-// ---------------------------------------------------------------- 训练遥测
-
-function telemetrySpecs(d: RunDetail, prefs: Prefs) {
-  const ax: Axis = AXES[prefs.x];
-  const ms = missingFlops(d, prefs) ? [] : d.metrics;
-  const alpha = Number(prefs.ema);
-  const xs = ms.map(ax.value);
-  const at = (x: number) => ms[xs.indexOf(x)];
-  const base = {
-    xFmt: ax.tick,
-    xInt: prefs.x !== "pflops",
-    empty: missingFlops(d, prefs) ? NO_FLOPS : "学习节点完成第1轮后，这里会出现曲线",
-    notes: d.notices.flatMap((n) => {
-      const i = ms.findIndex((m) => m.round === n.round);
-      return i < 0 ? [] : [{ x: xs[i], text: n.body.length > 48 ? `${n.body.slice(0, 48)}…` : n.body }];
-    }),
-    tipTitle: (x: number) => <>第{at(x).round}轮{prefs.x !== "round" && <> · {ax.read(x)}</>}</>,
-  };
-  const series = (values: number[], cls: string): ChartSeries => {
-    const raw: ChartPoint[] = xs.map((x, i) => ({ x, y: values[i] }));
-    if (!alpha) return { cls, points: raw };
-    const smooth = ema(values, alpha);
-    return { cls, points: xs.map((x, i) => ({ x, y: smooth[i] })), faint: raw };
-  };
-  const read = (s: ChartSeries, x: number) => f3(s.points.find((p) => p.x === x)?.y ?? NaN);
-  const log = prefs.y === "log";
-
-  const total = series(
-    ms.map((m) => m.loss_total),
-    "s1",
-  );
-  const policy = series(
-    ms.map((m) => m.loss_policy),
-    "s1",
-  );
-  const value = series(
-    ms.map((m) => m.loss_value),
-    "s2",
-  );
-  const smoothed = alpha ? "（平滑后）" : "";
-
-  const specs = {
-    total: {
-      ...base,
-      label: "总损失",
-      yLog: log,
-      yFmt: num3,
-      series: [total],
-      tip: (x) => [
-        ...(alpha ? [{ cls: "s1", value: read(total, x), name: "总损失（平滑后）" }] : []),
-        { cls: "s1", value: f3(at(x).loss_total), name: "总损失" },
-      ],
-    },
-    split: {
-      ...base,
-      label: "策略损失与价值损失",
-      yLog: log,
-      yMin: log ? undefined : 0,
-      yFmt: num3,
-      series: [policy, value],
-      tip: (x) => [
-        { cls: "s1", value: read(policy, x), name: `策略${smoothed}` },
-        { cls: "s2", value: read(value, x), name: `价值${smoothed}` },
-      ],
-    },
-  } satisfies Record<string, ChartSpec>;
-  return { ms, specs };
-}
-
-function Telemetry({
-  d,
-  prefs,
-  setPrefs,
-}: {
-  d: RunDetail;
-  prefs: Prefs;
-  setPrefs(p: Partial<Prefs>): void;
-}) {
-  const { ms, specs } = useMemo(() => telemetrySpecs(d, prefs), [d, prefs]);
-  const last = ms.at(-1);
-  return (
-    <>
-      <div className="controls" id="r-controls">
-        <Seg
-          label="横轴"
-          value={prefs.x}
-          options={(["round", "evals", "pflops"] as const).map((k) => [k, AXES[k].name] as const)}
-          onChange={(x) => setPrefs({ x })}
-        />
-        <Seg
-          label="损失纵轴"
-          value={prefs.y}
-          options={[
-            ["linear", "线性"],
-            ["log", "对数"],
-          ]}
-          onChange={(y) => setPrefs({ y })}
-        />
-        <Seg
-          label="平滑"
-          value={prefs.ema}
-          options={[
-            ["0", "关"],
-            ["0.6", "轻"],
-            ["0.9", "重"],
-          ]}
-          onChange={(v) => setPrefs({ ema: v })}
-        />
-      </div>
-      <div className="panels two-up">
-        <Panel id="c-total" title="总损失" now={last && f3(last.loss_total)} spec={specs.total} />
-        {/* 有的驱动只把总损失按固定比例拆开上报，这时两条曲线不含新信息，不画 */}
-        {!splitLossIsSynthetic(ms) && (
-          <Panel
-            id="c-split"
-            title="策略与价值损失"
-            now={last && `${f3(last.loss_policy)} / ${f3(last.loss_value)}`}
-            legend={
-              last && (
-                <>
-                  <span>
-                    <i className="key s1" />
-                    策略
-                  </span>
-                  <span>
-                    <i className="key s2" />
-                    价值
-                  </span>
-                </>
-              )
-            }
-            spec={specs.split}
-          />
-        )}
-      </div>
-      <DataTable
-        head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "耗时（秒）", "棋谱批次"]}
-        rows={ms
-          .slice(-60)
-          .reverse()
-          .map((m) => [
-            m.round,
-            cnText(m.total_evals),
-            fmtP(m.total_flops / 1e15),
-            f3(m.loss_total),
-            f3(m.loss_policy),
-            f3(m.loss_value),
-            m.wall_sec.toFixed(1),
-            m.shards_ingested,
-          ])}
-      />
-    </>
-  );
-}
-
 // ---------------------------------------------------------------- 页面
 
 export const setRunStatus = (id: string, status: string) =>
@@ -603,20 +375,8 @@ const TABS = [
 ] as const;
 export type RunTab = (typeof TABS)[number][0];
 
-function Train({ d }: { d: RunDetail }) {
-  const [prefs, setPrefs] = usePrefs();
-  return (
-    <>
-      <Telemetry d={d} prefs={prefs} setPrefs={setPrefs} />
-      {d.notices.length > 0 && (
-        <>
-          <h2 className="tab-h">公告</h2>
-          <NoticeList notices={d.notices} withRun={false} />
-        </>
-      )}
-    </>
-  );
-}
+
+const Train = ({ d, demo }: { d: RunDetail; demo: boolean }) => <RunTraining d={d} history={useHistory(d, demo)} />;
 
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
   const rounds = useMemo(() => {
@@ -683,7 +443,7 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
       </div>
       <div className="tab-body">
         {tab === "train" ? (
-          <Train d={d} />
+          <Train d={d} demo={demo} />
         ) : tab === "games" ? (
           <Games d={d} demo={demo} />
         ) : tab === "usage" ? (

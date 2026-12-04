@@ -1,0 +1,268 @@
+// 训练线的训练页：棋力有没有跟着损失一起走、学得正不正常、喂进去的棋谱合不合理。所有图共用横轴和读数位置。
+import { type ReactNode, useMemo, useState } from "react";
+import { cnText, fmtP, int, parseJson, pct } from "../format";
+import type { CheckpointHistory } from "../ladder";
+import { splitLossIsSynthetic } from "../strength";
+import { bins, hourly, type Learning, reuse } from "../training";
+import type { RoundMetric, RunDetail } from "../types";
+import { DataTable, Measure, Seg } from "../ui";
+import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, ema, tickCn } from "./chart";
+import { Kpi } from "./kpi";
+import { NoticeList } from "./notices";
+
+const AXES = {
+  round: { name: "轮次", value: (m: RoundMetric) => m.round, tick: int },
+  evals: { name: "评估", value: (m: RoundMetric) => m.total_evals, tick: tickCn },
+  pflops: { name: "计算量", value: (m: RoundMetric) => m.total_flops / 1e15, tick: fmtP },
+};
+type AxisKey = keyof typeof AXES;
+const SAVED = "tengen-training-axis";
+const SMOOTH = 0.85;
+/** 分段统计的图最多画几根柱子 */
+const BARS = 60;
+const f3 = (v: number) => v.toFixed(3);
+const num3 = (v: number) => Number(v.toPrecision(3)).toString();
+const signed = (v: number) => (v < 0 ? "−" : "+") + int(Math.abs(v));
+
+// ---------------------------------------------------------------- 结论
+
+/** 没有坐标的小走势，只看方向。 */
+function Trend({ values, label }: { values: (number | null)[]; label: string }) {
+  const pts = values.flatMap((v, i) => (v === null ? [] : [[i, v] as const]));
+  if (pts.length < 2) return null;
+  const ys = pts.map(([, v]) => v);
+  const lo = Math.min(...ys);
+  const span = Math.max(...ys) - lo || 1;
+  return (
+    <svg className="kpi-trend" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label={label}>
+      <path d={`M${pts.map(([i, v]) => `${((100 * i) / (values.length - 1)).toFixed(2)} ${(25 - ((v - lo) / span) * 24).toFixed(2)}`).join("L")}`} />
+    </svg>
+  );
+}
+
+function Kpis({ d, ms }: { d: RunDetail; ms: RoundMetric[] }) {
+  const pace = useMemo(() => hourly(ms, Date.now(), 12), [ms]);
+  const last = ms.at(-1)!;
+  const times = reuse(ms).at(-1);
+  const lengths = ms.map((m) => m.telemetry?.learning?.avg_game_length ?? null);
+  const length = lengths.findLast((v) => v !== null);
+  const top = Math.max(1, ...pace);
+  return (
+    <dl className="kpis">
+      <Kpi title="速度" value={int(pace.at(-1))} unit="轮 / 小时">
+        <span className="kpi-pace" role="img" aria-label={`最近 12 小时每小时 ${pace.join("、")} 轮`}>
+          {pace.map((n, i) => <i key={i} title={`${pace.length - i} 小时前：${n} 轮`} className={i < pace.length - 1 ? "old" : undefined} style={{ alignSelf: "flex-end", height: `max(1px, ${(100 * n) / top}%)` }} />)}
+        </span>
+      </Kpi>
+      <Kpi title="损失" value={last.loss_total.toFixed(2)}><Trend label="损失走势" values={ema(ms.map((m) => m.loss_total), SMOOTH)} /></Kpi>
+      {length != null && <Kpi title="每盘" value={int(length)} unit="手"><Trend label="每盘手数走势" values={ema(lengths.map((v) => v ?? NaN), SMOOTH)} /></Kpi>}
+      {times != null && (
+        <Kpi title="每个新局面学" value={times.toFixed(1)} unit={`/ ${d.run.reuse} 遍`}>
+          <span className="kpi-gain" role="img" aria-label={`计划 ${d.run.reuse} 遍，实际 ${times.toFixed(1)} 遍`}><i style={{ width: pct(Math.min(1, times / d.run.reuse)) }} /></span>
+        </Kpi>
+      )}
+    </dl>
+  );
+}
+
+// ---------------------------------------------------------------- 图
+
+interface Cursor {
+  at: number | null;
+  set(x: number | null): void;
+}
+
+/** 标题右边是读数：指着哪一轮就是哪一轮，没有指着就是最新。 */
+function Plot({ id, title, spec, cursor, height = 150, full, read }: {
+  id: string;
+  title: ReactNode;
+  spec: Omit<ChartSpec, "tip" | "label" | "empty"> & { label?: string };
+  cursor: Cursor;
+  height?: number;
+  /** 占满一整行 */
+  full?: boolean;
+  read(x: number): ReactNode;
+}) {
+  const xs = useMemo(() => [...new Set(spec.series.flatMap((s) => s.points.filter((p) => p.y !== null && Number.isFinite(p.y)).map((p) => p.x)))], [spec]);
+  if (!xs.length) return null;
+  const x = cursor.at === null ? Math.max(...xs) : xs.reduce((a, b) => (Math.abs(b - cursor.at!) < Math.abs(a - cursor.at!) ? b : a));
+  return (
+    <figure className={full ? "plot full" : "plot"}>
+      <figcaption><h4>{title}</h4><span className="num">{read(x)}</span></figcaption>
+      <Chart id={id} height={height} cursor={cursor} spec={{ label: typeof title === "string" ? title : id, empty: "", tip: () => [], ...spec }} />
+    </figure>
+  );
+}
+
+const Swatches = ({ items }: { items: { name: string; cls: string; value: ReactNode }[] }) => (
+  <span className="plot-key">{items.map((i) => <span key={i.name}><i className={`key ${i.cls}`} />{i.name} <b>{i.value}</b></span>)}</span>
+);
+
+export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointHistory | null }) {
+  const [axis, setAxis] = useState<AxisKey>(() => parseJson<AxisKey>(localStorage.getItem(SAVED), "round"));
+  const [at, setAt] = useState<number | null>(null);
+  const ms = d.metrics;
+  const key: AxisKey = axis in AXES && !(axis === "pflops" && !ms.at(-1)?.total_flops) ? axis : "round";
+  const cursor = { at, set: setAt };
+
+  const plots = useMemo(() => {
+    if (!ms.length) return null;
+    const ax = AXES[key];
+    const xs = ms.map(ax.value);
+    const roundAt = (x: number) => ms[xs.indexOf(x)]?.round;
+    const base = {
+      xFmt: ax.tick, xInt: key !== "pflops", xDomain: ms.length > 1 ? [xs[0], xs.at(-1)!] as const : undefined,
+      tipTitle: (x: number) => `第${roundAt(x) ?? ""}轮`,
+      notes: d.notices.flatMap((n) => {
+        const i = ms.findIndex((m) => m.round === n.round);
+        return i < 0 ? [] : [{ x: xs[i], text: n.body }];
+      }),
+    };
+    type Value = number | null | undefined;
+    const points = (values: Value[]): ChartPoint[] => xs.map((x, i) => ({ x, y: values[i] ?? null }));
+    const line = (values: Value[], cls = "ink", smooth = true): ChartSeries => {
+      const raw = points(values);
+      return smooth ? { cls, points: points(ema(values.map((v) => v ?? NaN), SMOOTH)), faint: raw } : { cls, points: raw };
+    };
+    const learn = (k: keyof Learning) => ms.map((m) => m.telemetry?.learning?.[k]);
+    const reader = (values: Value[], fmt: (v: number) => ReactNode) => (x: number) => {
+      const v = values[xs.indexOf(x)];
+      return v == null ? "—" : fmt(v);
+    };
+    const one = (id: string, title: string, values: Value[], fmt: (v: number) => ReactNode, more: Partial<ChartSpec> = {}, smooth = true) =>
+      values.some((v) => v != null) ? { id, title, spec: { ...base, yFmt: num3, series: [line(values, "ink", smooth)], ...more }, read: reader(values, fmt) } : null;
+    /** 每段合计后算占比，从下往上叠 */
+    const stacked = (id: string, title: string, parts: { name: string; cls: string; of(m: RoundMetric): number }[]) => {
+      const groups = bins(ms, BARS).map((g) => {
+        const sums = parts.map((p) => g.reduce((a, m) => a + p.of(m), 0));
+        const total = sums.reduce((a, b) => a + b, 0);
+        return { x: ax.value(g.at(-1)!), shares: total ? sums.map((s) => s / total) : null };
+      }).filter((g) => g.shares);
+      if (!groups.length) return null;
+      return {
+        id, title,
+        spec: {
+          ...base, yMin: 0, yMax: 1, yFmt: (v: number) => pct(v, 0),
+          series: parts.map((p, i) => ({
+            cls: p.cls, bars: true,
+            points: groups.map((g) => {
+              const from = g.shares!.slice(0, i).reduce((a, b) => a + b, 0);
+              return { x: g.x, base: from, y: from + g.shares![i] };
+            }),
+          })),
+        },
+        read: (x: number) => {
+          const g = groups.find((v) => v.x === x);
+          return g && <Swatches items={parts.map((p, i) => ({ name: p.name, cls: p.cls, value: pct(g.shares![i], 0) }))} />;
+        },
+      };
+    };
+
+    const ladder = (history?.points ?? []).flatMap((p) => {
+      const i = ms.findIndex((m) => m.round >= p.milestone);
+      return i < 0 || ms[0].round > p.milestone ? [] : [{ ...p, x: xs[i] }];
+    });
+    const synthetic = splitLossIsSynthetic(ms);
+    const total = ms.map((m) => m.loss_total);
+    const times = reuse(ms);
+    const steps = learn("steps");
+    const lr = learn("lr").map((v) => v && v * 1e4);
+    const length = learn("avg_game_length");
+    const [p10, p90] = [learn("game_length_p10"), learn("game_length_p90")];
+    const names = new Map([...d.active_leases, ...(d.recent_tasks ?? [])].map((l) => [l.node_id, l.node_name]));
+    const sources = new Map<string, number>();
+    const rowsOf = (m: RoundMetric, id: string) => m.telemetry?.machines.reduce((a, n) => a + (n.role === "actor" && n.node_id === id && "rows" in n ? n.rows : 0), 0) ?? 0;
+    for (const m of ms) for (const n of m.telemetry?.machines ?? []) if (n.role === "actor" && "rows" in n) sources.set(n.node_id, (sources.get(n.node_id) ?? 0) + n.rows);
+    const COLORS = ["s1", "s2", "transfer", "train"];
+    const ranked = [...sources].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+    const shown = ranked.filter((id) => names.has(id)).slice(0, COLORS.length);
+    const others = ranked.filter((id) => !shown.includes(id));
+    const fresh = learn("fresh_loss_policy");
+    const pair = (id: string, title: string, seen: Value[], unseen: Value[], fmt: (v: number) => string, yFmt: (v: number) => string) =>
+      unseen.some((v) => v != null) ? {
+        id, title, spec: { ...base, yFmt, series: [line(unseen, "s2"), line(seen, "s1")] },
+        read: (x: number) => <Swatches items={[
+          { name: "没学过", cls: "s2", value: reader(unseen, fmt)(x) }, { name: "学过", cls: "s1", value: reader(seen, fmt)(x) },
+        ]} />,
+      } : null;
+    const percent = (v: number) => pct(v, 0);
+
+    return {
+      progress: [
+        ladder.length > 1 ? {
+          id: "t-ladder", title: "天梯分", height: 200,
+          spec: {
+            ...base, yFmt: int, series: [{ cls: "ink", dots: true, band: true, points: ladder.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm, open: !p.confident })) }],
+            tipTitle: (x: number) => `第${ladder.find((p) => p.x === x)?.milestone ?? ""}轮`,
+          },
+          read: (x: number) => {
+            const i = ladder.findIndex((p) => p.x === x);
+            const gain = i > 0 ? ladder[i].elo - ladder[i - 1].elo : null;
+            return <>{int(ladder[i].elo)}{gain !== null && <small>{signed(gain)}</small>}</>;
+          },
+        } : null,
+        { ...one("t-loss", "总损失", total, f3)!, height: 200 },
+      ],
+      learning: [
+        !synthetic ? one("t-policy", "策略损失", ms.map((m) => m.loss_policy), f3) : null,
+        !synthetic ? one("t-value", "价值损失", ms.map((m) => m.loss_value), f3) : null,
+        pair("t-fresh-policy", "策略损失：新棋谱对旧棋谱", ms.map((m) => m.loss_policy), fresh, f3, num3),
+        pair("t-top1", "猜中搜索首选", learn("policy_top1"), learn("fresh_policy_top1"), percent, percent),
+        one("t-value-acc", "猜中胜负", learn("fresh_value_accuracy"), percent, { yFmt: percent }),
+        one("t-grad", "梯度", learn("grad_norm"), num3, { yMin: 0 }),
+        one("t-lr", "学习率 × 10⁻⁴", lr, (v) => v.toFixed(2), {}, false),
+        one("t-weights", "权重大小", learn("weight_norm"), int, { yFmt: int }, false),
+        one("t-steps", "每轮更新", steps, (v) => <Measure value={int(v)} unit="步" />, { yMin: 0, yFmt: int }, false),
+      ],
+      data: [
+        stacked("t-results", "对局结果", [
+          { name: "先手胜", cls: "s1", of: (m) => m.telemetry?.learning?.first_wins ?? 0 },
+          { name: "和", cls: "other", of: (m) => m.telemetry?.learning?.draws ?? 0 },
+          { name: "后手胜", cls: "s2", of: (m) => m.telemetry?.learning?.first_losses ?? 0 },
+        ]),
+        one("t-length", "每盘手数", length, int, p10.some((v) => v != null) ? {
+          yMin: 0, yFmt: int, series: [{ cls: "ink", band: true, points: xs.map((x, i) => ({ x, y: length[i] ?? null, lo: p10[i], hi: p90[i] })) }],
+        } : { yFmt: int }),
+        one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, refLine: { y: d.run.reuse, text: "" } }, false),
+        one("t-rows", "每轮新局面", ms.map((m) => m.rows_added), (v) => cnText(v), { yMin: 0, yFmt: tickCn }),
+        one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0 }),
+        one("t-search", "每步搜索", ms.map((m, i) => (length[i] && m.games_added ? m.evals_added / m.games_added / length[i]! : null)), (v) => <Measure value={v.toFixed(1)} unit="次评估" />, { yMin: 0 }),
+        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent }),
+        shown.length > 1 ? { ...stacked("t-sources", "来自哪台机器", [
+          ...shown.map((id, i) => ({ name: names.get(id)!, cls: COLORS[i], of: (m: RoundMetric) => rowsOf(m, id) })),
+          ...(others.length ? [{ name: "其他", cls: "other", of: (m: RoundMetric) => others.reduce((a, id) => a + rowsOf(m, id), 0) }] : []),
+        ])!, full: true } : null,
+      ],
+    };
+  }, [ms, key, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse]);
+
+  if (!plots) return <p className="quiet">学习节点完成第 1 轮后，这里会出现曲线。</p>;
+  const draw = (list: (Parameters<typeof Plot>[0] | Omit<Parameters<typeof Plot>[0], "cursor"> | null)[]) =>
+    list.map((p) => p && <Plot key={p.id} {...p} cursor={cursor} />);
+  return (
+    <div className="res train" onPointerLeave={() => setAt(null)}>
+      <Kpis d={d} ms={ms} />
+      <section className="res-sec">
+        <div className="res-head">
+          <h3>进展</h3>
+          <Seg<AxisKey> label="横轴" value={key} options={(Object.keys(AXES) as AxisKey[]).map((k) => [k, AXES[k].name] as const)}
+            onChange={(k) => { localStorage.setItem(SAVED, JSON.stringify(k)); setAt(null); setAxis(k); }} />
+        </div>
+        <div className="plots wide">{draw(plots.progress)}</div>
+      </section>
+      <section className="res-sec"><div className="res-head"><h3>学习</h3></div><div className="plots">{draw(plots.learning)}</div></section>
+      <section className="res-sec"><div className="res-head"><h3>棋谱</h3></div><div className="plots">{draw(plots.data)}</div></section>
+      <DataTable
+        head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "梯度", "每盘手数", "新局面", "耗时（秒）"]}
+        rows={ms.slice(-60).reverse().map((m) => {
+          const t = m.telemetry?.learning;
+          return [m.round, cnText(m.total_evals), fmtP(m.total_flops / 1e15), f3(m.loss_total), f3(m.loss_policy), f3(m.loss_value),
+            t?.grad_norm === undefined ? "—" : num3(t.grad_norm), t?.avg_game_length === undefined ? "—" : int(t.avg_game_length), int(m.rows_added), m.wall_sec.toFixed(0)];
+        })}
+      />
+      {d.notices.length > 0 && (
+        <details className="twin" id="notices"><summary>公告 {d.notices.length}</summary><NoticeList notices={d.notices} withRun={false} /></details>
+      )}
+    </div>
+  );
+}

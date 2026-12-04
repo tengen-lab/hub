@@ -33,6 +33,8 @@ export interface ChartSpec {
   yFmt(v: number): string;
   /** 横轴是整数（轮次、次数），刻度不取小数 */
   xInt?: boolean;
+  /** 几张图要对齐时，固定横轴范围 */
+  xDomain?: readonly [number, number];
   yLog?: boolean;
   yMin?: number;
   yMax?: number;
@@ -82,8 +84,7 @@ function layout(spec: ChartSpec, w: number, h: number) {
   const drawn = spec.series.flatMap((s) => s.points.filter((p) => finite(p.y)));
   if (!drawn.length) return null;
   const xs = [...new Set(drawn.map((p) => p.x))].sort((a, b) => a - b);
-  let x0 = xs[0];
-  let x1 = xs[xs.length - 1];
+  let [x0, x1] = spec.xDomain ?? [xs[0], xs[xs.length - 1]];
   if (x0 === x1) {
     x0 -= 0.5;
     x1 += 0.5;
@@ -225,6 +226,7 @@ export function Chart({
   height = 210,
   selected,
   onSelect,
+  cursor,
 }: {
   id: string;
   spec: ChartSpec;
@@ -232,12 +234,16 @@ export function Chart({
   /** 当前选中的横坐标；传了 onSelect 时点图可以选点 */
   selected?: number;
   onSelect?(x: number): void;
+  /** 几张图共用一个读数位置。读数写在图外，图里只画线和点 */
+  cursor?: { at: number | null; set(x: number | null): void };
 }) {
   const host = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
   // 记住读数的横坐标而不是序号：新数据到来时读者看的还是同一个点
-  const [at, setAt] = useState<number | null>(null);
+  const [own, setOwn] = useState<number | null>(null);
+  const at = cursor ? cursor.at : own;
+  const setAt = cursor ? cursor.set : setOwn;
 
   useLayoutEffect(() => {
     const el = host.current!;
@@ -249,7 +255,7 @@ export function Chart({
   }, []);
 
   const g = useMemo(() => (w ? layout(spec, w, height) : null), [spec, w, height]);
-  const x = g && at !== null && g.xs.includes(at) ? at : null;
+  const x = !g || at === null ? null : cursor ? g.xs.reduce((a, b) => (Math.abs(b - at) < Math.abs(a - at) ? b : a)) : g.xs.includes(at) ? at : null;
 
   useLayoutEffect(() => {
     const el = tip.current;
@@ -307,9 +313,11 @@ export function Chart({
         {g.xTicks.map((t) => (
           <g key={t}>
             <path className="c-cross" d={`M${g.X(t)} ${g.bottom - 3}v6M${g.X(t) - 3} ${g.bottom}h6`} />
-            <text className="c-tick" x={g.X(t)} y={g.bottom + 24} textAnchor={g.X(t) > w - 36 ? "end" : "middle"}>
-              {spec.xFmt(t)}
-            </text>
+            {!(cursor && x !== null && Math.abs(g.X(t) - g.X(x)) < 52) && (
+              <text className="c-tick" x={g.X(t)} y={g.bottom + 24} textAnchor={g.X(t) > w - 36 ? "end" : "middle"}>
+                {spec.xFmt(t)}
+              </text>
+            )}
           </g>
         ))}
         <line className="c-axis" x1={PAD.l} x2={w - PAD.r} y1={g.bottom} y2={g.bottom} />
@@ -346,6 +354,7 @@ export function Chart({
         {x !== null && (
           <g>
             <line className="c-cursor" x1={g.X(x)} x2={g.X(x)} y1={PAD.t - 6} y2={g.bottom} />
+            {cursor && <text className="c-at" x={g.X(x)} y={g.bottom + 24} textAnchor={g.X(x) > w - 40 ? "end" : "middle"}>{spec.tipTitle(x)}</text>}
             {spec.series.map((s, i) => {
               const p = s.points.find((q) => q.x === x);
               return p && finite(p.y) && !s.bars ? (
@@ -355,7 +364,7 @@ export function Chart({
           </g>
         )}
       </svg>
-      {x !== null && (
+      {x !== null && !cursor && (
         <div className="c-tip" ref={tip} style={{ top: PAD.t }}>
           <div className="c-tip-x">{spec.tipTitle(x)}</div>
           {spec.tip(x).map((r, i) => (
