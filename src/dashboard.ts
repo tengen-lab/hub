@@ -6,7 +6,7 @@ import { GAME_CATALOG } from "./games";
 import { onlineSince } from "./timing";
 import { sampledMetrics } from "./metrics";
 import { getServiceSettings } from "./settings";
-import { matchesForRow } from "./strength";
+import { IDLE_OPPONENT, matchesForRow, samplesForRow } from "./strength";
 import type { Env, ServiceSettings } from "./types";
 
 const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
@@ -95,11 +95,11 @@ export async function getDashboardOverview(env: Env) {
       ).all(),
       env.DB.prepare(
         `SELECT e.run_id, e.milestone, e.completed_at, r.game, r.title AS run_title,
-              json_extract(e.sample_games_json, '$[0]') AS record_json
+              (SELECT g.value FROM json_each(e.sample_games_json) g WHERE g.value->>'$.opponent' IS NOT ?1 ORDER BY g.key LIMIT 1) AS record_json
        FROM eval_results e JOIN training_runs r ON r.id = e.run_id
-       WHERE r.status <> 'archived' AND e.status = 'completed' AND json_array_length(e.sample_games_json) > 0
+       WHERE r.status <> 'archived' AND e.status = 'completed' AND EXISTS (SELECT 1 FROM json_each(e.sample_games_json) g WHERE g.value->>'$.opponent' IS NOT ?1)
        ORDER BY e.completed_at DESC LIMIT 1`,
-      ).first<Record<string, unknown> & { record_json: string }>(),
+      ).bind(IDLE_OPPONENT).first<Record<string, unknown> & { record_json: string }>(),
     ]);
 
   const ratingsByRun = new Map<string, unknown[]>();
@@ -240,7 +240,7 @@ export async function getRunDetail(env: Env, runId: string) {
     run: publicRun,
     metrics: metricsRes.map(({telemetry_json,...m})=>({...m,telemetry:overviewTelemetry(telemetry_json as string|null)})),
     evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,...e}) => e.status === "completed"
-      ? { ...e, matches: matchesForRow(e) }
+      ? { ...e, sample_games_json: samplesForRow(e.sample_games_json), matches: matchesForRow(e) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],

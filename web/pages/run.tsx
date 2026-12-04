@@ -501,7 +501,7 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
               onChange={(ev) => setAnchor(ev.target.value)}
             >
               {history && <option value={CHECKPOINTS}>历代权重</option>}
-              {groups.map((g) => (
+              {groups.toSorted((a, b) => a.match.anchor.localeCompare(b.match.anchor) || (a.match.anchor_budget ?? 0) - (b.match.anchor_budget ?? 0)).map((g) => (
                 <option key={g.key} value={g.key}>
                   {anchorText(g.match)}
                 </option>

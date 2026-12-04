@@ -129,7 +129,18 @@ function parse(raw: unknown): unknown {
 
 /** 优先用完成评测时存下的结果；迁移前的旧行现算。 */
 export function matchesForRow(row: Record<string, unknown>): EvalMatch[] {
-  if (row.status !== "completed") return [];
+  return row.status === "completed" ? storedMatches(row).filter((m) => !(m.anchor === "Pikafish" && m.anchor_budget === 1)) : [];
+}
+
+/** Pikafish 每步 1 节点时几乎不思考，总走排在最前的着法。早先的评测下过这一档，战绩留在库里，页面上不列。 */
+export const IDLE_OPPONENT = "Pikafish (nodes=1)";
+
+export function samplesForRow(raw: unknown): string | null {
+  const samples = parse(raw);
+  return Array.isArray(samples) ? JSON.stringify(samples.filter((g) => g?.opponent !== IDLE_OPPONENT)) : null;
+}
+
+function storedMatches(row: Record<string, unknown>): EvalMatch[] {
   const stored = parse(row.matches_json);
   if (Array.isArray(stored)) return stored as EvalMatch[];
   const samples = parse(row.sample_games_json);

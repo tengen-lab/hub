@@ -47,6 +47,24 @@ it("keeps lifetime totals when a run is archived and removes its public entries"
   expect(current.notices[0].body).toBe("Automatic restart");
 });
 
+it("leaves the Pikafish tier that does not search out of public results and games", async () => {
+  const ctx = createTestEnv();
+  const row = (budget: number) => ({ anchor: "Pikafish", kind: "external", our_budget: 64, anchor_budget: budget, rule: null, games: 40, wins: 20, draws: 0, losses: 20, score: 0.5 });
+  const game = (nodes: number) => ({ game_id: `n${nodes}`, opponent: `Pikafish (nodes=${nodes})`, moves: [1] });
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at) VALUES ('r','R','xiangqi','XQ_b6c512','2026-12-04','2026-12-04')`),
+    ...[[16, [1, 10]], [32, [1]]].map(([milestone, nodes]) => ctx.env.DB.prepare(
+      `INSERT INTO eval_results (run_id, milestone, status, games_played, matches_json, sample_games_json, completed_at, created_at)
+       VALUES ('r',?1,'completed',40,?2,?3,?4,?4)`).bind(milestone, JSON.stringify((nodes as number[]).map(row)), JSON.stringify((nodes as number[]).map(game)), `2026-12-04T0${Number(milestone) / 16}`)),
+  ]);
+  const overview = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  expect(overview.runs[0].ratings.map((e: any) => e.matches.map((m: any) => m.anchor_budget))).toEqual([[10], []]);
+  expect(overview.latest_sample).toMatchObject({ milestone: 16, record: { game_id: "n10" } });
+  const detail = await (await ctx.request("/api/v1/runs/r")).json<any>();
+  const evals = detail.evals.toSorted((a: any, b: any) => a.milestone - b.milestone);
+  expect(evals.map((e: any) => JSON.parse(e.sample_games_json).map((g: any) => g.game_id))).toEqual([["n10"], []]);
+});
+
 it("sums measured self-play rates only for online actors on the run they are playing", async () => {
   const ctx = createTestEnv();
   const admin = await ctx.signupAndLogin("admin@tengen.local");
