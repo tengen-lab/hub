@@ -1,0 +1,71 @@
+import { expect, it } from "vitest";
+import { createTestEnv } from "./helpers";
+
+it("excludes archived runs and routine system notices from the public overview", async () => {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+  const db = ctx.env.DB;
+  await db.batch([
+    db.prepare(`INSERT INTO training_runs (id, title, game, arm, status, total_evals, total_games, created_at, updated_at)
+      VALUES ('current','Current','xiangqi','XQ_b6c512','active',80,2,'2026-10-02','2026-10-02'),
+             ('old','Old','xiangqi','XQ_b6c512','archived',900,9,'2026-10-01','2026-10-01')`),
+    db.prepare(`INSERT INTO eval_results (run_id, milestone, status, games_played, sample_games_json, completed_at, created_at)
+      VALUES ('current',640,'completed',1,'[{"game_id":"current-game"}]','2026-10-02','2026-10-02'),
+             ('old',624,'completed',1,'[{"game_id":"old-game"}]','2026-10-03','2026-10-03')`),
+    db.prepare(`INSERT INTO run_notices (run_id, kind, body, author_user_id, occurred_at, created_at)
+      VALUES ('current','restart','Manual note',?1,'2026-10-02','2026-10-02'),
+             ('old','note','Archived note',?1,'2026-10-03','2026-10-03'),
+             ('current','opening_book','New openings',NULL,'2026-10-04','2026-10-04')`).bind(admin.user.id),
+    db.prepare(`WITH RECURSIVE sequence(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<15)
+      INSERT INTO run_notices (run_id, kind, body, occurred_at, created_at)
+      SELECT 'current','restart','Automatic restart','2026-10-05','2026-10-05' FROM sequence`),
+  ]);
+
+  const overview = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  expect(overview.runs.map((r: { id: string }) => r.id)).toEqual(["current"]);
+  expect(overview.summary).toMatchObject({ total_runs: 1, total_evals: 80, total_games: 2, streaming_since: "2026-10-02" });
+  expect(overview.latest_sample).toMatchObject({ run_id: "current", record: { game_id: "current-game" } });
+  expect(overview.notices.map((n: { body: string }) => n.body)).toEqual(["New openings", "Manual note"]);
+
+  const archived = await (await ctx.request("/api/v1/runs/old")).json<any>();
+  expect(archived.run.status).toBe("archived");
+  expect(JSON.parse(archived.evals[0].sample_games_json)[0].game_id).toBe("old-game");
+  expect(archived.notices[0].body).toBe("Archived note");
+  const current = await (await ctx.request("/api/v1/runs/current")).json<any>();
+  expect(current.notices[0].body).toBe("Automatic restart");
+});
+
+it("sums measured self-play rates only for online actors on the run they are playing", async () => {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local");
+  const db = ctx.env.DB;
+  const now = new Date().toISOString();
+  const expires = new Date(Date.now() + 60_000).toISOString();
+  const old = "2020-01-01T00:00:00.000Z";
+  await db.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at)
+    VALUES ('first','First','xiangqi','XQ_b6c512',?1,?1),('second','Second','xiangqi','XQ_b6c512',?1,?1)`).bind(now).run();
+  for (const [id, role, seen] of [
+    ["a", "actor", now], ["b", "actor", now], ["new", "actor", now],
+    ["learner", "learner", now], ["judge", "evaluator", now], ["offline", "actor", old], ["idle", null, now],
+  ] as const) {
+    const lease = role ? `job-${id}` : null;
+    await db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json,
+      last_seen_at, created_at, last_sps, current_lease_id)
+      VALUES (?1,?2,?1,?1,'[]','{}',?3,?3,9999,?4)`).bind(id, admin.user.id, seen, lease).run();
+    if (lease) {
+      await db.prepare(`INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, payload_json,
+        leased_at, heartbeat_at, expires_at, last_sps)
+        VALUES (?1,?2,?3,?4,?5,'leased','{}',?6,?6,?7,427)`)
+        .bind(lease, id === "b" ? "second" : "first", id, admin.user.id, role, seen, expires).run();
+    }
+  }
+  await db.prepare(`INSERT INTO node_run_speeds (run_id, node_id, actor_evals, actor_seconds, learner_seconds)
+    VALUES ('first','a',60000,10,NULL),('second','b',50000,5,NULL),('second','new',90000,3,NULL),
+           ('first','learner',90000,3,61.2),('first','judge',90000,3,NULL),
+           ('first','offline',90000,3,NULL),('first','idle',90000,3,NULL)`).run();
+  const { summary, nodes } = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  expect(summary.live_sps).toBe(16000);
+  expect(Object.fromEntries(nodes.map((n: { id: string; actor_sps: number | null }) => [n.id, n.actor_sps])))
+    .toEqual({ a: 6000, b: 10000, new: null, learner: null, judge: null, offline: null, idle: null });
+  expect(nodes.find((n: { id: string }) => n.id === "learner").learner_round_seconds).toBe(61.2);
+});

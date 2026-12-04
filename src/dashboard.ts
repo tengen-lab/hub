@@ -39,14 +39,20 @@ export async function getDashboardOverview(env: Env) {
          (SELECT win_rate FROM eval_results e WHERE e.run_id = r.id AND e.status = 'completed' ORDER BY milestone DESC LIMIT 1) AS latest_win_rate,
          (SELECT COALESCE(SUM(s.rows_count),0) FROM selfplay_shards s WHERE s.run_id = r.id AND s.status = 'pending') AS pending_rows
        FROM training_runs r
+       WHERE r.status <> 'archived'
        ORDER BY CASE WHEN r.status = 'active' THEN 0 WHEN r.status = 'paused' THEN 1 ELSE 2 END, r.priority DESC, r.updated_at DESC`,
       ).all(),
       env.DB.prepare(
         `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
-              n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<? THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
-              n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at
+              n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<?1 THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
+              n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at,
+              CASE WHEN n.status='online' AND n.last_seen_at>=?1 AND n.current_role='actor'
+                THEN speed.actor_evals / NULLIF(speed.actor_seconds, 0) END AS actor_sps,
+              CASE WHEN n.status='online' AND n.last_seen_at>=?1 AND n.current_role='learner'
+                THEN speed.learner_seconds END AS learner_round_seconds
        FROM node_presence n
        JOIN user_profiles p ON p.user_id = n.user_id
+       LEFT JOIN node_run_speeds speed ON speed.run_id = n.current_run_id AND speed.node_id = n.id
        ORDER BY CASE WHEN n.status = 'online' THEN 0 WHEN n.status = 'idle' THEN 1 ELSE 2 END, n.last_seen_at DESC`,
       ).bind(since).all(),
       env.DB.prepare(
@@ -67,7 +73,10 @@ export async function getDashboardOverview(env: Env) {
         `SELECT run_id, milestone, ${evalStatus} AS status, win_rate, elo_estimate, games_played, completed_at, matches_json,
               CASE WHEN matches_json IS NULL THEN summary_json END AS summary_json,
               CASE WHEN matches_json IS NULL THEN json_extract(sample_games_json, '$[0].opponent') END AS sample_opponent
-       FROM eval_results e WHERE e.status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')) ORDER BY run_id, milestone ASC`,
+       FROM eval_results e
+       WHERE e.run_id IN (SELECT id FROM training_runs WHERE status <> 'archived')
+         AND (e.status = 'completed' OR (attempt = 1 AND status NOT IN ('retired', 'disputed')))
+       ORDER BY run_id, milestone ASC`,
       ).all<Record<string, unknown>>(),
       env.DB.prepare(
         `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
@@ -75,13 +84,15 @@ export async function getDashboardOverview(env: Env) {
        FROM run_notices n
        JOIN training_runs r ON r.id = n.run_id
        LEFT JOIN user_profiles p ON p.user_id = n.author_user_id
+       WHERE r.status <> 'archived'
+         AND (n.author_user_id IS NOT NULL OR n.kind IN ('opening_book', 'hyperparam', 'data', 'eval'))
        ORDER BY n.occurred_at DESC, n.id DESC LIMIT 12`,
       ).all(),
       env.DB.prepare(
         `SELECT e.run_id, e.milestone, e.completed_at, r.game, r.title AS run_title,
               json_extract(e.sample_games_json, '$[0]') AS record_json
        FROM eval_results e JOIN training_runs r ON r.id = e.run_id
-       WHERE e.status = 'completed' AND json_array_length(e.sample_games_json) > 0
+       WHERE r.status <> 'archived' AND e.status = 'completed' AND json_array_length(e.sample_games_json) > 0
        ORDER BY e.completed_at DESC LIMIT 1`,
       ).first<Record<string, unknown> & { record_json: string }>(),
     ]);
@@ -104,12 +115,12 @@ export async function getDashboardOverview(env: Env) {
   }));
   const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
   const startedAt = runs.map((r) => String(r.created_at)).sort()[0] ?? null;
-  const nodes = nodesRes.results.map(n => ({ ...n, actor_backend: actorBackend(n.actor_backend) }));
+  const nodes: Record<string, unknown>[] = nodesRes.results.map(n => ({ ...n, actor_backend: actorBackend(n.actor_backend) }));
   const onlineNodes = nodes.filter(
     (n: Record<string, unknown>) => n.status === "online" || n.status === "idle",
   );
-  const liveSps = onlineNodes.reduce(
-    (acc: number, n: Record<string, unknown>) => acc + Number(n.last_sps ?? 0),
+  const liveSps = nodes.reduce(
+    (acc, n) => acc + Number(n.actor_sps ?? 0),
     0,
   );
   const totalEvals = runs.reduce(
