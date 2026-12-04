@@ -766,7 +766,7 @@ describe("resident learning and artifact retention", () => {
     const r2 = (await lease(ctx, learner, "learner"))!;
     expect(r2.payload).toMatchObject({ target_round: 2, is_milestone: true, upload_resume: true });
     r2.sessionId = r2.payload.session_id!;
-    learner.sessions = [{ run_id: run.id, session_id: r2.sessionId, epoch: 0, round: 2 }];
+    learner.sessions = [{ run_id: run.id, session_id: r2.sessionId!, epoch: 0, round: 2 }];
     await upload(ctx, learner, r2.lease_id, "actor_model", "actor_model_2_epoch0");
     expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
     const evLease = (await lease(ctx, evaluator, "evaluator"))!;
