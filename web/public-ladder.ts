@@ -1,0 +1,158 @@
+// 公开天梯：各家引擎和天元的代表权重互相对局，用全部战绩一起算分。纯函数。
+import type { LadderPlayer, PublicLadder } from "./types";
+import { int } from "./format";
+import { ELO, fit, type Obs } from "./ladder";
+
+/** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
+const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
+/** 相差超过 1.65 倍标准差（单侧约 95% 把握）才算分得出高下。 */
+const SURE = 1.65;
+const MIN_GAMES = 30;
+
+export interface Tally {
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+}
+export const scoreOf = (t: Tally) => (t.wins + t.draws / 2) / t.games;
+
+export interface RatedPlayer extends LadderPlayer {
+  elo: number;
+  /** 约 95% 的误差半宽，相对全榜平均 */
+  pm: number;
+  games: number;
+  /** 平均每步毫秒 */
+  ms: number;
+  records: Map<string, Tally>;
+  provisional: boolean;
+}
+
+/** 一家引擎，或一条训练线。 */
+export interface Family {
+  id: string;
+  name: string;
+  ours: boolean;
+  /** 从强到弱；同一条训练线只列最近一次参赛的轮次，更早的放在 past */
+  players: RatedPlayer[];
+  past: RatedPlayer[];
+  best: RatedPlayer;
+  /** 名次范围，误差分不开时是一段 */
+  rank: [number, number];
+}
+
+export interface PublicBoard {
+  families: Family[];
+  players: Map<string, RatedPlayer>;
+  zero: RatedPlayer;
+  games: number;
+  low: number;
+  high: number;
+}
+
+export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
+  const records = new Map<string, Map<string, Tally>>(data.players.map((p) => [p.id, new Map()]));
+  const spent = new Map<string, number>();
+  const add = (a: string, b: string, wins: number, draws: number, losses: number) => {
+    const old = records.get(a)!.get(b) ?? { games: 0, wins: 0, draws: 0, losses: 0 };
+    records.get(a)!.set(b, {
+      games: old.games + wins + draws + losses, wins: old.wins + wins, draws: old.draws + draws, losses: old.losses + losses,
+    });
+  };
+  for (const p of data.pairs) {
+    if (!records.has(p.first) || !records.has(p.second)) continue;
+    add(p.first, p.second, p.wins, p.draws, p.losses);
+    add(p.second, p.first, p.losses, p.draws, p.wins);
+    spent.set(p.first, (spent.get(p.first) ?? 0) + p.first_ms);
+    spent.set(p.second, (spent.get(p.second) ?? 0) + p.second_ms);
+  }
+  // 只排和多数选手连得上的：没有共同对手的分数无从比较。
+  const reach = (start: string) => {
+    const seen = new Set([start]);
+    for (const id of seen) for (const other of records.get(id)!.keys()) seen.add(other);
+    return seen;
+  };
+  let linked = new Set<string>();
+  for (const p of data.players) {
+    if (linked.has(p.id)) continue;
+    const group = reach(p.id);
+    if (group.size > linked.size) linked = group;
+  }
+  const ids = data.players.filter((p) => linked.has(p.id));
+  if (ids.length < 2) return null;
+  const index = new Map(ids.map((p, i) => [p.id, i]));
+  const obs: Obs[] = [];
+  for (const p of ids)
+    for (const [other, t] of records.get(p.id)!) {
+      const [first, second] = [index.get(p.id)!, index.get(other)!];
+      if (first < second) obs.push({ first, second, games: t.games, score: scoreOf(t) });
+    }
+  const { scores, contrast, variance } = fit(ids.length, ids.length, obs, 0);
+  const weakest = scores.indexOf(Math.min(...scores));
+  const zero = index.get(ZERO[data.game] ?? "") ?? weakest;
+  const players = ids.map((p, i): RatedPlayer => {
+    const own = records.get(p.id)!;
+    const games = [...own.values()].reduce((s, t) => s + t.games, 0);
+    return {
+      ...p, games, records: own,
+      name: p.run_id ? `天元 ${p.name.replace(/^\S*象棋\s*/, "")}` : p.name,
+      elo: (scores[i] - scores[zero]) * ELO,
+      pm: 2 * Math.sqrt(contrast((k) => Number(k === i) - 1 / ids.length)) * ELO,
+      ms: (spent.get(p.id) ?? 0) / games,
+      provisional: games < MIN_GAMES,
+    };
+  });
+
+  const groups = new Map<string, RatedPlayer[]>();
+  for (const p of players) groups.set(p.engine, [...(groups.get(p.engine) ?? []), p]);
+  const families = [...groups.values()].map((list): Family => {
+    const newest = Math.max(...list.map((p) => p.milestone ?? 0));
+    const current = list.filter((p) => (p.milestone ?? 0) === newest).sort((a, b) => b.elo - a.elo);
+    const [best] = current;
+    return {
+      id: best.engine, name: best.name, ours: best.run_id !== null, players: current,
+      past: list.filter((p) => !current.includes(p)), best, rank: [1, 1],
+    };
+  }).sort((a, b) => b.best.elo - a.best.elo);
+  for (const f of families) {
+    const ahead = (g: Family) => {
+      const gap = (g.best.elo - f.best.elo) / ELO;
+      return gap / Math.sqrt(variance(index.get(g.best.id)!, index.get(f.best.id)!));
+    };
+    const others = families.filter((g) => g !== f).map(ahead);
+    f.rank = [1 + others.filter((z) => z > SURE).length, families.length - others.filter((z) => z < -SURE).length];
+  }
+  const shown = families.flatMap((f) => [...f.players, ...f.past]);
+  return {
+    families,
+    players: new Map(players.map((p) => [p.id, p])),
+    zero: players[zero],
+    games: data.pairs.reduce((s, p) => s + p.wins + p.draws + p.losses, 0),
+    low: Math.min(...shown.map((p) => p.elo)),
+    high: Math.max(...shown.map((p) => p.elo)),
+  };
+}
+
+export const rankText = ([from, to]: [number, number]) => (from === to ? String(from) : `${from}–${to}`);
+
+const LIMIT: Record<string, [string, string]> = { nodes: ["每步", "节点"], depth: ["搜", "层"], evals: ["每步", "次评估"] };
+export function limitParts(limit: string): { before: string; value: string; unit: string } {
+  const [kind, amount] = limit.split(" ");
+  const [before, unit] = LIMIT[kind] ?? ["", kind];
+  const n = Number(amount);
+  return n >= 10_000 ? { before, value: int(n / 10_000), unit: `万${unit}` } : { before, value: int(n), unit };
+}
+export const limitText = (limit: string) => {
+  const { before, value, unit } = limitParts(limit);
+  return `${before} ${value} ${unit}`;
+};
+
+/** 每步用时：两位有效数字。 */
+export function thinkTime(ms: number): [string, string] {
+  if (ms >= 1000) return [(ms / 1000).toFixed(1), "秒"];
+  return [ms >= 10 ? String(Math.round(ms)) : ms.toFixed(1), "毫秒"];
+}
+
+export const versionText = (p: LadderPlayer) => (p.milestone === null ? p.version : `第${p.milestone}轮`);
+/** 按分差预期的得分率。 */
+export const expected = (gap: number) => 1 / (1 + 10 ** (-gap / 400));

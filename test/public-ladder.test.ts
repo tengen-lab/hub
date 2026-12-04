@@ -1,0 +1,97 @@
+import { expect, it } from "vitest";
+import { createTestEnv } from "./helpers";
+
+const conditions = { cpu: "Test CPU", gpu: null, threads: 1, hash_mb: 64, openings: 50 };
+const player = (id: string, extra = {}) => ({
+  id, engine: id.split("@")[0], name: id, version: "1", search_limit: "nodes 10", run_id: null, milestone: null, details: { license: "MIT" }, ...extra,
+});
+const game = (first: string, second: string, opening: number, first_score: number) => ({
+  first, second, opening, first_score, ending: "rules", moves: [1, 2, 3], first_ms: 10, second_ms: 20, played_at: "2026-12-04T12:00:00+00:00",
+});
+
+async function setup() {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+  const mint = async (cookie: string, kind = "worker") =>
+    (await (await ctx.request("/api/v1/account/keys", { cookie, body: { name: "k", kind } })).json<{ key: string }>()).key;
+  const key = await mint(admin.cookie);
+  const post = (body: unknown, k = key) => ctx.request("/api/v1/ladder-runner/results", { key: k, body });
+  const read = async () => {
+    await (await caches.open("hub-public-v3")).delete("http://127.0.0.1:8787/api/v1/ladder/xiangqi");
+    return ctx.request("/api/v1/ladder/xiangqi");
+  };
+  return { ctx, admin, mint, post, read, key };
+}
+
+it("stores each ladder game once and serves directional totals with replays", async () => {
+  const { ctx, post, read } = await setup();
+  expect((await read()).status).toBe(404);
+  const players = [player("a@n10"), player("b@n10")];
+  const body = { game: "xiangqi", conditions, players, games: [game("a@n10", "b@n10", 0, 1), game("b@n10", "a@n10", 0, 0.5)] };
+  expect(await (await post(body)).json()).toEqual({ ok: true, added: 2 });
+  // A retried batch must not count twice; new games in it still do.
+  const retry = { ...body, games: [...body.games, game("a@n10", "b@n10", 1, 0)] };
+  expect(await (await post(retry)).json()).toEqual({ ok: true, added: 1 });
+
+  const ladder = await (await read()).json<any>();
+  expect(ladder).toMatchObject({ game: "xiangqi", conditions });
+  expect(ladder.players.map((p: any) => [p.id, p.details])).toEqual([["a@n10", { license: "MIT" }], ["b@n10", { license: "MIT" }]]);
+  expect(ladder.pairs).toEqual([
+    { first: "a@n10", second: "b@n10", wins: 1, draws: 0, losses: 1, first_ms: 20, second_ms: 40 },
+    { first: "b@n10", second: "a@n10", wins: 0, draws: 1, losses: 0, first_ms: 10, second_ms: 20 },
+  ]);
+  const replays = await (await ctx.request("/api/v1/ladder/games/b@n10/a@n10")).json<any>();
+  expect(replays.games.map((g: any) => [g.opening, g.first, g.first_score, g.moves])).toEqual([
+    [0, "a@n10", 1, [1, 2, 3]], [0, "b@n10", 0.5, [1, 2, 3]], [1, "a@n10", 0, [1, 2, 3]],
+  ]);
+});
+
+it("accepts ladder results only from evaluator workers", async () => {
+  const { ctx, admin, mint, post } = await setup();
+  const body = { game: "xiangqi", conditions, players: [], games: [] };
+  expect((await ctx.request("/api/v1/ladder-runner/results", { body })).status).toBe(401);
+  const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+  await ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, { cookie: admin.cookie, body: { approval_status: "approved" } });
+  expect((await post(body, await mint(bob.cookie))).status).toBe(403);
+  expect((await post(body, await mint(admin.cookie, "admin"))).status).toBe(403);
+  expect((await post(body)).status).toBe(200);
+});
+
+it("rejects malformed results without saving any game", async () => {
+  const { ctx, post } = await setup();
+  const players = [player("a@n10"), player("b@n10")];
+  const ok = game("a@n10", "b@n10", 0, 1);
+  const send = (over: object) => post({ game: "xiangqi", conditions, players, games: [ok], ...over });
+  for (const over of [
+    { game: "chess" }, { conditions: null }, { players: [player("", {})] }, { players: [player("a@n10", { details: [] })] },
+    { games: [ok, { ...ok, first_score: 0.7 }] }, { games: [{ ...ok, moves: [] }] }, { games: [{ ...ok, moves: [1, -2] }] },
+    { games: [{ ...ok, second: "a@n10" }] }, { games: [{ ...ok, second: "missing@n1" }] }, { games: [{ ...ok, played_at: "yesterday" }] },
+    { games: Array(101).fill(ok) },
+  ]) expect((await send(over)).status, JSON.stringify(over).slice(0, 120)).toBe(400);
+  expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(0);
+  expect((await send({})).status).toBe(200);
+  // The same id must keep meaning the same engine and budget.
+  expect((await send({ players: [player("a@n10", { search_limit: "nodes 99" }), players[1]] })).status).toBe(409);
+});
+
+it("offers the newest evaluated checkpoint whose file still exists", async () => {
+  const { ctx, key } = await setup();
+  const db = ctx.env.DB;
+  const now = new Date().toISOString();
+  await db.prepare(`INSERT INTO training_runs (id, title, game, arm, seed, status, created_at, updated_at) VALUES
+    ('live','Live','xiangqi','XQ_b6c512',17,'active',?1,?1),('old','Old','xiangqi','XQ_b4c384',18,'archived',?1,?1),('go','Go','go9','mini',1,'active',?1,?1)`).bind(now).run();
+  await db.batch([
+    db.prepare("DROP TRIGGER grant_active_upload"),
+    ...["live/16", "live/32", "live/48", "old/16"].map((id) => db.prepare(
+      `INSERT INTO uploads (id, run_id, lease_id, user_id, kind, round, size_bytes, sha256, status, created_at, grant_times, last_grant_at)
+       VALUES (?1, ?2, ?1, 'u', 'actor_model', 1, 1, 'f', ?3, ?4, '[]', ?4)`).bind(id, id.split("/")[0], id === "live/48" ? "deleted" : "committed", now)),
+    ...[["live", 16, "completed"], ["live", 32, "completed"], ["live", 48, "completed"], ["live", 64, "running"], ["old", 16, "completed"]].map(([run, m, s]) =>
+      db.prepare("INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at) VALUES (?1,?2,?3,?4,'f',?5,?5)")
+        .bind(run, m, s, `${run}/${m}`, now)),
+  ]);
+  const res = await ctx.request("/api/v1/ladder-runner/checkpoints/xiangqi", { key });
+  const { checkpoints } = await res.json<any>();
+  expect(checkpoints).toEqual([{
+    run_id: "live", title: "Live", arm: "XQ_b6c512", seed: 17, milestone: 32, completed_at: now, sha256: "f", download: expect.stringContaining("live/32"),
+  }]);
+});

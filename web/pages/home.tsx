@@ -10,7 +10,7 @@ import { cn, hours, int, money, pct, ROLE, roundText } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
 import { replay } from "../store";
-import { anchorText, eloText, informativeOpponent, type StrengthSummary, summarize } from "../strength";
+import { anchorText, eloText, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
 import { DemoChip, Measure, Section, Status } from "../ui";
 
@@ -148,9 +148,9 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
   const current = history?.points.at(-1);
   if (current) return (
     <div className="run-strength">
-      <p className="run-vs">历代权重</p>
-      <p className="run-win num"><Measure value={<b>{int(Math.round(current.elo))}</b>} unit="天梯分" /></p>
-      <p className="run-elo num">{current.pm ? `± ${int(Math.round(current.pm))}　` : ""}第{int(current.milestone)}轮</p>
+      <p className="run-vs">第{int(current.milestone)}轮比第{int(history!.points[0].milestone)}轮强</p>
+      <p className="run-win num"><Measure value={<b>{int(Math.round(current.elo - history!.points[0].elo))}</b>} unit="分" /></p>
+      <p className="run-elo"><Link to="/ladder">看天元在业内的排名</Link></p>
     </div>
   );
   const p = summary.strongest || summary.latest;
@@ -208,7 +208,7 @@ function Runs({ ov }: { ov: Overview }) {
     const ladders = new Map<string, Ladder>();
     return new Map(ov.runs.map(run => {
       const summary = summarize(run.ratings);
-      const history = informativeOpponent(summary.groups) || run.status === "paused" || run.status === "archived" ? null :
+      const history = run.status === "paused" || run.status === "archived" ? null :
         checkpointHistory(run, pools, pool => {
           const ladder = ladders.get(pool.key) ?? buildLadder(pool);
           ladders.set(pool.key, ladder);

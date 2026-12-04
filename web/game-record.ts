@@ -8,7 +8,7 @@ const OPPONENT: Record<string, string> = {
   untrained_init: "未训练的初始模型",
 };
 
-export function gameRecord({ game, record, arm, milestone }: Pick<ReplayItem, "game" | "record" | "arm" | "milestone">) {
+export function gameRecord({ game, record, arm, milestone, players }: Pick<ReplayItem, "game" | "record" | "arm" | "milestone" | "players">) {
   const round = (n: number) => `${arm} · 第${n}轮`;
   const name = record.opponent?.trim() ?? "";
   const checkpoint = /^Checkpoint r(\d+)$/i.exec(name);
@@ -29,9 +29,9 @@ export function gameRecord({ game, record, arm, milestone }: Pick<ReplayItem, "g
   const tengenFirst = !["white", "后手", "黑方"].includes(record.tengen_color?.toLowerCase() ?? "");
   const win = record.result === "win" ? tengenFirst : record.result === "loss" ? !tengenFirst : null;
   return {
-    sides: [true, false].map((first) => ({
+    sides: [true, false].map((first): { side: string; name: string; budget?: { value: string; unit: string }; won: boolean } => ({
       side: sideName(game, first),
-      ...(first === tengenFirst ? { name: round(milestone) } : opponent),
+      ...(players ? { name: players[first ? 0 : 1] } : first === tengenFirst ? { name: round(milestone) } : opponent),
       won: first === win,
     })),
     result: record.result === "draw" ? "和棋" : win === null ? "结果未注明" : "",

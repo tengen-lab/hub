@@ -35,6 +35,7 @@ import {
   profilePermissions,
 } from "./auth";
 import { getDashboardOverview, getRunDetail } from "./dashboard";
+import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -111,7 +112,7 @@ for (const path of ["/install.sh", "/releases/*"]) {
   app.all(path, c => downloadRelease(c.req.raw, c.env.RELEASES, c.executionCtx));
 }
 
-for (const path of ["/api/v1/dashboard/overview", "/api/v1/games", "/api/v1/runs/:id{.*}", "/api/v1/auth-meta"]) {
+for (const path of ["/api/v1/dashboard/overview", "/api/v1/games", "/api/v1/runs/:id{.*}", "/api/v1/auth-meta", "/api/v1/ladder/*"]) {
   app.on("GET", path, async (c, next) => cachedPublic(c.req.raw, async () => { await next(); return c.res; }));
 }
 
@@ -138,6 +139,13 @@ app.get("/api/v1/runs/:id{.*}", async (c) => {
   const detail = await getRunDetail(c.env, runId);
   return detail ? c.json(detail) : c.json({ error: "Run not found" }, 404);
 });
+
+app.get("/api/v1/ladder/:game", async (c) => {
+  const ladder = await getPublicLadder(c.env, c.req.param("game"));
+  return ladder ? c.json(ladder) : c.json({ error: "Ladder not found" }, 404);
+});
+
+app.get("/api/v1/ladder/games/:a/:b", async (c) => c.json({ games: await getLadderGames(c.env, c.req.param("a"), c.req.param("b")) }));
 
 // ---------------------------------------------------------------- 以下都要登录（浏览器会话或 tengen_ API Key）
 
@@ -377,6 +385,19 @@ app.post("/api/v1/tasks/:id/fail", async (c) => {
   const res = await failLease(c.env, c.get("identity"), c.req.param("id"), body);
   return Response.json(res.body, { status: res.status });
 });
+
+// ---------------------------------------------------------------- 公开天梯的对局机：用有评测权限的节点密钥
+
+app.use("/api/v1/ladder-runner/*", workerOnly, async (c, next) => {
+  if (!canRunLadder(c.get("identity"))) return c.json({ error: "evaluator_required" }, 403);
+  await next();
+});
+
+app.get("/api/v1/ladder-runner/checkpoints/:game", async (c) =>
+  c.json({ checkpoints: await ladderCheckpoints(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.req.param("game")) }),
+);
+
+app.post("/api/v1/ladder-runner/results", async (c) => saveLadderResults(c.env, (await readJson(c.req.raw)) ?? {}));
 
 // ---------------------------------------------------------------- 管理：管理员的网页登录或管理密钥；领任务的密钥不行。用法见 docs/admin-api.md
 

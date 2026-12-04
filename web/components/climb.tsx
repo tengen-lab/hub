@@ -69,7 +69,8 @@ export function Climb({
     );
     const xs = lines.flat().map((p) => p.x);
     const pad = { l: 59, r: 30, t: 18, b: 38 };
-    const x0 = axis === "evals" || !xs.length ? 0 : Math.min(...xs);
+    // 只有历代权重时从最早的一个画起，不留空白。
+    const x0 = !xs.length || (axis === "evals" && anchors.length) ? 0 : Math.min(...xs);
     const x1 = Math.max(...xs, x0 + 1);
     const all = entries.map((e) => e.elo);
     const top = Math.max(...all);

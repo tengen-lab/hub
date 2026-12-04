@@ -1,6 +1,6 @@
 // 请求、错误文案与 TanStack Query 查询定义。
 import { MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
-import type { AdminState, AuthMeta, Me, Overview, RunDetail } from "./types";
+import type { AdminState, AuthMeta, LadderGame, Me, Overview, PublicLadder, RunDetail } from "./types";
 
 export const POLL_MS = 30_000;
 
@@ -86,6 +86,27 @@ export const overviewQuery = queryOptions({
   queryKey: ["overview"],
   queryFn: () => api<Overview>("/api/v1/dashboard/overview"),
 });
+
+/** null 表示这个棋种还没有公开天梯。 */
+export const ladderQuery = (game: string) =>
+  queryOptions({
+    queryKey: ["ladder", game],
+    queryFn: async () => {
+      try {
+        return await api<PublicLadder>(`/api/v1/ladder/${encodeURIComponent(game)}`);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    },
+  });
+
+export const ladderGamesQuery = (a: string, b: string) =>
+  queryOptions({
+    queryKey: ["ladder-games", a, b],
+    queryFn: async () =>
+      (await api<{ games: LadderGame[] }>(`/api/v1/ladder/games/${encodeURIComponent(a)}/${encodeURIComponent(b)}`)).games,
+  });
 
 /** null 表示未登录。断网或服务端出错时抛错，保留原来的登录状态。 */
 export const meQuery = queryOptions({

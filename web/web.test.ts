@@ -180,27 +180,20 @@ describe("ladder", () => {
     expect(Number.isFinite(pm(400))).toBe(true);
   });
 
-  it("fits internal and external games together and includes the shared rating's error", () => {
+  it("rates checkpoints by their own matches once they have any, with the earliest at 0", () => {
     const through = match({ kind: "internal", anchor: "Checkpoint r8", opponent_milestone: 8,
       our_budget: 64, anchor_budget: 64, games: 8, wins: 4, draws: 2, losses: 2, score: 5 / 8 });
-    const external = (budget: number, wins: number) => match({ anchor: "Pikafish", anchor_budget: budget,
-      our_budget: 64, games: 8, wins, draws: 0, losses: 8 - wins, score: wins / 8 });
-    const l = only([run("a", [rating(8, external(10, 2), external(1, 6)), rating(16, through)])]);
-    const earlier = l.entries.find(e => e.id === "a|8|64")!;
-    const later = l.entries.find(e => e.id === "a|16|64")!;
-    const pExt = (6 + 1 / 6) / (8 + 1 / 3);
-    const pInt = (5 + 2 / 3) / (8 + 4 / 3);
-    const varExt = 1 / ((8 + 1 / 3) * pExt * (1 - pExt));
-    const varInt = 1 / ((8 + 4 / 3) * pInt * (1 - pInt));
-    expect(l.entries.find(e => e.id === "Pikafish|1")!.elo).toBe(0);
-    expect(earlier.elo).toBeCloseTo(400 * Math.log10(pExt / (1 - pExt)), 6);
-    expect(later.elo - earlier.elo).toBeCloseTo(400 * Math.log10(pInt / (1 - pInt)), 6);
-    expect(later.pm).toBeCloseTo((800 / Math.LN10) * Math.sqrt(varExt + varInt), 6);
+    const external = match({ anchor: "Pikafish", anchor_budget: 10, our_budget: 64, games: 8, wins: 2, losses: 6, score: 2 / 8 });
+    const l = only([run("a", [rating(8, external), rating(16, through, external)])]);
+    const [later, earlier] = l.entries;
+    expect(l.entries.map((e) => e.id)).toEqual(["a|16|64", "a|8|64"]);
+    expect(earlier.elo).toBe(0);
+    expect(later.elo).toBeCloseTo(400 * Math.log10(6 / 4), 6);
+    // 两个权重平分它们之间的误差
+    expect(later.pm).toBeCloseTo((400 / Math.LN10) / Math.sqrt(10 * 0.6 * 0.4), 6);
+    expect(earlier.pm).toBeCloseTo(later.pm, 6);
     expect(earlier.records.find(r => r.opponent === later.id)).toMatchObject({ score: 3 / 8, wins: 2, draws: 2, losses: 4 });
-
-    const internalOnly = only([run("a", [rating(16, through)])]);
-    expect(internalOnly.entries.find(e => e.id === earlier.id)).toMatchObject({ elo: 0, pm: 0 });
-    expect(elo(internalOnly, later.id)).toBeCloseTo(400 * Math.log10(6 / 4), 6);
+    expect(only([run("a", [rating(8, external)])]).entries.map((e) => e.kind)).toEqual(["anchor", "net"]);
   });
 
   it("keeps the fit finite for hundreds of checkpoint ratings", () => {
@@ -214,7 +207,7 @@ describe("ladder", () => {
       return rating(i + 1, ...matches);
     });
     const l = only([run("long", ratings)]);
-    expect(l.entries).toHaveLength(424);
+    expect(l.entries).toHaveLength(400);
     expect(l.unlinked).toBe(0);
     expect(l.entries.every(e => Number.isFinite(e.elo) && Number.isFinite(e.pm))).toBe(true);
   });

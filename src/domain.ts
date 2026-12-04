@@ -99,3 +99,60 @@ export interface TrainingRunRow {
   created_at: string;
   updated_at: string;
 }
+
+// ---------------------------------------------------------------- 公开天梯
+
+export interface LadderConditions {
+  /** 跑引擎的处理器和显卡 */
+  cpu: string;
+  gpu: string | null;
+  threads: number;
+  hash_mb: number;
+  openings: number;
+}
+
+export interface LadderPlayer {
+  id: string;
+  /** 同一引擎的不同算力档位、同一条训练线的不同轮次归在一起 */
+  engine: string;
+  name: string;
+  version: string;
+  /** "nodes 1000"、"depth 4" 或 "evals 64" */
+  search_limit: string;
+  run_id: string | null;
+  milestone: number | null;
+  details: { author?: string; source?: string; license?: string; method?: string };
+  created_at: string;
+}
+
+/** 先手方的战绩；用时是每盘平均每步毫秒数之和。 */
+export interface LadderPair {
+  first: string;
+  second: string;
+  wins: number;
+  draws: number;
+  losses: number;
+  first_ms: number;
+  second_ms: number;
+}
+
+export interface PublicLadder {
+  game: string;
+  conditions: LadderConditions;
+  updated_at: string;
+  players: LadderPlayer[];
+  pairs: LadderPair[];
+}
+
+export interface LadderGame {
+  first: string;
+  second: string;
+  opening: number;
+  first_score: number;
+  /** rules 按规则终局；resign 认输；illegal_move 走出违规着法判负 */
+  ending: string;
+  moves: number[];
+  first_ms: number;
+  second_ms: number;
+  played_at: string;
+}

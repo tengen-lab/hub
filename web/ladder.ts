@@ -1,7 +1,7 @@
-// 天梯：把外部引擎的各个档位和我们评测过的权重放到同一把 Elo 尺子上。纯函数。
+// 内部天梯：按里程碑评测的战绩给历代权重排分。纯函数。
 //
-// 对历代权重和外部引擎的战绩一起做最大似然（Bradley–Terry，和棋算半盘）。
-// 每个权重另加一盘虚拟和棋，避免全胜或全负时分数无穷大。最弱的外部档位定为 0 分。
+// 对全部战绩做最大似然（Bradley–Terry，和棋算半盘）。
+// 每个权重另加一盘虚拟和棋，避免全胜或全负时分数无穷大。最早的权重定为 0 分；还没有内战的棋种以最弱的外部档位为 0 分。
 // 棋种之间没有共同对手，五子棋不同规则也不是同一盘棋，所以各排各的。
 import { gameSpec } from "./boards";
 import { MAX_TWO_SIGMA, MIN_GAMES } from "./strength";
@@ -69,16 +69,21 @@ export function ladderPools(runs: RatedRun[]): LadderPool[] {
         pools.get(key)!.matches.push({ run, milestone: e.milestone, match });
       }
   }
+  // 历代权重的内战和外部引擎是两把尺子：有内战就只按内战排，外部名次看公开天梯。
+  for (const pool of pools.values()) {
+    const internal = pool.matches.filter((m) => m.match.kind === "internal");
+    if (internal.length) pool.matches = internal;
+  }
   return [...pools.values()];
 }
 
-interface Obs {
+export interface Obs {
   first: number;
   second: number;
   games: number;
   score: number;
 }
-const ELO = 400 / Math.LN10;
+export const ELO = 400 / Math.LN10;
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
 
 // Cholesky 分解。只更新同一列中的非零项，早期权重通常只连到附近几轮和少数外部档位。
@@ -108,7 +113,8 @@ function forward(l: Factor, x: Float64Array) {
   return x;
 }
 
-function fit(nets: number, size: number, obs: Obs[], ref: number) {
+/** 前 nets 名选手各加一盘虚拟和棋；第 ref 名固定为 0。 */
+export function fit(nets: number, size: number, obs: Obs[], ref: number) {
   const total = new Float64Array(size);
   for (const o of obs) {
     total[o.first] += o.games;
@@ -156,15 +162,14 @@ function fit(nets: number, size: number, obs: Obs[], ref: number) {
   }
   const l = information(new Float64Array(theta.length));
   const scores = Array.from({ length: size }, (_, i) => theta[slot(i)] ?? 0);
-  const variance = (i: number, base: number) => {
-    if (i === base) return 0;
+  /** 分数的线性组合 Σ wᵢθᵢ（权重和为 0）的方差 ‖L⁻¹w‖²，包含共同对手带来的协方差。 */
+  const contrast = (weight: (i: number) => number) => {
     const delta = new Float64Array(theta.length);
-    if (i !== ref) delta[slot(i)] = 1;
-    if (base !== ref) delta[slot(base)] = -1;
-    // Var(θᵢ − θ₀) = ‖L⁻¹(eᵢ − e₀)‖²，包含共同对手带来的协方差。
+    for (let i = 0; i < size; i++) if (i !== ref) delta[slot(i)] = weight(i);
     return forward(l, delta).reduce((sum, x) => sum + x * x, 0);
   };
-  return { scores, variance };
+  const variance = (i: number, base: number) => i === base ? 0 : contrast(k => k === i ? 1 : k === base ? -1 : 0);
+  return { scores, variance, contrast };
 }
 
 /** 先剔除不可信的，再比误差下限，和训练线页的“最强”同一条规则。 */
@@ -245,12 +250,14 @@ export function buildLadder(pool: LadderPool, focusNet?: string): Ladder {
   }
 
   const ref = ancIds.length ? netIds.length : 0;
-  const { scores, variance } = fit(netIds.length, ids.length, obs, ref);
+  const { scores, variance, contrast } = fit(netIds.length, ids.length, obs, ref);
   let base = ref;
   for (let i = ref + 1; ancIds.length && i < ids.length; i++) if (scores[i] < scores[base]) base = i;
   const entry = (id: string): Entry => {
     const i = index.get(id)!;
-    return { id, elo: (scores[i] - scores[base]) * ELO, pm: 2 * Math.sqrt(variance(i, base)) * ELO,
+    // 历代权重之间的误差相对全体平均；以最早的权重为准，会把它自己的误差算到每一个权重头上。
+    const spread = ancIds.length ? variance(i, base) : contrast((k) => Number(k === i) - 1 / ids.length);
+    return { id, elo: (scores[i] - scores[base]) * ELO, pm: 2 * Math.sqrt(spread) * ELO,
       games: records[i].reduce((s, r) => s + r.games, 0), records: records[i] };
   };
   const entries: LadderEntry[] = ancIds.map(id => ({ kind: "anchor", ...anchors.get(id)!, ...entry(id) }));

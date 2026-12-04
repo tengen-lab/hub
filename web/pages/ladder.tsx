@@ -1,10 +1,13 @@
-// 天梯：一个棋种一张。左边是登梯图，右边是排名，两边联动。
+// 天梯：公开天梯是各家引擎混战；内部天梯是天元的历代权重互相对局，左边登梯图、右边排名，两边联动。
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useMemo, useState } from "react";
+import { ladderQuery } from "../api";
 import { gameSpec } from "../boards";
 import { Climb, type ClimbAxis } from "../components/climb";
+import { Standings } from "../components/standings";
 import { int, pct } from "../format";
-import { useOverview, useTitle } from "../hooks";
+import { useOverview, usePoll, useTitle } from "../hooks";
 import { buildLadder, ladderPools, type LadderEntry, type LadderPool } from "../ladder";
 import { budgetText, ruleShort } from "../strength";
 import { DemoChip, Measure, Seg } from "../ui";
@@ -102,7 +105,7 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
   // 排名里每条线只列最强和最新；在图上点了别的轮次，就把它也插进来
   const listed = onMap.filter((e) => e.kind === "anchor" || e.best || e.latest || e.id === open);
   const byId = new Map(entries.map((e) => [e.id, e]));
-  const base = entries.find((e) => e.pm === 0);
+  const base = entries.find((e) => e.elo === 0);
   return (
     <>
       <div className="controls games-filter">
@@ -152,57 +155,82 @@ function Board({ pool, filters }: { pool: LadderPool; filters: ReactNode }) {
   );
 }
 
-export function LadderPage() {
-  useTitle("天梯");
-  const { overview, demo } = useOverview();
-  const { pool: want } = useSearch({ from: "/ladder" });
-  const navigate = useNavigate();
+function Internal({ want, pick }: { want: string | undefined; pick(key: string): void }) {
+  const { overview } = useOverview();
   const pools = useMemo(() => ladderPools(overview?.runs ?? []), [overview?.runs]);
   const pool = pools.find((p) => p.key === want) ?? pools[0];
-  const pick = (key: string) => void navigate({ to: "/ladder", search: { pool: key }, replace: true });
   const games = [...new Set(pools.map((p) => p.game))];
   const rules = pools.filter((p) => p.game === pool?.game);
+  if (!overview) return <p className="quiet loading">正在加载天梯…</p>;
+  if (!pool) return (
+    <div className="empty">
+      <h3>还没有天梯</h3>
+      <p>有两个权重对局后，这里会排出名次。</p>
+    </div>
+  );
+  return (
+    <Board
+      key={pool.key}
+      pool={pool}
+      filters={
+        <>
+          {games.length > 1 && (
+            <Seg
+              label="棋种"
+              value={pool.game}
+              options={games.map((g) => [g, gameSpec(g)?.name ?? g] as const)}
+              onChange={(g) => pick(pools.find((p) => p.game === g)!.key)}
+            />
+          )}
+          {rules.length > 1 && (
+            <Seg
+              label="规则"
+              value={pool.key}
+              options={rules.map((p) => [p.key, ruleShort(p.rule) || "未注明"] as const)}
+              onChange={pick}
+            />
+          )}
+        </>
+      }
+    />
+  );
+}
+
+/** 有公开天梯的棋种。新棋种的对局机开始上传后加在这里。 */
+const PUBLIC_GAME = "xiangqi";
+
+function Public() {
+  const { data, error } = useQuery({ ...ladderQuery(PUBLIC_GAME), refetchInterval: usePoll() });
+  if (data) return <Standings data={data} filters={null} />;
+  if (data === null) return (
+    <div className="empty">
+      <h3>对局还没开始</h3>
+      <p>各家引擎开始对局后，这里会排出名次。</p>
+    </div>
+  );
+  return <p className="quiet loading">{error ? `天梯加载失败：${error.message}` : "正在加载天梯…"}</p>;
+}
+
+export function LadderPage() {
+  useTitle("天梯");
+  const { demo } = useOverview();
+  const { view, pool } = useSearch({ from: "/ladder" });
+  const navigate = useNavigate();
   return (
     <>
       <div className="page-head">
         <h1>
-          天梯
-          {demo && <DemoChip />}
+          {view === "internal" ? "内部天梯" : "象棋引擎天梯"}
+          {demo && view === "internal" && <DemoChip />}
         </h1>
       </div>
-      {!overview ? (
-        <p className="quiet loading">正在加载天梯…</p>
-      ) : !pool ? (
-        <div className="empty">
-          <h3>还没有天梯</h3>
-          <p>有权重和外部引擎下过棋后，这里会排出名次。</p>
-        </div>
-      ) : (
-        <Board
-          key={pool.key}
-          pool={pool}
-          filters={
-            <>
-              {games.length > 1 && (
-                <Seg
-                  label="棋种"
-                  value={pool.game}
-                  options={games.map((g) => [g, gameSpec(g)?.name ?? g] as const)}
-                  onChange={(g) => pick(pools.find((p) => p.game === g)!.key)}
-                />
-              )}
-              {rules.length > 1 && (
-                <Seg
-                  label="规则"
-                  value={pool.key}
-                  options={rules.map((p) => [p.key, ruleShort(p.rule) || "未注明"] as const)}
-                  onChange={pick}
-                />
-              )}
-            </>
-          }
-        />
-      )}
+      <nav className="tabs lad-tabs" aria-label="天梯">
+        <Link to="/ladder" search={{}} activeOptions={{ exact: true, includeSearch: true }}>各家引擎</Link>
+        <Link to="/ladder" search={{ view: "internal" }} activeOptions={{ includeSearch: true }}>天元历代权重</Link>
+      </nav>
+      {view === "internal"
+        ? <Internal want={pool} pick={(key) => void navigate({ to: "/ladder", search: { view, pool: key }, replace: true })} />
+        : <Public />}
     </>
   );
 }

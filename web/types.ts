@@ -4,7 +4,10 @@ import type { EvalMatch } from "../src/strength";
 import type {
   ApprovalStatus,
   CostCurrency,
+  LadderGame,
+  LadderPlayer,
   NoticeKind,
+  PublicLadder,
   RegistrationMode,
   ServiceSettings,
   TrainingRunRow,
@@ -12,7 +15,7 @@ import type {
   WorkerRole,
 } from "../src/domain";
 
-export type { CostCurrency, EvalMatch, GameCatalogEntry, NoticeKind, RegistrationMode, WorkerRole };
+export type { CostCurrency, EvalMatch, GameCatalogEntry, LadderGame, LadderPlayer, NoticeKind, PublicLadder, RegistrationMode, WorkerRole };
 
 export interface SampleGame {
   game_id: string;
@@ -289,4 +292,6 @@ export interface ReplayItem {
   milestone: number;
   at: string | null;
   demo: boolean;
+  /** 公开天梯的对局写明双方，先手在前；没有时按训练线和轮次推出 */
+  players?: [string, string];
 }

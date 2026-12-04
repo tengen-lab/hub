@@ -17,7 +17,6 @@ import { demoMode, replay } from "../store";
 import {
   anchorText,
   eloText,
-  informativeOpponent,
   type RatedPoint,
   ruleShort,
   splitLossIsSynthetic,
@@ -150,11 +149,9 @@ function CheckpointStrength({
   const p = points.find((n) => n.milestone === picked) ?? latest;
   const i = points.indexOf(p);
   const e = d.evals.find((x) => x.milestone === p.milestone);
-  const previous =
-    d.evals.findLast((x) => x.milestone < p.milestone)?.milestone ??
-    points[i - 1]?.milestone;
-  const previousPoint = points.find((n) => n.milestone === previous);
-  const direct = p.records.find((r) => r.opponent === previousPoint?.id);
+  const rivals = p.records
+    .flatMap((r) => points.filter((n) => n.id === r.opponent).map((n) => ({ round: n.milestone, r })))
+    .sort((a, b) => b.round - a.round);
   const spec: ChartSpec = {
     label: "历代权重天梯分",
     empty: "还没有评测结果",
@@ -218,7 +215,7 @@ function CheckpointStrength({
           </div>
           <p className="ev-win num">
             <b>{int(Math.round(p.elo))}</b>
-            <span>{p.pm ? `± ${int(Math.round(p.pm))}` : "起点"} · 天梯分</span>
+            <span>± {int(Math.round(p.pm))} · {p.elo === 0 ? "起点" : "天梯分"}</span>
           </p>
           <dl className="ev-facts">
             {rule && (
@@ -231,16 +228,6 @@ function CheckpointStrength({
               <dt>天梯对局</dt>
               <dd className="num"><Measure value={int(p.games)} unit="盘" /></dd>
             </div>
-            {previous !== undefined && (
-              <div className="ev-previous">
-                <dt>对第{int(previous)}轮</dt>
-                <dd className="num unit-text">
-                  {direct
-                    ? `${direct.wins}胜 ${direct.draws}和 ${direct.losses}负 · ${pct(direct.score)}`
-                    : "暂无对局"}
-                </dd>
-              </div>
-            )}
             {e?.completed_at && (
               <div>
                 <dt>完成于</dt>
@@ -250,6 +237,19 @@ function CheckpointStrength({
               </div>
             )}
           </dl>
+          <h4 className="ev-rivals-head">对历代权重</h4>
+          <ul className="ev-rivals">
+            {rivals.map(({ round, r }) => (
+              <li key={round} title={`${r.wins}胜 ${r.draws}和 ${r.losses}负`}>
+                <button type="button" onClick={() => onPick(round)}>
+                  <span className="num">第{int(round)}轮</span>
+                  <span className="lad-bar" aria-hidden="true"><i style={{ width: pct(r.score) }} /></span>
+                  <b className="num">{pct(r.score, 0)}</b>
+                  <Measure value={int(r.games)} unit="盘" />
+                </button>
+              </li>
+            ))}
+          </ul>
         </aside>
       </div>
       <DataTable
@@ -476,9 +476,7 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   }, [d.run, d.evals, cluster?.runs]);
   const checkpoints =
     history &&
-    (anchor === CHECKPOINTS ||
-      !group ||
-      (!anchor && !informativeOpponent(groups)));
+    (!anchor || anchor === CHECKPOINTS || !group);
   const pending = d.evals.filter((e) => e.status !== "completed");
   const wait = pending.length
     ? pending.map((e) => (
@@ -502,12 +500,12 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
               value={checkpoints ? CHECKPOINTS : group?.key}
               onChange={(ev) => setAnchor(ev.target.value)}
             >
+              {history && <option value={CHECKPOINTS}>历代权重</option>}
               {groups.map((g) => (
                 <option key={g.key} value={g.key}>
                   {anchorText(g.match)}
                 </option>
               ))}
-              {history && <option value={CHECKPOINTS}>历代权重</option>}
             </select>
           </label>
         ) : (

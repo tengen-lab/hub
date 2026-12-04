@@ -36,8 +36,10 @@ const routeTree = root.addChildren([
     getParentRoute: () => root,
     path: "/ladder",
     component: lazyRouteComponent(() => import("./pages/ladder"), "LadderPage"),
-    validateSearch: (s: Record<string, unknown>): { pool?: string } =>
-      typeof s.pool === "string" ? { pool: s.pool } : {},
+    validateSearch: (s: Record<string, unknown>): { view?: "internal"; pool?: string } => ({
+      ...(s.view === "internal" ? { view: "internal" } : {}),
+      ...(typeof s.pool === "string" ? { pool: s.pool } : {}),
+    }),
   }),
   createRoute({
     getParentRoute: () => root,
