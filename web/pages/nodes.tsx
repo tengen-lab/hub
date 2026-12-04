@@ -29,6 +29,7 @@ function NodeTable({ ov }: { ov: Overview }) {
         </p>
       </div>
     );
+  const fastest = Math.max(1, ...ov.nodes.map((n) => (n.current_role === "actor" ? (n.actor_sps ?? 0) : 0)));
   const titles = new Map(ov.runs.map((r) => [r.id, r.title]));
   return (
     <Table
@@ -59,7 +60,10 @@ function NodeTable({ ov }: { ov: Overview }) {
               </Link>
             )}
           </td>
-          <td className="num r">{nodeSpeed(n)}</td>
+          <td className="node-speed r">
+            <span className="num">{nodeSpeed(n)}</span>
+            {n.status === "online" && n.current_role === "actor" && n.actor_sps !== null && <i style={{ width: `${((100 * n.actor_sps) / fastest).toFixed(1)}%` }} />}
+          </td>
           <td>{n.owner_name}</td>
           <td>{n.gpu_name || "CPU"}</td>
           <td className="num r">{n.evals_contributed ? <Measure value={n.evals_contributed} /> : "—"}</td>

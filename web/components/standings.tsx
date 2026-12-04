@@ -12,7 +12,7 @@ import { replay } from "../store";
 import type { PublicLadder } from "../types";
 import { Ago, Measure, Section } from "../ui";
 import { niceTicks } from "./chart";
-import { CrossTable, type Versus, VersusKey, VersusList } from "./versus";
+import { CrossTable, type Versus, VersusList } from "./versus";
 
 const signed = (v: number) => (v <= -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const Limit = ({ p }: { p: RatedPlayer }) => {
@@ -46,10 +46,9 @@ function Standing({ board }: { board: PublicBoard }) {
     const diff = Math.round(other.best.elo - us.best.elo);
     return (
       <div>
-        <dt>{title} <b>{other.name}</b></dt>
+        <dt><span className="sr">{title}</span><b>{other.name}</b></dt>
         <dd>
-          {diff ? <Measure value={<strong className="num">{int(Math.abs(diff))}</strong>} unit="分" /> : <strong>持平</strong>}
-          <span>{diff > 0 ? "的差距" : diff < 0 ? "的领先" : ""}，对它预计胜率 {pct(expected(-diff), 0)}</span>
+          {diff ? <Measure value={<strong className="num">{diff > 0 ? "−" : "+"}{int(Math.abs(diff))}</strong>} unit="分" /> : <strong>持平</strong>}
         </dd>
       </div>
     );
@@ -129,7 +128,7 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
           ))}
         </ul>
         <p className="sd-about">
-          {(f.ours ? ["不看人类棋谱，自己和自己下棋训练", limitText(f.best.search_limit)] : [author, method, license]).filter(Boolean).join(" · ")}
+          {(f.ours ? [limitText(f.best.search_limit)] : [author, method, license]).filter(Boolean).join(" · ")}
           {source && <> · <a href={source} target="_blank" rel="noopener">源码</a></>}
           {f.best.run_id && <> · <Link to="/runs/$id" params={{ id: f.best.run_id }}>训练线</Link></>}
         </p>
@@ -139,7 +138,6 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
         <Swept title="全负" rows={rivals.filter((r) => score(r) === 0)} />
         <VersusList action="看棋谱：" rows={rivals.filter((r) => score(r) > 0 && score(r) < 1)} />
         <Swept title="全胜" rows={rivals.filter((r) => score(r) === 1)} />
-        <VersusKey />
       </div>
     </div>
   );
@@ -263,15 +261,10 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       <div className="controls games-filter">{filters}</div>
       <Standing board={board} />
       <Ranking board={board} onGames={onGames} />
-      <p className="sd-key">
-        <span><i className="track-stone best" />最强一档</span>
-        <span><i className="track-stone" />同一家算得更少的档位</span>
-        <span><i className="track-err" />误差范围</span>
-      </p>
       <p className="lad-base">
         <Measure value="0" unit="分" /> = {board.zero.name} <Limit p={board.zero} /> · 共<Measure value={board.games} unit="盘" /> · <Ago t={data.updated_at} />更新 · <Link to="/guide">怎么算的</Link>
       </p>
-      <Section id="cross" title="对阵" note="各家最强档位两两对局的得分率（%），横行对竖列。蓝色是横行占优，橙色是竖列占优，盘数越少颜色越浅。点格子看棋谱。">
+      <Section id="cross" title="对阵">
         <CrossTable
           items={board.families.map((f, i) => ({ id: f.best.id, name: f.name, short: String(i + 1), ours: f.ours }))}
           tally={(a, b) => board.players.get(a.id)!.records.get(b.id)}
@@ -280,10 +273,10 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       </Section>
       <Section id="terms" title="比赛条件">
         <dl className="terms">
-          <div><dt>开局</dt><dd>从 {c.openings} 个双方接近均势的开局出发，同一开局红黑各下一盘。</dd></div>
-          <div><dt>算力</dt><dd>每步的计算量固定，不限时间。引擎只用一个线程，能设哈希的用 {c.hash_mb} MB，跑在 {c.cpu} 上{c.gpu && <>；天元用 {c.gpu}</>}。每步用时是对局中实测的平均值，天元几盘棋共用一块显卡，算上了排队。</dd></div>
-          <div><dt>裁判</dt><dd>胜负、长将、长捉和自然限着由同一套规则程序判定。引擎认输或走出违规着法判负。</dd></div>
-          <div><dt>配对</dt><dd>每两名选手至少下一组，之后棋力越接近、误差越大的下得越多。</dd></div>
+          <div><dt>开局</dt><dd>{c.openings} 个均势局面，红黑各一盘</dd></div>
+          <div><dt>算力</dt><dd>固定计算量，不限时间<br />引擎单线程，哈希 {c.hash_mb} MB，{c.cpu}{c.gpu && <><br />天元 {c.gpu}</>}</dd></div>
+          <div><dt>裁判</dt><dd>同一套规则判定长将、长捉和自然限着<br />认输和违规着法判负</dd></div>
+          <div><dt>配对</dt><dd>先两两各下一组，再优先安排最能缩小误差的</dd></div>
         </dl>
       </Section>
       {a && b && <Games key={a.id + b.id} game={data.game} a={a} b={b} onClose={() => setPair(null)} />}

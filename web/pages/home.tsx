@@ -128,9 +128,9 @@ function Ticker({ ov }: { ov: Overview }) {
           </span>
         </dt>
         <dd>
-          {[...roles, ["idle", "空闲", idle] as const].map(([r, name, n]) => (
-            <span key={r} className={n ? "role" : "role zero"}>
-              {name} <b className="num">{n}</b>
+          {[...roles, ["idle", "空闲", idle] as const, ["offline", "离线", s.total_nodes - s.online_nodes] as const].map(([r, name, n]) => n > 0 && (
+            <span key={r} className={`role role-${r}`} aria-label={`${name} ${n} 台`}>
+              {Array.from({ length: n }, (_, i) => <i key={i} />)}{name}
             </span>
           ))}
         </dd>

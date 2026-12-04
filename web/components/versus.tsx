@@ -24,7 +24,7 @@ export function VersusList({ rows, action, head = true }: { rows: Versus[]; acti
     <div className="vs">
       {head && (
         <div className="vs-head" aria-hidden="true">
-          <span>对手</span>
+          <span className="vs-key"><span><i className="vs-dot" />实际</span><span><i className="vs-exp" />预计</span></span>
           <span className="vs-axis num"><i>0%</i><i>50%</i><i>100%</i></span>
           <span className="r">得分率</span>
           <span className="r">战绩</span>
@@ -57,15 +57,6 @@ export function VersusList({ rows, action, head = true }: { rows: Versus[]; acti
     </div>
   );
 }
-
-export const VersusKey = () => (
-  <p className="vs-key">
-    <span><i className="vs-dot" />实际得分率</span>
-    <span><i className="vs-dot few" />不到 {FEW} 盘，仅供参考</span>
-    <span><i className="vs-ci" />约 95% 误差范围</span>
-    <span><i className="vs-exp" />按分数预计</span>
-  </p>
-);
 
 export interface CrossItem {
   id: string;
@@ -106,7 +97,7 @@ export function CrossTable({ items, tally, onPick, compact }: {
                 const strength = Math.abs(score - 0.5) * 2 * Math.min(1, 0.35 + t.games / 20);
                 const style = { "--tone": score >= 0.5 ? "var(--s1)" : "var(--s2)", "--depth": `${Math.round(strength * 58)}%` } as CSSProperties;
                 const text = `${f.name} 对 ${g.name}：得分率 ${pct(score, 0)}，${tallyText(t)}`;
-                const cell = <><b className="num">{Math.round(score * 100)}</b><small className="num">{t.games}盘</small></>;
+                const cell = <b className={t.games < FEW ? "num few" : "num"}>{Math.round(score * 100)}</b>;
                 return (
                   <td key={g.id} onPointerEnter={() => setHover([i, j])}>
                     {onPick

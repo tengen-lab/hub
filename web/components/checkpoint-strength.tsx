@@ -1,16 +1,17 @@
 // 一条训练线的棋力：先说比以前强了多少，再画走势，最后列出对每一代的战绩。
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { ladderQuery } from "../api";
-import { int, pct } from "../format";
+import { int } from "../format";
 import type { CheckpointHistory, LadderRecord, NetEntry } from "../ladder";
 import { buildPublicBoard, expected, rankText, type Tally } from "../public-ladder";
-import { normal, ruleShort } from "../strength";
+import { ruleShort } from "../strength";
 import type { RunDetail } from "../types";
 import { DataTable, Measure, Seg, Stamp } from "../ui";
 import { Chart, type ChartSpec } from "./chart";
-import { CrossTable, VersusKey, VersusList } from "./versus";
+import { Kpi } from "./kpi";
+import { CrossTable, VersusList } from "./versus";
 
 /** 一次混战覆盖的代数 */
 const RECENT = 10;
@@ -18,23 +19,42 @@ const score = (elo: number) => (elo < -0.5 ? "−" : "") + int(Math.abs(elo));
 const signed = (v: number) => (v < 0 ? "−" : "+") + int(Math.abs(v));
 const tallyOf = (r: LadderRecord): Tally => ({ games: r.games, wins: r.wins ?? 0, draws: r.draws ?? 0, losses: r.losses ?? 0 });
 
-const surely = (p: number) => (p > 0.995 ? "99% 以上" : `${pct(p, 0)} `);
+interface Gap {
+  from: NetEntry;
+  diff: number;
+  pm: number;
+}
 
-function Kpi({ title, value, unit, children }: { title: ReactNode; value: ReactNode; unit: string; children: ReactNode }) {
+/** 分差和误差画在同一把尺上，竖线是 0；误差线碰到竖线，就还不能确定变强或变弱，点画成空心。 */
+function Gain({ g, lo, hi }: { g: Gap; lo: number; hi: number }) {
+  const at = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`;
+  const label = `${signed(g.diff)} ± ${int(g.pm)} 分`;
   return (
-    <div>
-      <dt>{title}</dt>
-      <dd><b className="num">{value}<small>{unit}</small></b><span>{children}</span></dd>
-    </div>
+    <Kpi title={<>比第{int(g.from.milestone)}轮</>} value={signed(g.diff)} unit="分">
+      <span className="kpi-gap" role="img" aria-label={label} title={label}>
+        <i className="zero" style={{ left: at(0) }} />
+        <i className="ci" style={{ left: at(g.diff - g.pm), right: `calc(100% - ${at(g.diff + g.pm)})` }} />
+        <i className={Math.abs(g.diff) > g.pm ? "dot" : "dot few"} style={{ left: at(g.diff) }} />
+      </span>
+    </Kpi>
   );
 }
 
-function Gain({ from, to, gap }: { from: NetEntry; to: NetEntry; gap: CheckpointHistory["gap"] }) {
-  const diff = to.elo - from.elo;
-  const pm = gap(to.id, from.id);
+/** 每一代涨了多少分，最近几代是深色。 */
+function Pace({ gains }: { gains: number[] }) {
+  const half = gains.length / 2;
+  const mean = (v: number[]) => v.reduce((a, b) => a + b, 0) / v.length;
+  const top = Math.max(0, ...gains);
+  const span = top - Math.min(0, ...gains) || 1;
+  const label = `逐代涨分：${gains.map(signed).join("、")}`;
   return (
-    <Kpi title={<>比第{int(from.milestone)}轮</>} value={signed(diff)} unit="分">
-      误差 ± {int(pm)}，{surely(normal(Math.abs(diff) / (pm / 2)))}的把握{diff < 0 ? "变弱" : "变强"}了<br />对它预计得分率 {pct(expected(diff), 0)}
+    <Kpi title={`近 ${half} 代`} value={signed(mean(gains.slice(half)))} unit="分 / 代">
+      <span className="kpi-pace" role="img" aria-label={label} title={label}>
+        {gains.map((g, i) => (
+          <i key={i} className={i < half ? "old" : undefined}
+            style={{ top: `${((top - Math.max(0, g)) / span) * 100}%`, height: `max(1px, ${(Math.abs(g) / span) * 100}%)` }} />
+        ))}
+      </span>
     </Kpi>
   );
 }
@@ -45,8 +65,10 @@ function PublicRank({ d }: { d: RunDetail }) {
   const us = board?.families.find((f) => f.best.run_id === d.run.id);
   if (!board || !us) return null;
   return (
-    <Kpi title={<Link to="/ladder">公开天梯</Link>} value={rankText(us.rank)} unit={`名，共 ${board.families.length} 家`}>
-      参赛的是第{int(us.best.milestone)}轮，{score(us.best.elo)} 分<br />两张天梯起点不同，分数不能直接比
+    <Kpi title={<Link to="/ladder">公开天梯</Link>} value={rankText(us.rank)} unit={`/ ${board.families.length}`}>
+      <span className="kpi-rank" role="img" aria-label={`第${us.best.milestone}轮，${score(us.best.elo)} 分`} title={`第${us.best.milestone}轮，${score(us.best.elo)} 分`}>
+        {board.families.map((f) => <i key={f.best.id} className={f === us ? "us" : undefined} />)}
+      </span>
     </Kpi>
   );
 }
@@ -63,7 +85,9 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
   const p = points.find((n) => n.milestone === picked) ?? latest;
   const i = points.indexOf(p);
   const before = points[Math.max(0, i - RECENT)];
-  const half = points[Math.max(0, i - RECENT / 2)];
+  const gaps: Gap[] = [...new Set([points[Math.max(0, i - 1)], before])].map((from) => ({ from, diff: p.elo - from.elo, pm: gap(p.id, from.id) }));
+  const lo = Math.min(0, ...gaps.map((g) => g.diff - g.pm));
+  const hi = Math.max(0, ...gaps.map((g) => g.diff + g.pm));
   const e = d.evals.find((x) => x.milestone === p.milestone);
   const byId = new Map(points.map((n) => [n.id, n]));
   const rivals = p.records.flatMap((r) => {
@@ -107,20 +131,14 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
       </div>
       {i > 0 && (
         <dl className="kpis">
-          <Gain from={points[i - 1]} to={p} gap={gap} />
-          {before !== points[i - 1] && <Gain from={before} to={p} gap={gap} />}
-          {i >= RECENT && (
-            <Kpi title="最近 5 代的进步速度" value={signed((p.elo - half.elo) / (RECENT / 2))} unit="分 / 代">
-              再往前 5 代是 {signed((half.elo - before.elo) / (RECENT / 2))} 分 / 代
-            </Kpi>
-          )}
+          {gaps.map((g) => <Gain key={g.from.id} g={g} lo={lo} hi={hi} />)}
+          {i >= RECENT && <Pace gains={points.slice(i - RECENT + 1, i + 1).map((n, k) => n.elo - points[i - RECENT + k].elo)} />}
           <PublicRank d={d} />
         </dl>
       )}
       <figure className="gens-chart">
         <figcaption>
-          <h3>天梯分走势</h3>
-          <p>浅色带是约 95% 的误差范围；点一个点，看那一轮的战绩</p>
+          <h3>天梯分</h3>
           {points.length > RECENT + 1 && (
             <Seg<"all" | "recent"> label="范围" value={range} options={[["all", "全部"], ["recent", `最近 ${RECENT} 代`]]} onChange={setRange} />
           )}
@@ -129,14 +147,13 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
       </figure>
       <div className="gens-vs">
         <section>
-          <h3>第{int(p.milestone)}轮对各代</h3>
+          <h3>对各代</h3>
           <VersusList
             action="选中"
             rows={rivals.map(({ n, r }) => ({
               id: n.id, name: <>第{int(n.milestone)}轮</>, label: `第${n.milestone}轮`, t: tallyOf(r), expected: expected(p.elo - n.elo), onPick: () => onPick(n.milestone),
             }))}
           />
-          <VersusKey />
         </section>
         {recent.length > 2 && (
           <section>
@@ -149,7 +166,6 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
                 return r && tallyOf(r);
               }}
             />
-            <p className="vs-key">横行对竖列的得分率（%）。<span><i className="tone win" />横行占优</span><span><i className="tone lose" />竖列占优</span>盘数越少颜色越浅</p>
           </section>
         )}
       </div>

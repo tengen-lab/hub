@@ -1,51 +1,62 @@
-import type { ClusterNode, RunDetail, WorkerRole } from "./types";
+// 每台机器最近在做什么：一台一条泳道，一段是一个任务。纯函数。
+import type { FinishedTask, LeaseRow, RunDetail, WorkerRole } from "./types";
 
-export function recentMachines(d: RunDetail, nodes: ClusterNode[]) {
-  const after = d.run.current_round - 10;
-  const observations = [
-    ...d.metrics.filter(m => m.round > after).flatMap(m => (m.telemetry?.machines ?? []).map(n => ({ ...n, round: m.round }))),
-    ...(d.evaluation_machines ?? []).filter(m => m.round > after),
-  ].sort((a, b) => a.round - b.round);
-  const byNode = new Map<string, typeof observations>();
-  for (const n of observations) {
-    const history = byNode.get(n.node_id) ?? [];
-    history.push(n);
-    byNode.set(n.node_id, history);
-  }
-  const publicNodes = new Map(nodes.map(n => [n.id, n]));
-  const active = new Map<string, RunDetail["active_leases"][number]>();
-  for (const lease of d.active_leases) if (!active.has(lease.node_id)) active.set(lease.node_id, lease);
-  return [...new Set([...active.keys(), ...byNode.keys()])].map(id => {
-    const history = byNode.get(id) ?? [];
-    const lease = active.get(id);
-    const node = publicNodes.get(id);
-    const current = node?.status === "online" ? node.current_role : null;
-    const role: WorkerRole | undefined = lease?.role ?? current ?? history.at(-1)?.role;
-    const samples = lease?.task_kind === "verify_eval" || lease?.task_kind === "import" ? [] : history.filter(n => n.role === role);
-    const rounds = new Map<number, { total: number; count: number }>();
-    const reasons = new Map<string, number>();
-    let waitSec: number | null = null;
-    for (const n of samples) {
-      if (n.busy_pct !== null) {
-        const busy = rounds.get(n.round) ?? { total: 0, count: 0 };
-        busy.total += n.busy_pct;
-        busy.count++;
-        rounds.set(n.round, busy);
-      }
-      if (n.wait_sec == null) continue;
-      waitSec = (waitSec ?? 0) + n.wait_sec;
-      if (n.wait_reason && n.wait_sec > 0) reasons.set(n.wait_reason, (reasons.get(n.wait_reason) ?? 0) + n.wait_sec);
+export type TaskKind = "learn" | "play" | "eval";
+export interface LaneTask {
+  id: string;
+  kind: TaskKind;
+  text: string;
+  from: number;
+  to: number;
+  open: boolean;
+  wasted: boolean;
+}
+export interface Lane {
+  id: string;
+  name: string;
+  role: WorkerRole;
+  /** 学习是步/秒，对弈是评估/秒，评测是盘/秒 */
+  rate: number | null;
+  /** 从窗口内第一个任务到现在，有任务的时间占比 */
+  busy: number;
+  tasks: LaneTask[];
+}
+
+export const WINDOW_MS = 30 * 60_000;
+const ORDER: WorkerRole[] = ["learner", "actor", "evaluator"];
+
+function describe(t: FinishedTask | LeaseRow): { kind: TaskKind; text: string } {
+  if (t.task_kind === "verify_eval") return { kind: "eval", text: `复核第${t.milestone}轮` };
+  if (t.role === "evaluator") return { kind: "eval", text: `评测第${t.milestone}轮` };
+  if (t.role === "actor") return { kind: "play", text: `用第${t.model_round}轮对弈` };
+  return { kind: "learn", text: t.task_kind === "import" ? "导入存档" : `学习第${t.model_round}轮` };
+}
+
+export function machineLanes(d: RunDetail, now: number): Lane[] {
+  const start = now - WINDOW_MS;
+  const lanes = new Map<string, Lane>();
+  const add = (t: FinishedTask | LeaseRow, to: number, open: boolean, wasted: boolean) => {
+    const from = Math.max(start, Date.parse(t.leased_at));
+    if (to <= from) return;
+    const lane = lanes.get(t.node_id) ?? { id: t.node_id, name: t.node_name, role: t.role, rate: null, busy: 0, tasks: [] };
+    lane.role = t.role;
+    lane.tasks.push({ id: t.id, ...describe(t), from, to, open, wasted });
+    lanes.set(t.node_id, lane);
+  };
+  for (const t of d.recent_tasks ?? []) add(t, Math.min(now, Date.parse(t.completed_at)), false, Boolean(t.wasted));
+  for (const t of d.active_leases.toReversed()) add(t, now, true, false);
+  const seen = [...d.metrics.flatMap((m) => m.telemetry?.machines ?? []), ...(d.evaluation_machines ?? [])];
+  for (const lane of lanes.values()) {
+    const live = d.active_leases.find((l) => l.node_id === lane.id);
+    lane.rate = (lane.role === "actor" && live?.last_sps) || (seen.findLast((n) => n.node_id === lane.id && n.role === lane.role && n.rate !== null)?.rate ?? null);
+    lane.tasks.sort((a, b) => a.from - b.from);
+    let busy = 0;
+    let end = lane.tasks[0].from;
+    for (const t of lane.tasks) {
+      busy += Math.max(0, t.to - Math.max(end, t.from));
+      end = Math.max(end, t.to);
     }
-    return {
-      id,
-      name: lease?.node_name || node?.node_name || id,
-      role,
-      task: lease?.task_kind === "verify_eval" ? "复核评测" : lease?.task_kind === "import" ? "导入存档" : null,
-      active: Boolean(lease || current),
-      rate: role === "actor" && lease?.last_sps ? lease.last_sps : samples.findLast(n => n.rate !== null)?.rate ?? null,
-      busy: rounds.size ? [...rounds.values()].reduce((sum, n) => sum + n.total / n.count, 0) / rounds.size : null,
-      waitSec,
-      reason: [...reasons].sort((a, b) => b[1] - a[1])[0]?.[0],
-    };
-  });
+    lane.busy = busy / Math.max(1, now - lane.tasks[0].from);
+  }
+  return [...lanes.values()].sort((a, b) => ORDER.indexOf(a.role) - ORDER.indexOf(b.role) || (b.rate ?? 0) - (a.rate ?? 0) || a.name.localeCompare(b.name));
 }

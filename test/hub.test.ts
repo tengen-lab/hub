@@ -422,6 +422,12 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     ]);
 
     const runDetail = await detail();
+    // The swimlanes show what finished in the last half hour, and which of it was wasted.
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    await ctx.env.DB.batch([["l-old", "completed", 31], ["l-done", "completed", 5], ["l-lost", "expired", 3]].map(([id, status, minutes]) => ctx.env.DB.prepare(
+      `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, payload_json, leased_at, heartbeat_at, expires_at, completed_at, model_round)
+       VALUES (?1, ?2, 'n-3090', ?3, 'actor', ?4, '{}', ?5, ?6, ?6, ?6, 7)`).bind(id, runId, admin.user.id, status, ago(40), ago(minutes as number))));
+    expect((await detail()).recent_tasks.filter((t: any) => t.leased_at < ago(0) && t.id.startsWith("l-")).map((t: any) => [t.id, t.node_name, t.wasted])).toEqual([["l-lost", "3090", 1], ["l-done", "3090", 0]]);
     // 1h A100 @ 8 + 2h 4070 Ti SUPER @ 1.5 = 11.0 CNY; 1h 3090 unpriced
     expect(runDetail.usage.cost).toEqual({
       gpu_hour_rate: null,

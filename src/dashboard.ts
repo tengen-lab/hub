@@ -160,13 +160,15 @@ export async function getDashboardOverview(env: Env) {
   };
 }
 
+const RECENT_TASKS_MS = 30 * 60_000;
+
 export async function getRunDetail(env: Env, runId: string) {
   const run = await env.DB.prepare(`SELECT r.*,i.round AS import_round,i.total_rows AS import_rows,i.samples_trained AS import_samples
     FROM training_runs r LEFT JOIN run_imports i ON i.run_id=r.id WHERE r.id=?`).bind(runId)
     .first<TrainingRunRow & {import_round:number|null;import_rows:number|null;import_samples:number|null}>();
   if (!run) return null;
 
-  const [settings, metricsRes, evalsRes, shardsRes, leasesRes, noticesRes, usageRes] = await Promise.all([
+  const [settings, metricsRes, evalsRes, shardsRes, leasesRes, finishedRes, noticesRes, usageRes] = await Promise.all([
     getServiceSettings(env.DB),
     sampledMetrics(env.DB, runId,run.import_round!==null),
     env.DB.prepare(
@@ -203,6 +205,15 @@ export async function getRunDetail(env: Env, runId: string) {
        ORDER BY l.leased_at DESC`,
     )
       .bind(runId)
+      .all(),
+    // 泳道图：最近半小时结束的任务，最多 200 个，机器很多时只看得到更近的一段。棋谱编号就是租约编号，被隔离的棋谱算白做。
+    env.DB.prepare(
+      `SELECT l.id, l.node_id, n.node_name, l.role, l.task_kind, l.model_round, l.milestone, l.leased_at, l.completed_at,
+              (l.status <> 'completed' OR COALESCE(s.status,'') = 'quarantined') AS wasted
+       FROM task_leases l JOIN worker_nodes n ON n.id = l.node_id LEFT JOIN selfplay_shards s ON s.id = l.id
+       WHERE l.run_id = ? AND l.status <> 'leased' AND l.completed_at > ? ORDER BY l.completed_at DESC LIMIT 200`,
+    )
+      .bind(runId, new Date(Date.now() - RECENT_TASKS_MS).toISOString())
       .all(),
     env.DB.prepare(
       `SELECT n.id, n.run_id, n.kind, n.round, n.body, n.occurred_at, n.created_at,
@@ -273,6 +284,7 @@ export async function getRunDetail(env: Env, runId: string) {
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
+    recent_tasks: finishedRes.results ?? [],
     evaluation_machines,
     notices: noticesRes.results ?? [],
     supply: (await runSupply(env.DB, run, Date.now())).supply,

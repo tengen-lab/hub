@@ -2,11 +2,11 @@
 import { useMemo } from "react";
 import { buildTimeline } from "../boards";
 import { parseJson } from "../format";
+import { gameRecord } from "../game-record";
 import { replay } from "../store";
 import type { RunDetail, SampleGame } from "../types";
-import { DemoChip } from "../ui";
+import { DemoChip, Measure } from "../ui";
 import { Board } from "./board";
-import { GameSummary } from "./game-summary";
 
 export interface Kifu {
   game: string;
@@ -38,9 +38,15 @@ export function collectKifu(details: RunDetail[]): Kifu[] {
     .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""));
 }
 
+const RESULT: Record<string, string> = { win: "胜", draw: "和", loss: "负" };
+
 export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
   const tl = useMemo(() => buildTimeline(it.game, it.record), [it]);
   if (!tl) return null;
+  const { sides, rule } = gameRecord(it);
+  const us = sides.findIndex((s) => s.name === `${it.arm} · 第${it.milestone}轮`);
+  const them = sides[us === 0 ? 1 : 0];
+  const result = it.record.result ?? "";
   return (
     <li className="kifu">
       <button
@@ -52,10 +58,12 @@ export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
       </button>
       <div>
         <h3>
-          {tl.spec.name}
+          {RESULT[result] && <i className={`lib-result ${result}`}>{RESULT[result]}</i>}
+          {them.name.replace(`${it.arm} · `, "")}
           {demo && <DemoChip />}
         </h3>
-        <GameSummary item={it} moves={tl.total} />
+        {them.budget && <p>每步<Measure value={them.budget.value} unit={them.budget.unit} /></p>}
+        <p className="lib-meta">执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>
       </div>
     </li>
   );

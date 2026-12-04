@@ -6,14 +6,14 @@ import { api, ApiError, runQuery } from "../api";
 import { gameSpec } from "../boards";
 import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, ema, tickCn } from "../components/chart";
 import { GameSummary } from "../components/game-summary";
-import { collectKifu, KifuCard } from "../components/kifu";
+import { collectKifu, type Kifu, KifuCard } from "../components/kifu";
 import { NoticeList } from "../components/notices";
+import { RunUsage } from "../components/run-usage";
 import { demoData, isDemoId } from "../demo";
-import { cnText, fmtP, hours, int, money, parseJson, pct, ROLE, roundText } from "../format";
+import { cnText, fmtP, int, parseJson, pct, roundText, STATUS } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
 import { checkpointHistory, ladderPools } from "../ladder";
-import { recentMachines } from "../machine-timing";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
@@ -24,7 +24,7 @@ import {
   summarize,
 } from "../strength";
 import type { RoundMetric, RunDetail, SampleGame } from "../types";
-import { ActionButton, Ago, DataTable, DemoChip, Facts, Measure, numeric, Seg, Stamp, Status, Table } from "../ui";
+import { ActionButton, DataTable, DemoChip, Measure, Seg, Stamp, Status } from "../ui";
 
 // ---------------------------------------------------------------- 曲线设置
 
@@ -70,10 +70,6 @@ const NO_FLOPS = "当前驱动未上报计算量，请改用轮次或累计评�
 const missingFlops = (d: RunDetail, p: Prefs) =>
   p.x === "pflops" && d.metrics.length > 0 && !d.metrics.at(-1)!.total_flops;
 
-const duration = (sec: number, minutes = false) =>
-  minutes
-    ? <Measure value={(sec / 60).toFixed(1)} unit="分钟" />
-    : <Measure value={sec >= 10 ? int(sec) : String(Number(sec.toPrecision(2)))} unit="秒" />;
 const f3 = (v: number) => v.toFixed(3);
 const num3 = (v: number) => Number(v.toPrecision(3)).toString();
 
@@ -109,6 +105,8 @@ const wdl = (m: RatedPoint["match"], sep = " / ") =>
 
 type Metric = "win" | "elo";
 const CHECKPOINTS = "checkpoints";
+/** 正常推进的评测画进度条；要人处理的写明状态 */
+const ROUTINE = new Set(["pending", "running", "awaiting_verification", "verifying"]);
 
 function strengthSpec({ group, latest, strongest }: StrengthSummary, metric: Metric): ChartSpec {
   const points = group?.points ?? [];
@@ -327,10 +325,14 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
         const job = d.active_leases.find((l) => l.task_kind === "eval_milestone" && l.milestone === e.milestone);
         // 五子棋每组开局按三种规则各下一遍，总盘数另算，这里只报已下的
         const total = gameSpec(d.run.game)?.kind === "gomoku" ? null : job?.opening_games;
+        const done = e.status === "pending" ? 0 : e.status === "running" ? (total && job ? Math.min(1, job.last_games_done / total) : 0) : 1;
+        const text = `${STATUS[e.status]?.[0] ?? e.status}${job && job.last_games_done > 0 ? `，已下 ${int(job.last_games_done)}${total ? ` / ${int(total)}` : ""} 盘` : ""}`;
         return (
-          <p key={e.milestone} className="ev-wait">
-            <span className="num">第{e.milestone}轮</span><Status s={e.status} />
-            {job && job.last_games_done > 0 && <span className="num">已下 {int(job.last_games_done)}{total ? ` / ${int(total)}` : ""} 盘</span>}
+          <p key={e.milestone} className={`ev-wait is-${e.status}`} title={text}>
+            <span className="num">第{e.milestone}轮</span>
+            {ROUTINE.has(e.status)
+              ? <span className="ev-bar" role="img" aria-label={text}><i style={{ width: `${done * 100}%` }} /></span>
+              : <Status s={e.status} />}
           </p>
         );
       })
@@ -472,12 +474,6 @@ function telemetrySpecs(d: RunDetail, prefs: Prefs) {
     ms.map((m) => m.loss_value),
     "s2",
   );
-  // 统一换算成同一个单位再取刻度，避免出现“33 分”这种不整的刻度
-  const minutes = ms.some((m) => m.wall_sec >= 600);
-  const wall = series(
-    ms.map((m) => m.wall_sec / (minutes ? 60 : 1)),
-    "s1",
-  );
   const smoothed = alpha ? "（平滑后）" : "";
 
   const specs = {
@@ -504,29 +500,8 @@ function telemetrySpecs(d: RunDetail, prefs: Prefs) {
         { cls: "s2", value: read(value, x), name: `价值${smoothed}` },
       ],
     },
-    wall: {
-      ...base,
-      label: "每轮耗时",
-      yMin: 0,
-      yFmt: num3,
-      series: [wall],
-      tip: (x) => [{ cls: "s1", value: duration(at(x).wall_sec, minutes), name: "学习用时" }],
-    },
-    shards: {
-      ...base,
-      label: "每轮通过检查的棋谱批次",
-      yMin: 0,
-      yFmt: (v) => Number(v.toFixed(1)).toString(),
-      series: [
-        { cls: "s1", bars: ms.length <= 64, points: ms.map((m, i) => ({ x: xs[i], y: m.shards_ingested })) },
-      ],
-      tip: (x) => [
-        { cls: "s1", value: <Measure value={at(x).shards_ingested} unit="批" />, name: "棋谱通过检查" },
-        { value: <Measure value={at(x).rows_added} unit="个" />, name: "训练局面" },
-      ],
-    },
   } satisfies Record<string, ChartSpec>;
-  return { ms, minutes, specs };
+  return { ms, specs };
 }
 
 function Telemetry({
@@ -538,7 +513,7 @@ function Telemetry({
   prefs: Prefs;
   setPrefs(p: Partial<Prefs>): void;
 }) {
-  const { ms, minutes, specs } = useMemo(() => telemetrySpecs(d, prefs), [d, prefs]);
+  const { ms, specs } = useMemo(() => telemetrySpecs(d, prefs), [d, prefs]);
   const last = ms.at(-1);
   return (
     <>
@@ -594,13 +569,6 @@ function Telemetry({
             spec={specs.split}
           />
         )}
-        <Panel
-          id="c-wall"
-          title={`每轮耗时（${minutes ? "分钟" : "秒"}）`}
-          now={last && duration(last.wall_sec, minutes)}
-          spec={specs.wall}
-        />
-        <Panel id="c-shards" title="每轮通过检查的棋谱" now={last && <Measure value={last.shards_ingested} unit="批" />} spec={specs.shards} />
       </div>
       <DataTable
         head={["轮次", "累计评估", "PFLOPs", "总损失", "策略", "价值", "耗时（秒）", "棋谱批次"]}
@@ -621,189 +589,6 @@ function Telemetry({
     </>
   );
 }
-
-// ---------------------------------------------------------------- 用量与分片
-
-const LEASE_END: Record<string, string> = {
-  completed: "完成",
-  failed: "失败",
-  expired: "超时",
-  cancelled: "取消",
-  leased: "进行中",
-};
-
-const roundStages = [
-  ["wait","等棋谱","s1"],["verify","校验","s2"],["train","学习","train"],["transfer","压缩传输","transfer"],["other","其他","other"],
-] as const;
-function RoundTiming({ d, demo }: { d: RunDetail; demo: boolean }) {
-  const { overview } = useOverview();
-  const points = d.metrics.filter(m => m.telemetry?.phases);
-  const machines = recentMachines(d, (import.meta.env.DEV && demo ? demoData().overview : overview)?.nodes ?? []);
-  const waits: Record<string, string> = {waiting_for_work:"暂时没有任务",enough_workers:"已有足够机器",no_active_runs:"没有训练线运行",too_many_active_leases:"同时执行的任务已满"};
-  const units = { actor: "评估", learner: "步", evaluator: "盘" };
-  if (!points.length && !machines.length) return null;
-  const bases=points.map(()=>0);
-  return <>
-    {points.length>0 && <Panel id="round-timings" title="每轮用时（秒）" legend={
-      roundStages.map(([,name,cls]) => <span key={cls}><i className={`key ${cls}`} />{name}</span>)
-    } spec={{
-      label:"每轮用时（秒）",empty:"暂无用时记录",xFmt:int,yFmt:num3,xInt:true,yMin:0,
-      series:roundStages.map(([k,,cls])=>({cls,bars:true,points:points.map((m,i)=>{
-        const value=m.telemetry!.phases![k],base=bases[i];bases[i]+=value??0;
-        return {x:m.round,base,y:value===null?null:bases[i]};
-      })})),tipTitle:x=>`第${x}轮`,tip:x=>roundStages.map(([k,name,cls])=>{
-        const v=points.find(m=>m.round===x)!.telemetry!.phases![k];return {cls,name,value:v===null?"—":duration(v)};
-      }),
-    }}/>}
-    {machines.length > 0 && <Table head={["机器", "当前任务", numeric("最近速度"), numeric("近十轮平均忙碌时间占比"), "近十轮等待"]}>
-      {machines.map(n => <tr key={n.id}>
-        <td>{n.name}</td>
-        <td>{n.task ?? (n.role ? `${n.active ? "" : "最近："}${ROLE[n.role]}` : "—")}</td>
-        <td className="num r">{n.rate === null || !n.role ? "—" :
-          <Measure value={String(Number(n.rate.toPrecision(3)))} unit={`${units[n.role]}/秒`} />}</td>
-        <td className="num r">{n.busy === null ? "—" : `${n.busy.toFixed(1)}%`}</td>
-        <td>{n.waitSec === null ? "暂无记录" : n.waitSec === 0 ? "没有等待" :
-          <>{duration(n.waitSec)}{n.busy === null ? "" : `（${(100 - n.busy).toFixed(1)}%）`} · {waits[n.reason ?? ""] ?? "原因未记录"}</>}</td>
-      </tr>)}
-    </Table>}
-  </>;
-}
-
-function Usage({ d, demo }: { d: RunDetail; demo: boolean }) {
-  const { run: r, usage: u } = d;
-  const newRows = r.total_rows - (r.import_rows ?? 0);
-  const newSamples = r.total_samples_trained - (r.import_samples ?? 0);
-  const wasted = u.breakdown.filter((b) => b.status === "failed" || b.status === "expired");
-  const supply = d.supply;
-  return (
-    <div className="usage">
-      <div className="usage-facts">
-        <h3>任务用时与花费</h3>
-        <Facts items={[
-          ["累计任务用时", <Measure value={hours(u.lease_seconds)} unit="小时" />],
-          ["估算花费", u.cost.estimated === null
-            ? "未设单价"
-            : <>{money(u.cost.estimated, u.cost.currency)}{u.cost.unpriced_seconds ? <span className="quiet">（另有 {hours(u.cost.unpriced_seconds)} 小时未定价）</span> : null}</>],
-          ["失败与超时", <><Measure value={int(wasted.reduce((a, b) => a + b.leases, 0))} unit="次" /> · <Measure value={hours(wasted.reduce((a, b) => a + b.seconds, 0))} unit="小时" /></>],
-          ["累计计算量", <Measure value={fmtP(r.total_flops / 1e15)} unit="PFLOPs" />],
-        ]} />
-        {supply && <>
-          <h3>待用棋谱</h3>
-          <Facts items={[
-            ["待学习", <Measure value={int(supply.pending_rows)} unit="个局面" />],
-            ["正在生成", <>约<Measure value={int(supply.in_flight_rows)} unit="个局面" /></>],
-            ["预备上限", <Measure value={int(supply.limit_rows)} unit="个局面" />],
-            ["每批棋谱用时", supply.shard_seconds ? <>约{duration(supply.shard_seconds)}</> : "待实测"],
-          ]} />
-        </>}
-        <h3>自对弈与学习</h3>
-        <Facts items={[
-          ["累计评估", <Measure value={r.total_evals} unit="次" />],
-          ["自对弈棋局", <Measure value={r.total_games} unit="盘" />],
-          ["训练局面", <Measure value={r.total_rows} unit="个" />],
-          ["每轮学习", <Measure value={int(r.samples_per_round)} unit="个局面" />],
-          ["新局面计划学习", <Measure value={r.reuse} unit="遍" />],
-          ["新局面平均学了", newRows ? <><Measure value={(newSamples / newRows).toFixed(2)} unit="遍" />{r.import_round ? `（第${r.import_round + 1}轮起）` : ""}</> : "—"],
-          ["每轮学习用时", supply?.round_seconds ? <>约{duration(supply.round_seconds)}</> : "待实测"],
-          ["旧模型可用范围", <>最多落后<Measure value={r.max_model_lag_rounds} unit="轮" /></>],
-        ]} />
-      </div>
-      <RoundTiming d={d} demo={demo} />
-      {!!u.by_gpu?.length && (
-        <div>
-          <h4>按显卡用时与花费{u.cost.basis ? <span className="quiet"> · {u.cost.basis}</span> : null}</h4>
-          <Table head={["显卡", numeric("任务数"), numeric("时长（小时）"), numeric("单价 / 时"), numeric("估算花费")]}>
-            {u.by_gpu.map((g) => (
-              <tr key={g.gpu_name || "__unknown__"}>
-                <td>{g.gpu_name || "历史未分卡"}</td>
-                <td className="num r">{int(g.leases)}</td>
-                <td className="num r">{hours(g.seconds)}</td>
-                <td className="num r">{g.rate === null ? "未设" : money(g.rate, u.cost.currency)}</td>
-                <td className="num r">{g.estimated === null ? "—" : money(g.estimated, u.cost.currency)}</td>
-              </tr>
-            ))}
-          </Table>
-        </div>
-      )}
-      <div className="two">
-        <div>
-          <h4>按任务类型</h4>
-          <Table head={["类型", "结果", numeric("次数"), numeric("时长（小时）")]}>
-            {u.breakdown.map((b) => (
-              <tr key={b.role + b.status}>
-                <td>{ROLE[b.role]}</td>
-                <td>{LEASE_END[b.status] ?? b.status}</td>
-                <td className="num r">{int(b.leases)}</td>
-                <td className="num r">{hours(b.seconds)}</td>
-              </tr>
-            ))}
-            {!u.breakdown.length && (
-              <tr>
-                <td colSpan={4} className="quiet">
-                  还没有任务
-                </td>
-              </tr>
-            )}
-          </Table>
-        </div>
-        <div>
-          <h4>正在进行</h4>
-          {d.active_leases.length ? (
-            <ul className="plain-list">
-              {d.active_leases.map((l) => (
-                <li key={l.id}>
-                  <b>{ROLE[l.role]}</b>
-                  <span>{l.node_name}</span>
-                  <span className="num">
-                    {l.role === "evaluator" ? `评测第${l.milestone}轮` : `第${l.model_round}轮`}
-                    {l.last_sps > 0 && ` · ${int(l.last_sps)}/秒`}
-                  </span>
-                  <Ago t={l.leased_at} />
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="quiet">当前没有节点在执行这条线的任务。</p>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const Q_REASON: Record<string, string> = {
-  stale_model_lag: "所用模型太旧",
-  stale_on_arrival: "送达时模型已过期",
-  rejected_by_learner: "学习节点校验未通过",
-};
-
-const Shards = ({ d }: { d: RunDetail }) =>
-  d.recent_shards.length ? (
-    <Table head={["机器", numeric("模型轮次"), numeric("评估"), numeric("对局"), numeric("局面"), "状态", numeric("送达")]}>
-      {d.recent_shards.slice(0, 15).map((s) => (
-        <tr key={s.id} title={s.id}>
-          <td>{s.node_name || "—"}</td>
-          <td className="num r">{s.model_round}</td>
-          <td className="num r"><Measure value={s.evals_spent} /></td>
-          <td className="num r">{int(s.games_count)}</td>
-          <td className="num r">{int(s.rows_count)}</td>
-          <td>
-            <Status s={s.status} label={s.status === "pending" ? "待学习" : undefined} />{" "}
-            <span className="quiet num">
-              {s.quarantine_reason
-                ? (Q_REASON[s.quarantine_reason] ?? s.quarantine_reason)
-                : s.consumed_in_round && `用于第${s.consumed_in_round}轮`}
-            </span>
-          </td>
-          <td className="r">
-            <Ago t={s.created_at} />
-          </td>
-        </tr>
-      ))}
-    </Table>
-  ) : (
-    <p className="quiet">还没有收到棋谱。</p>
-  );
 
 // ---------------------------------------------------------------- 页面
 
@@ -834,16 +619,20 @@ function Train({ d }: { d: RunDetail }) {
 }
 
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
-  const items = useMemo(() => collectKifu([d]), [d]);
-  return items.length ? (
-    <ul className="kifus">
-      {items.map((it) => (
-        <KifuCard key={it.record.game_id} it={it} demo={demo} />
-      ))}
-    </ul>
-  ) : (
-    <p className="quiet">还没有棋谱。</p>
-  );
+  const rounds = useMemo(() => {
+    const by = new Map<number, Kifu[]>();
+    for (const it of collectKifu([d])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
+    return by;
+  }, [d]);
+  if (!rounds.size) return <p className="quiet">还没有棋谱。</p>;
+  return [...rounds].map(([milestone, items]) => (
+    <section className="round-games" key={milestone}>
+      <h3><span className="num">第{int(milestone)}轮</span><Stamp t={items[0].at} /></h3>
+      <ul className="kifus">
+        {items.map((it) => <KifuCard key={it.record.game_id} it={it} demo={demo} />)}
+      </ul>
+    </section>
+  ));
 }
 
 function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
@@ -898,15 +687,7 @@ function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
         ) : tab === "games" ? (
           <Games d={d} demo={demo} />
         ) : tab === "usage" ? (
-          <>
-            <Usage d={d} demo={demo} />
-            <h2 className="tab-h">最近收到的棋谱</h2>
-            <Shards d={d} />
-            <details className="twin">
-              <summary>技术信息</summary>
-              <Facts items={[["模型名称", r.arm], ["模型校验值", r.latest_actor_model_sha256 || "—"], ["档案编号", r.id]]} />
-            </details>
-          </>
+          <RunUsage d={d} />
         ) : (
           <Strength d={d} demo={demo} />
         )}

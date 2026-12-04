@@ -566,7 +566,32 @@ main {
   gap: 2px 18px;
 }
 .role {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   white-space: nowrap;
+}
+.role i {
+  width: 10px;
+  height: 10px;
+  background: var(--ink);
+}
+.role i:last-of-type {
+  margin-right: 3px;
+}
+.role-actor i {
+  background: var(--s1);
+}
+.role-evaluator i {
+  background: var(--s2);
+}
+.role-idle i,
+.role-offline i {
+  background: none;
+  border: 1px solid var(--rule-2);
+}
+.role-offline {
+  color: var(--ink-3);
 }
 
 /* ---------- 栏目 ---------- */
@@ -1162,6 +1187,7 @@ input[type="radio"] {
   width: 34%;
   min-width: 105px;
 }
+.node-speed i,
 .rank-bar i {
   display: block;
   height: 4px;
@@ -1313,7 +1339,21 @@ input[type="radio"] {
   align-items: center;
   gap: var(--control-gap);
   font-size: 13.5px;
-  color: var(--ochre);
+  color: var(--ink-2);
+}
+.ev-bar {
+  width: 64px;
+  height: 8px;
+  border: 1px solid var(--rule-2);
+}
+.ev-bar i {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+}
+.is-awaiting_verification .ev-bar i,
+.is-verifying .ev-bar i {
+  background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 4px);
 }
 .two-up {
   display: grid;
@@ -1400,17 +1440,6 @@ input[type="radio"] {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px clamp(24px, 4vw, 56px);
-}
-.usage > .two {
-  margin-top: var(--section-gap);
-}
-.usage-facts h3 {
-  font-size: 17px;
-  margin-bottom: 8px;
-}
-.usage-facts .facts {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-bottom: 20px;
 }
 .two h4,
 .sec-body > div > h4 {
@@ -1907,6 +1936,201 @@ input[type="radio"] {
 .th-keys {
   font-size: 12px;
   color: var(--ink-3);
+}
+
+/* ---------- 资源 ---------- */
+.res h3,
+.round-games > h3 {
+  font: 700 17px/1.5 var(--serif);
+}
+.res .kpis {
+  margin-top: 4px;
+}
+.res-sec {
+  margin: 0 0 var(--section-gap);
+  min-width: 0;
+}
+.res-sec figcaption,
+.res-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 20px;
+  min-height: 34px;
+}
+.res-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.res-key > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.res-read {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+.res-read b {
+  color: var(--ink);
+}
+.lanes {
+  border-top: 1px solid var(--ink);
+}
+.lane {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr) 110px 44px;
+  gap: 16px;
+  align-items: center;
+  height: 38px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+}
+.lane > .r {
+  text-align: right;
+}
+.lane > b {
+  font-weight: 600;
+}
+.lane-track {
+  position: relative;
+  height: 100%;
+}
+.lane-tick {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px solid var(--rule);
+}
+.lane-task {
+  position: absolute;
+  top: 10px;
+  height: 18px;
+  border-right: 2px solid var(--paper);
+}
+.lane-task.open {
+  border-right: 0;
+  opacity: 0.55;
+}
+.lane-task:hover {
+  top: 7px;
+  height: 24px;
+}
+.lane-axis {
+  height: 28px;
+  border-bottom: 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.lane-axis .lane-track span {
+  position: absolute;
+  top: 6px;
+  transform: translateX(-50%);
+}
+.res-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
+  gap: 0 clamp(32px, 5vw, 80px);
+}
+.gpus,
+.flow {
+  border-top: 1px solid var(--ink);
+}
+.gpu {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+  min-height: 40px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+}
+.gpu b {
+  font-weight: 600;
+}
+.gpu-head {
+  min-height: 30px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.gpu-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.gpu-bar i {
+  flex: none;
+  height: 12px;
+  min-width: 2px;
+  background: var(--rule-2);
+}
+.gpu-bar:last-child i {
+  background: var(--ink);
+}
+.flow li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 5px;
+  padding: 8px 0 9px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+}
+.flow li > span {
+  flex: 1;
+  color: var(--ink-2);
+}
+.flow b {
+  font-size: 18px;
+  font-weight: 600;
+}
+.flow small {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.flow-gauge {
+  flex: 0 0 100%;
+  height: 4px;
+  margin-top: 6px;
+  background: var(--rule);
+}
+.flow-gauge i {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+}
+.round-games > h3 {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule-2);
+}
+.round-games > h3 time {
+  font: 13px var(--sans);
+  color: var(--ink-3);
+}
+.round-games + .round-games {
+  margin-top: 18px;
+}
+.round-games .kifus {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  gap: 0 24px;
+}
+.round-games .kifu {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 16px 0;
+  border-top: 0;
+}
+.kifu h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* ---------- 棋谱库 ---------- */
@@ -2633,12 +2857,7 @@ input[type="radio"] {
 }
 .vs-key {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 18px;
-  margin-top: 10px;
-  font-size: 12.5px;
-  color: var(--ink-3);
+  gap: 14px;
 }
 .vs-key span {
   display: inline-flex;
@@ -2651,17 +2870,6 @@ input[type="radio"] {
 }
 .vs-key .vs-exp {
   height: 14px;
-}
-.vs-key .vs-ci {
-  width: 26px;
-}
-.vs-key .tone {
-  width: 14px;
-  height: 14px;
-  background: color-mix(in srgb, var(--s1) 58%, var(--raise));
-}
-.vs-key .tone.lose {
-  background: color-mix(in srgb, var(--s2) 58%, var(--raise));
 }
 .vs-more {
   border-bottom: 1px solid var(--rule);
@@ -2738,21 +2946,116 @@ input[type="radio"] {
   letter-spacing: 0;
   color: var(--ink-2);
 }
-.kpis dd span {
+.kpis dd > span {
+  position: relative;
   display: block;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--ink-2);
+  height: 26px;
+  margin-top: 8px;
+}
+.kpi-gap i {
+  position: absolute;
+  top: 50%;
+}
+.kpi-gap .zero {
+  inset-block: 0;
+  top: 0;
+  border-left: 1px solid var(--ink);
+}
+.kpi-gap .ci {
+  height: 4px;
+  margin-top: -2px;
+  background: var(--rule-2);
+}
+.kpi-gap .dot {
+  width: 12px;
+  height: 12px;
+  margin: -6px;
+  border-radius: 50%;
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+.kpi-gap .dot.few {
+  background: var(--paper);
+  border: 2px solid var(--ink);
+}
+.kpis .kpi-pace {
+  display: flex;
+  gap: 4px;
+}
+.kpi-pace i {
+  position: relative;
+  width: 12px;
+  background: var(--ink);
+}
+.kpi-pace .old {
+  background: var(--rule-2);
+}
+.kpis .kpi-strip {
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  margin-top: 14px;
+}
+.kpi-strip i {
+  flex: 0 1 0;
+  min-width: 2px;
+}
+.kpis .kpi-tank {
+  height: 16px;
+  margin-top: 11px;
+  border: 1px solid var(--rule-2);
+}
+.kpi-tank i {
+  position: absolute;
+  inset-block: 0;
+}
+.kpi-tank .have {
+  left: 0;
+  background: var(--ink);
+}
+.kpi-tank .coming {
+  background: repeating-linear-gradient(135deg, var(--rule-2) 0 2px, transparent 2px 5px);
+}
+.kpi-tank .mark {
+  border-left: 1px solid var(--rule-2);
+}
+.res-learn,
+.res-train { background: var(--ink); }
+.res-play,
+.res-s1 { background: var(--s1); }
+.res-eval,
+.res-s2 { background: var(--s2); }
+.res-transfer { background: var(--celadon); }
+.res-other { background: var(--rule-2); }
+.res-wasted { background: var(--cinnabar); }
+.res-tone { background: color-mix(in srgb, var(--ink) var(--depth), var(--paper)); }
+.tone-0 { --depth: 100%; }
+.tone-1 { --depth: 72%; }
+.tone-2 { --depth: 52%; }
+.tone-3 { --depth: 36%; }
+.tone-4 { --depth: 22%; }
+.kpis .kpi-rank {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.kpi-rank i {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid var(--rule-2);
+}
+.kpi-rank .us {
+  width: 18px;
+  height: 18px;
+  border-color: var(--ink);
+  background: var(--ink);
 }
 .gens-chart figcaption {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 16px;
-}
-.gens-chart figcaption p {
-  font-size: 13px;
-  color: var(--ink-3);
 }
 .gens-chart .seg {
   margin-left: auto;
@@ -2867,35 +3170,6 @@ input[type="radio"] {
   color: var(--ink-2);
 }
 
-.sd-key {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 20px;
-  margin-top: 14px;
-  font-size: 12.5px;
-  color: var(--ink-3);
-}
-.sd-key span {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.sd-key i {
-  position: static;
-  translate: none;
-  margin: 0;
-}
-.sd-key .track-stone.best {
-  width: 15px;
-  height: 15px;
-}
-.sd-key .track-err {
-  width: 30px;
-  height: 11px;
-}
-.sd-key + .lad-base {
-  margin-top: 6px;
-}
 .cross-wrap {
   position: relative;
   overflow-x: auto;
@@ -2979,9 +3253,9 @@ input[type="radio"] {
   font-size: 16px;
   font-weight: 600;
 }
-.cross td small {
-  font-size: 11px;
-  opacity: 0.78;
+.cross td .few {
+  font-weight: 400;
+  color: var(--ink-2);
 }
 .sr {
   position: absolute;
@@ -3495,7 +3769,8 @@ input[type="radio"] {
   }
 }
 @media (max-width: 900px) {
-  .gens-vs {
+  .gens-vs,
+  .res-two {
     grid-template-columns: minmax(0, 1fr);
   }
   .kpis > div {
@@ -3525,6 +3800,52 @@ input[type="radio"] {
   .gens-chart .seg {
     margin-left: 0;
   }
+  .lane {
+    grid-template-columns: 84px minmax(0, 1fr) 46px;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .lane > .r:not(.lane-busy),
+  .lane-axis .lane-track span:nth-child(even) {
+    display: none;
+  }
+  .gpu {
+    grid-template-columns: 84px minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+    font-size: 13px;
+  }
+  .gpu-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 7px 0;
+  }
+  .gpu-bar i {
+    height: 6px;
+  }
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 20px;
+  }
+  .kpis > div {
+    padding-right: 0;
+  }
+  .kpis > div:nth-child(2) {
+    border-top: 0;
+  }
+  .kpis dd b {
+    font-size: 27px;
+  }
+  .kpis .kpi-rank {
+    gap: 5px;
+  }
+  .kpi-pace i {
+    width: 9px;
+  }
+  .round-games .kifus {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 16px;
+  }
   .lib-record {
     grid-template-columns: 1fr auto;
   }
@@ -3534,10 +3855,6 @@ input[type="radio"] {
   }
   .node-run {
     display: none;
-  }
-  .usage-facts .facts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0 16px;
   }
   .run {
     grid-template-columns: minmax(0, 1fr);

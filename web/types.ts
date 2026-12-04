@@ -209,6 +209,21 @@ export interface LeaseRow {
   node_name: string;
 }
 
+/** 最近半小时结束的一个任务 */
+export interface FinishedTask {
+  id: string;
+  node_id: string;
+  node_name: string;
+  role: WorkerRole;
+  task_kind: string | null;
+  model_round: number | null;
+  milestone: number | null;
+  leased_at: string;
+  completed_at: string;
+  /** 失败、超时，或交来的棋谱被隔离 */
+  wasted: number;
+}
+
 export interface RunDetail {
   supply?: import("../src/dispatch").Supply;
   run: Run & {import_round?:number|null; import_rows?:number|null; import_samples?:number|null};
@@ -216,6 +231,7 @@ export interface RunDetail {
   evals: EvalRow[];
   recent_shards: ShardRow[];
   active_leases: LeaseRow[];
+  recent_tasks?: FinishedTask[];
   evaluation_machines?: ({ round: number } & ReturnType<typeof import("../src/telemetry").machineTiming>)[];
   notices: Notice[];
   usage: {
