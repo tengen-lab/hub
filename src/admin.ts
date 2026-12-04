@@ -229,7 +229,9 @@ export async function handleAdminCreateRun(
       typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1) {
     return Response.json({ error: "samples_per_round and reuse must be positive integers" }, { status: 400 });
   }
-  const milestoneInterval = Math.max(1, Math.floor(Number(body.milestone_interval ?? 32)));
+  const milestoneInterval = body.milestone_interval == null
+    ? Math.max(1, Math.round(2 ** 20 / samples))
+    : Math.max(1, Math.floor(Number(body.milestone_interval)));
   const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 32)));
   const overrides =
     body.config_overrides && typeof body.config_overrides === "object"
@@ -267,7 +269,7 @@ export async function handleAdminPatchRun(
   env: Env,
   admin: Identity,
   runId: string,
-  body: { status?: unknown; priority?: unknown },
+  body: { status?: unknown; priority?: unknown; milestone_interval?: unknown },
 ) {
   const status =
     body.status === undefined
@@ -283,16 +285,20 @@ export async function handleAdminPatchRun(
   if (priority !== null && !Number.isFinite(priority)) {
     return Response.json({ error: "priority must be a number" }, { status: 400 });
   }
+  const interval = body.milestone_interval;
+  if (interval !== undefined && (typeof interval !== "number" || !Number.isSafeInteger(interval) || interval < 1)) {
+    return Response.json({ error: "milestone_interval must be a positive integer" }, { status: 400 });
+  }
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
         AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
-       priority = COALESCE(?2, priority), updated_at = ?3
+       priority = COALESCE(?2, priority), milestone_interval = COALESCE(?5, milestone_interval), updated_at = ?3
      WHERE id = ?4 AND (?1 IS NULL OR ?1 IN ('paused','archived') OR latest_resume_round>0 OR
        NOT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?4)) AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
        (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
        (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
-  ).bind(status, priority, new Date().toISOString(), runId),
+  ).bind(status, priority, new Date().toISOString(), runId, interval ?? null),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
     const exists = await env.DB.prepare("SELECT id,status,restore_blocked,(latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id=training_runs.id)) AS import_pending FROM training_runs WHERE id=?").bind(runId)

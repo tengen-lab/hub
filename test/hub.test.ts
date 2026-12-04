@@ -410,12 +410,14 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     // Every admin operation works with the admin key, none with a worker key
     const run = await ctx.request("/api/v1/admin/runs", { key, body: { title: "A", game: "go9", arm: "mini" } });
     expect(run.status).toBe(201);
-    const runId = ((await run.json()) as { run: { id: string } }).run.id;
+    const created = ((await run.json()) as { run: { id: string; milestone_interval: number } }).run;
+    expect(created.milestone_interval).toBe(16);
+    const runId = created.id;
     const ops: [string, string, object | undefined, number][] = [
       ["GET", "/api/v1/admin/state", undefined, 200],
       ["GET", "/api/v1/admin/audit", undefined, 200],
       ["PATCH", "/api/v1/admin/settings", { registration_mode: "approval" }, 200],
-      ["PATCH", `/api/v1/admin/runs/${runId}`, { status: "paused" }, 200],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { status: "paused", milestone_interval: 8 }, 200],
       ["POST", `/api/v1/admin/runs/${runId}/notices`, { body: "暂停检查数据。" }, 201],
       ["POST", "/api/v1/admin/invites", { note: "n" }, 201],
       ["POST", `/api/v1/admin/users/${bob.user.id}/approve`, { approval_status: "approved" }, 200],
@@ -423,6 +425,7 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       // No form guards an agent's input, so wrong targets and values must not look like success
       ["PATCH", "/api/v1/admin/runs/run_nope", { status: "paused" }, 404],
       ["PATCH", `/api/v1/admin/runs/${runId}`, { priority: "high" }, 400],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { milestone_interval: 0 }, 400],
       ["POST", "/api/v1/admin/users/nope/approve", {}, 404],
       ["POST", "/api/v1/admin/nodes/nope/quarantine", {}, 404],
       ["POST", "/api/v1/admin/runs", { game: "chess", arm: "mini" }, 400],
@@ -432,6 +435,9 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       expect([path, (await ctx.request(path, { key: workerKey, method, body })).status]).toEqual([path, 403]);
       expect([path, (await ctx.request(path, { key, method, body })).status]).toEqual([path, status]);
     }
+    expect(await ctx.env.DB.prepare("SELECT milestone_interval FROM training_runs WHERE id=?").bind(runId).first("milestone_interval")).toBe(8);
+    const patch = await ctx.env.DB.prepare("SELECT detail_json FROM audit_log WHERE action='admin.run.patch' AND target_id=?").bind(runId).first<string>("detail_json");
+    expect(JSON.parse(patch!)).toEqual({ status: "paused", milestone_interval: 8 });
 
     // An admin key cannot act as a worker, nor create or revoke keys
     expect((await ctx.request("/api/v1/nodes/register", { key, body: node })).status).toBe(403);
