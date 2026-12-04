@@ -461,4 +461,95 @@ describe("resident learning and artifact retention", () => {
     ).bind(`runs/${run.id}/checkpoints/r8_${r8.lease_id}/${"a".repeat(64)}.pt.zst`, r8.lease_id, run.id, r8.lease_id, "a".repeat(64),
       new Date().toISOString(), Date.now(), new Date().toISOString()).run()).rejects.toThrow(/lease_not_active/);
   });
+
+  it("allows delayed final resume upload and commit after a bounded run completes and session_node becomes NULL", async () => {
+    const { ctx, run, learner, actor } = await setup({ target_rounds: 2, milestone_interval: 2 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+
+    // Round 1 completes synchronously; play a shard and complete final round 2 asynchronously.
+    await learnRound(ctx, learner);
+    await playShard(ctx, actor);
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    expect(r2.payload).toMatchObject({ target_round: 2, upload_resume: true, is_milestone: true });
+    r2.sessionId = r2.payload.session_id ?? crypto.randomUUID();
+    await upload(ctx, learner, r2.lease_id, "actor_model", "final_actor_model_2");
+    expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
+    expect(await state(ctx, run.id)).toMatchObject({
+      status: "completed", current_round: 2, latest_resume_round: 1, session_node: learner.nodeId,
+    });
+
+    // Learner closes its in-memory session and polls /tasks/lease with empty live_sessions -> session_node becomes NULL.
+    learner.sessions = [];
+    expect(await lease(ctx, learner, "learner")).toBeNull();
+    expect(await state(ctx, run.id)).toMatchObject({
+      status: "completed", current_round: 2, latest_resume_round: 1, session_node: null, session_id: null,
+    });
+
+    // Simulate extreme low-lag retirement marking on round 2's committed actor_model before delayed resume commits.
+    await ctx.env.DB.prepare("UPDATE uploads SET retired_at=? WHERE run_id=? AND kind='actor_model' AND round=2")
+      .bind(new Date().toISOString(), run.id).run();
+
+    // Delayed /uploads + PUT + /resume succeeds even though session_node is NULL and run is completed.
+    await upload(ctx, learner, r2.lease_id, "resume", "final_resume_2");
+    const committed = await commitResumeReq(r2.lease_id);
+    expect(committed.status).toBe(200);
+    expect(await committed.json()).toEqual({ ok: true, latest_resume_round: 2 });
+    expect(await state(ctx, run.id)).toMatchObject({
+      status: "completed",
+      current_round: 2,
+      latest_resume_round: 2,
+      latest_resume_sha256: await sha256("final_resume_2"),
+    });
+    expect(await ctx.env.DB.prepare("SELECT retired_at FROM uploads WHERE run_id=? AND kind='actor_model' AND round=2")
+      .bind(run.id).first("retired_at")).toBeNull();
+  });
+
+  it.each(["quarantined", "archived"] as const)("rejects delayed resume upload and commit when the %s guard trips", async (mode) => {
+    const { ctx, run, learner, actor, admin } = await setup({ milestone_interval: 2 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+    const asyncStep = async () => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      return l;
+    };
+
+    const r1 = await asyncStep(); // round 1 (upload_resume = true), resume NOT uploaded yet
+    await playShard(ctx, actor);
+    const r2 = await asyncStep(); // round 2 (milestone, upload_resume = true)
+    // Upload r2's resume to R2 (status = 'issued') before node quarantine or run archive happens.
+    await upload(ctx, learner, r2.lease_id, "resume", "resume_r2_pending");
+
+    if (mode === "quarantined") {
+      expect((await ctx.request(`/api/v1/admin/nodes/${learner.nodeId}/quarantine`, {
+        cookie: admin.cookie, body: { quarantined: true },
+      })).status).toBe(200);
+    } else {
+      expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+        cookie: admin.cookie, method: "PATCH", body: { status: "archived" },
+      })).status).toBe(200);
+    }
+
+    const grantRes = await requestUpload(ctx, learner, r1.lease_id, "resume", "resume_r1_blocked");
+    expect(grantRes.status).toBe(409);
+    expect(await grantRes.json()).toEqual({ error: "stale_resume_round" });
+
+    const commitRes = await commitResumeReq(r2.lease_id);
+    expect(commitRes.status).toBe(409);
+    expect(await commitRes.json()).toEqual({ error: "stale_resume_round" });
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE lease_id=? AND kind='resume'")
+      .bind(r2.lease_id).first("status")).toBe("issued");
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(0);
+
+    // Confirm the grant_active_upload DB trigger also blocks direct INSERTs in this state.
+    await expect(ctx.env.DB.prepare(
+      `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
+       VALUES (?, ?, ?, (SELECT user_id FROM task_leases WHERE id=?), 'resume', 1, ?, 10, ?, json_array(?), ?)`,
+    ).bind(`runs/${run.id}/checkpoints/r1_${r1.lease_id}/${"b".repeat(64)}.pt.zst`, r1.lease_id, run.id, r1.lease_id, "b".repeat(64),
+      new Date().toISOString(), Date.now(), new Date().toISOString()).run()).rejects.toThrow(/lease_not_active/);
+  });
 });

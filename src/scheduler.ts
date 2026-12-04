@@ -357,7 +357,7 @@ export async function leaseNextTask(
   const holding = owned.length > 0;
   const ownerEta = Math.min(...owned.map((c) => c.eta));
   const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
-  let waitingEta = holding && ownerEta > 0 ? ownerEta : Infinity;
+  let waitingEta = holding && ownerEta >= 0 ? ownerEta : Infinity;
   // 复核一次约一分钟，排在学习前面；棋谱充足时学习任务一个接一个，排在后面就永远轮不到。
   for (const phase of ["verify", "learn", "evaluate", "play"] as const) for (const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec } of phase==="learn"?warmFirst:candidates) {
     const overrides = safeJsonParse(run.config_overrides_json);
@@ -1137,17 +1137,39 @@ export async function commitResume(
       `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status = 'committed' LIMIT 1`,
     ).bind(lease.id),
     env.DB.prepare(
-      `SELECT id, epoch, session_node, latest_resume_round FROM training_runs WHERE id = ?`,
-    ).bind(lease.run_id),
+      `SELECT r.id, r.epoch, r.session_node, r.status, r.verification_pause_reason, r.latest_resume_round,
+         EXISTS (
+           SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+           WHERE n.id = ?2 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
+             AND (p.role = 'admin' OR p.can_learn) AND p.verification_reason IS NULL
+         ) AS node_eligible
+       FROM training_runs r WHERE r.id = ?1`,
+    ).bind(lease.run_id, nodeId),
   ]);
   const run = runRes.results[0] as
-    | { id: string; epoch: number; session_node: string | null; latest_resume_round: number }
+    | {
+        id: string;
+        epoch: number;
+        session_node: string | null;
+        status: string;
+        verification_pause_reason: string | null;
+        latest_resume_round: number;
+        node_eligible: number;
+      }
     | undefined;
   if (!run) return { status: 404, body: { error: "run_not_found" } };
   if (committed.results.length > 0) {
     return { status: 200, body: { ok: true, latest_resume_round: run.latest_resume_round } };
   }
-  if (leaseEpoch === null || run.epoch !== leaseEpoch || run.session_node !== nodeId || run.latest_resume_round >= modelRound) {
+  if (
+    leaseEpoch === null ||
+    run.epoch !== leaseEpoch ||
+    (run.session_node !== null && run.session_node !== nodeId) ||
+    run.status === "archived" ||
+    run.verification_pause_reason !== null ||
+    run.latest_resume_round >= modelRound ||
+    !run.node_eligible
+  ) {
     return { status: 409, body: { error: "stale_resume_round" } };
   }
 
@@ -1161,13 +1183,27 @@ export async function commitResume(
       env.DB.prepare(
         `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?1
          WHERE id = ?2 AND EXISTS (
-           SELECT 1 FROM training_runs WHERE id = ?3 AND epoch = ?4 AND session_node = ?5 AND latest_resume_round < ?6
+           SELECT 1 FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+           WHERE r.id = ?3 AND r.epoch = ?4
+             AND (r.session_node IS NULL OR r.session_node = ?5)
+             AND r.status <> 'archived'
+             AND r.verification_pause_reason IS NULL
+             AND r.latest_resume_round < ?6
+             AND n.id = ?5 AND n.status <> 'quarantined'
+             AND p.approval_status = 'approved'
+             AND (p.role = 'admin' OR p.can_learn)
+             AND p.verification_reason IS NULL
          )`,
       ).bind(nowIso, resumeArt.id, run.id, leaseEpoch, nodeId, modelRound),
       env.DB.prepare(
         `UPDATE training_runs
-         SET latest_resume_key = ?, latest_resume_sha256 = ?, latest_resume_size = ?, latest_resume_round = ?, updated_at = ?
-         WHERE id = ? AND epoch = ? AND session_node = ? AND latest_resume_round < ? AND changes() > 0`,
+         SET latest_resume_key = ?1, latest_resume_sha256 = ?2, latest_resume_size = ?3, latest_resume_round = ?4, updated_at = ?5
+         WHERE id = ?6 AND epoch = ?7
+           AND (session_node IS NULL OR session_node = ?8)
+           AND status <> 'archived'
+           AND verification_pause_reason IS NULL
+           AND latest_resume_round < ?4
+           AND changes() > 0`,
       ).bind(
         resumeArt.object_key,
         resumeArt.sha256,
@@ -1177,13 +1213,18 @@ export async function commitResume(
         run.id,
         leaseEpoch,
         nodeId,
-        modelRound,
       ),
       env.DB.prepare(
         `UPDATE uploads SET retired_at = ?1
-         WHERE id = (SELECT id FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed' ORDER BY round DESC LIMIT 1 OFFSET 3)
+         WHERE id IN (SELECT id FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed' ORDER BY round DESC LIMIT -1 OFFSET 3)
            AND retired_at IS NULL AND changes() > 0`,
       ).bind(nowIso, run.id),
+      env.DB.prepare(
+        `UPDATE uploads SET retired_at = NULL
+         WHERE run_id = ?1 AND kind = 'actor_model' AND round = ?2
+           AND status = 'committed' AND invalidated = 0 AND deleting = 0 AND retired_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?1 AND latest_resume_round = ?2)`,
+      ).bind(run.id, modelRound),
     ]);
     updatedRunChanges = updatedRun.meta.changes;
   } catch (err) {

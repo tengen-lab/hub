@@ -34,7 +34,7 @@ Rust 客户端负责压缩、解压和下载校验。文件大小和 SHA-256 都
 
 学习进程把模型、优化器和回放缓冲保留在内存里。领任务时，`live_sessions` 列出本进程可继续的学习会话，每项含 `run_id`、`epoch`、`round` 和 `session_id`。学习任务的 `session_id` 非空时继续该会话，为空时从 `resume_download` 或从头开始。每轮交回会话标识。只有 `upload_resume` 为真才写存档并上传，存档指纹取自上传登记。里程碑评测和复测使用该轮的对弈权重。
 
-`resume` 支持同步交单与异步后台提交两种方式：若交单前已为该租约登记 `resume` 上传，`/complete` 会一并核对并提交 `actor_model` 与 `resume`；若交单时仅上传了 `actor_model`，`/complete` 立即推进 `current_round`、记录 `resume_requested_at` 并在租约回执中保留 `upload_resume` 与 `epoch`（不含任何签名 URL），客户端随后在后台调用 `POST /api/v1/tasks/:id/uploads`（`kind: "resume"`）、上传 R2 并调用 `POST /api/v1/tasks/:id/resume` 完成提交。`/resume` 幂等，且与延迟 `/uploads` 一样只在训练线仍满足原 `epoch`、原 `session_node` 且 `latest_resume_round < model_round` 时放行，否则返回 `409`。
+`resume` 支持同步交单与异步后台提交两种方式：若交单前已为该租约登记 `resume` 上传，`/complete` 会一并核对并提交 `actor_model` 与 `resume`；若交单时仅上传了 `actor_model`，`/complete` 立即推进 `current_round`、记录 `resume_requested_at` 并在租约回执中保留 `upload_resume` 与 `epoch`（不含任何签名 URL），客户端随后在后台调用 `POST /api/v1/tasks/:id/uploads`（`kind: "resume"`）、上传 R2 并调用 `POST /api/v1/tasks/:id/resume` 完成提交。`/resume` 幂等，且与延迟 `/uploads` 一样只在训练线仍满足原 `epoch`、未归档、未因校验总闸暂停、`session_node` 为空或仍归该节点、`latest_resume_round < model_round`，且该节点与账号仍具备正常学习权限时放行（有界训练线完结或会话关闭后仍可安全收尾最终存档），否则返回 `409`。
 
 第 1 轮、16 的倍数和里程碑轮次都要存档。其他轮次派单时，优先以训练线上的 `resume_requested_at`（上次请求存档轮次的交单时间）判断距今是否已满 10 分钟，避免后台尚在上传上一份大存档时后续轮次重复触发 `upload_resume`；`resume_requested_at` 为空时（如回退后或缺少导入轮次指标时）回退读取 `latest_resume_round` 对应轮次的指标时间。同一轮只上传一份。回退时会清空 `resume_requested_at` 并按恢复到的存档轮次计时。导入的训练线使用该轮指标中的时间，缺少这条指标时，下一轮就存档。
 

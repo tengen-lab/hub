@@ -13,7 +13,17 @@ BEGIN
         AND EXISTS (
           SELECT 1 FROM training_runs r
           WHERE r.id = l.run_id AND r.epoch = json_extract(l.payload_json, '$.epoch')
-            AND r.session_node = l.node_id AND r.latest_resume_round < l.model_round
+            AND (r.session_node IS NULL OR r.session_node = l.node_id)
+            AND r.status <> 'archived'
+            AND r.verification_pause_reason IS NULL
+            AND r.latest_resume_round < l.model_round
+        )
+        AND EXISTS (
+          SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+          WHERE n.id = l.node_id AND n.status <> 'quarantined'
+            AND p.approval_status = 'approved'
+            AND (p.role = 'admin' OR p.can_learn)
+            AND p.verification_reason IS NULL
         ))
     )
   ) THEN RAISE(ABORT, 'lease_not_active') END;

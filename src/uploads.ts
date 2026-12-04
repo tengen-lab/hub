@@ -67,18 +67,23 @@ export async function requestUpload(
       lease.status === "completed" &&
       Boolean(lease.upload_resume);
     if (!delayedResume) return fail(409, `lease_not_active_${lease.status}`);
-    const run = await env.DB.prepare(
-      `SELECT epoch, session_node, latest_resume_round FROM training_runs WHERE id = ?`,
+    if (lease.epoch === null) return fail(409, "stale_resume_round");
+    const allowed = await env.DB.prepare(
+      `SELECT 1 AS ok
+       FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+       WHERE r.id = ?1 AND r.epoch = ?2
+         AND (r.session_node IS NULL OR r.session_node = ?3)
+         AND r.status <> 'archived'
+         AND r.verification_pause_reason IS NULL
+         AND r.latest_resume_round < ?4
+         AND n.id = ?3 AND n.status <> 'quarantined'
+         AND p.approval_status = 'approved'
+         AND (p.role = 'admin' OR p.can_learn)
+         AND p.verification_reason IS NULL`,
     )
-      .bind(lease.run_id)
-      .first<{ epoch: number; session_node: string | null; latest_resume_round: number }>();
-    if (
-      !run ||
-      lease.epoch === null ||
-      run.epoch !== lease.epoch ||
-      run.session_node !== nodeId ||
-      run.latest_resume_round >= (lease.model_round ?? 0)
-    ) {
+      .bind(lease.run_id, lease.epoch, nodeId, lease.model_round ?? 0)
+      .first<{ ok: number }>();
+    if (!allowed) {
       return fail(409, "stale_resume_round");
     }
   }
