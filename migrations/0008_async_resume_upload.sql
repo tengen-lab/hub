@@ -17,6 +17,11 @@ BEGIN
             AND r.status <> 'archived'
             AND r.verification_pause_reason IS NULL
             AND r.latest_resume_round < l.model_round
+            AND EXISTS (
+              SELECT 1 FROM uploads m
+              WHERE m.run_id = r.id AND m.kind = 'actor_model' AND m.round = l.model_round
+                AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
+            )
         )
         AND EXISTS (
           SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id

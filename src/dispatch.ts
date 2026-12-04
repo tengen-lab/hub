@@ -17,6 +17,8 @@ export function supplyLimit(
   return Math.min(samples, perRound * (lag + (learning ? 0 : 1)));
 }
 
+export const TARGET_SHARD_SEC = 90;
+
 export function actorBudget(
   samples: number,
   reuse: number,
@@ -25,7 +27,7 @@ export function actorBudget(
 ) {
   if (evalsPerSec === null) return 64000;
   const halfRound = Math.floor(((samples / reuse) * evalsPerRow) / 2);
-  return Math.max(32000, Math.min(halfRound, Math.round(90 * evalsPerSec)));
+  return Math.max(32000, Math.min(halfRound, Math.round(TARGET_SHARD_SEC * evalsPerSec)));
 }
 
 // An actor using the current model must finish before the learner passes its last usable round.

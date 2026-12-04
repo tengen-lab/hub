@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import { CONTACT_TTL_SEC, HEARTBEAT_INTERVAL_SEC, RESUME_INTERVAL_MS, SEEN_INTERVAL_SEC, onlineSince } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
-import { learnerCanPlay, learnerRetryDelay, retryDelay } from "./dispatch";
+import { TARGET_SHARD_SEC, learnerCanPlay, learnerRetryDelay, retryDelay } from "./dispatch";
 import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import type { Identity } from "./auth";
@@ -647,14 +647,15 @@ export async function leaseNextTask(
 
     // 3. Actor self-play shard generation (subject to backpressure ceiling)
     if (phase === "play" && wantedRoles.has("actor") && run.status === "active" && hasMoreRounds(run) && run.latest_actor_model_key) {
-      if (holding && wantedRoles.has("learner") && !learnerCanPlay(ownerEta, ownSeconds)) {
+      const playEvals = holding && wantedRoles.has("learner") && sustainedRowsPerSec > 0
+        ? Math.max(32000, Math.min(targetEvals, Math.ceil(Math.max(1, supply.needed_rows - supply.pending_rows - supply.in_flight_rows) * evalsPerRow)))
+        : targetEvals;
+      const estPlaySec = targetEvals > 0 ? ((ownSeconds ?? TARGET_SHARD_SEC) * playEvals) / targetEvals : ownSeconds;
+      if (holding && wantedRoles.has("learner") && !learnerCanPlay(ownerEta, estPlaySec)) {
         waitingEta = Math.min(waitingEta, ownerEta);
         continue;
       }
       if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
-        const playEvals = holding && wantedRoles.has("learner") && sustainedRowsPerSec > 0
-          ? Math.max(32000, Math.min(targetEvals, Math.ceil(Math.max(1, supply.needed_rows - supply.pending_rows - supply.in_flight_rows) * evalsPerRow)))
-          : targetEvals;
         const playRows = playEvals === targetEvals ? estimatedRows : Math.max(1, Math.round(playEvals / evalsPerRow));
         const payload = {
           kind: "self_play_batch" as const,
@@ -679,7 +680,7 @@ export async function leaseNextTask(
   const playable = candidates.filter((c) => c.run.status === "active" && c.run.latest_actor_model_key && hasMoreRounds(c.run));
   const enough = wantedRoles.has("actor") && playable.length > 0 && playable.every(({supply}) => supply.pending_rows + supply.in_flight_rows >= supply.limit_rows);
   const reason = enough ? "enough_workers" : runs.length ? "waiting_for_work" : "no_active_runs";
-  const delay = reason === "waiting_for_work" && wantedRoles.has("learner") && (playable.length > 0 || holding)
+  const delay = (reason === "waiting_for_work" || reason === "enough_workers") && wantedRoles.has("learner") && (playable.length > 0 || holding)
     ? learnerRetryDelay(holding ? waitingEta : Math.min(...playable.map((c) => c.eta)))
     : retryDelay(Math.min(waitingEta, ...playable.map((c) => c.nextSlot)));
   return idle(reason, delay);
@@ -1134,17 +1135,22 @@ export async function commitResume(
 
   const [committed, runRes] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(
-      `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status = 'committed' LIMIT 1`,
+      `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
     ).bind(lease.id),
     env.DB.prepare(
       `SELECT r.id, r.epoch, r.session_node, r.status, r.verification_pause_reason, r.latest_resume_round,
+         EXISTS (
+           SELECT 1 FROM uploads m
+           WHERE m.run_id = r.id AND m.kind = 'actor_model' AND m.round = ?3
+             AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
+         ) AS actor_model_live,
          EXISTS (
            SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
            WHERE n.id = ?2 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
              AND (p.role = 'admin' OR p.can_learn) AND p.verification_reason IS NULL
          ) AS node_eligible
        FROM training_runs r WHERE r.id = ?1`,
-    ).bind(lease.run_id, nodeId),
+    ).bind(lease.run_id, nodeId, modelRound),
   ]);
   const run = runRes.results[0] as
     | {
@@ -1154,6 +1160,7 @@ export async function commitResume(
         status: string;
         verification_pause_reason: string | null;
         latest_resume_round: number;
+        actor_model_live: number;
         node_eligible: number;
       }
     | undefined;
@@ -1168,13 +1175,33 @@ export async function commitResume(
     run.status === "archived" ||
     run.verification_pause_reason !== null ||
     run.latest_resume_round >= modelRound ||
+    !run.actor_model_live ||
     !run.node_eligible
   ) {
     return { status: 409, body: { error: "stale_resume_round" } };
   }
 
+  const checkAlreadyCommitted = async () => {
+    const [again, latest] = await env.DB.batch<Record<string, unknown>>([
+      env.DB.prepare(
+        `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
+      ).bind(lease.id),
+      env.DB.prepare(`SELECT latest_resume_round FROM training_runs WHERE id = ?`).bind(run.id),
+    ]);
+    return again.results.length > 0
+      ? {
+          status: 200,
+          body: { ok: true, latest_resume_round: Number(latest.results[0]?.latest_resume_round ?? modelRound) },
+        }
+      : null;
+  };
+
   const up = await checkUploads(env, lease, ["resume"]);
-  if ("error" in up) return { status: 400, body: up.error };
+  if ("error" in up) {
+    const raced = await checkAlreadyCommitted();
+    if (raced) return raced;
+    return { status: 400, body: up.error };
+  }
   const resumeArt = up.files.get("resume")!;
   const nowIso = new Date().toISOString();
   let updatedRunChanges = 0;
@@ -1189,6 +1216,11 @@ export async function commitResume(
              AND r.status <> 'archived'
              AND r.verification_pause_reason IS NULL
              AND r.latest_resume_round < ?6
+             AND EXISTS (
+               SELECT 1 FROM uploads m
+               WHERE m.run_id = r.id AND m.kind = 'actor_model' AND m.round = ?6
+                 AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
+             )
              AND n.id = ?5 AND n.status <> 'quarantined'
              AND p.approval_status = 'approved'
              AND (p.role = 'admin' OR p.can_learn)
@@ -1203,6 +1235,11 @@ export async function commitResume(
            AND status <> 'archived'
            AND verification_pause_reason IS NULL
            AND latest_resume_round < ?4
+           AND EXISTS (
+             SELECT 1 FROM uploads m
+             WHERE m.run_id = training_runs.id AND m.kind = 'actor_model' AND m.round = ?4
+               AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
+           )
            AND changes() > 0`,
       ).bind(
         resumeArt.object_key,
@@ -1219,12 +1256,6 @@ export async function commitResume(
          WHERE id IN (SELECT id FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed' ORDER BY round DESC LIMIT -1 OFFSET 3)
            AND retired_at IS NULL AND changes() > 0`,
       ).bind(nowIso, run.id),
-      env.DB.prepare(
-        `UPDATE uploads SET retired_at = NULL
-         WHERE run_id = ?1 AND kind = 'actor_model' AND round = ?2
-           AND status = 'committed' AND invalidated = 0 AND deleting = 0 AND retired_at IS NOT NULL
-           AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?1 AND latest_resume_round = ?2)`,
-      ).bind(run.id, modelRound),
     ]);
     updatedRunChanges = updatedRun.meta.changes;
   } catch (err) {
@@ -1235,18 +1266,8 @@ export async function commitResume(
   }
 
   if (!updatedRunChanges) {
-    const [again, latest] = await env.DB.batch<Record<string, unknown>>([
-      env.DB.prepare(
-        `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status = 'committed' LIMIT 1`,
-      ).bind(lease.id),
-      env.DB.prepare(`SELECT latest_resume_round FROM training_runs WHERE id = ?`).bind(run.id),
-    ]);
-    if (again.results.length > 0) {
-      return {
-        status: 200,
-        body: { ok: true, latest_resume_round: Number(latest.results[0]?.latest_resume_round ?? modelRound) },
-      };
-    }
+    const raced = await checkAlreadyCommitted();
+    if (raced) return raced;
     return { status: 409, body: { error: "stale_resume_round" } };
   }
   return { status: 200, body: { ok: true, latest_resume_round: modelRound } };

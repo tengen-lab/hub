@@ -135,3 +135,94 @@ it("bounds cold public, admin and hourly reads against 300,000 historical busine
   const cron=await m.measure("hourly",()=>worker.scheduled({} as ScheduledController,ctx.env));
   expect(cron.read).toBeLessThanOrEqual(2000);
 },120_000);
+
+it("uses uploads_current and actor_versions indexes with bounded reads on delayed resume upload and commit", async () => {
+  const { ctx, run, admin, learner } = await setup({ milestone_interval: 32 });
+  const raw = ctx.env.DB, m = meter(raw);
+  ctx.env.DB = m.db;
+
+  // Complete round 1 asynchronously (actor_model only; upload_resume = true).
+  const r1 = (await lease(ctx, learner, "learner"))!;
+  expect(r1.payload.upload_resume).toBe(true);
+  r1.sessionId = crypto.randomUUID();
+  await upload(ctx, learner, r1.lease_id, "actor_model", "actor_model_r1");
+  expect((await complete(ctx, learner, r1.lease_id, {
+    kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [],
+  })).status).toBe(200);
+
+  // Populate 2,000 historical uploads rows across completed leases to catch any full-table scan.
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 600_000).toISOString();
+  const seq = (n: number) => `WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < ${n}) `;
+  await raw.batch([
+    raw.prepare(
+      seq(2000) +
+      `INSERT INTO task_leases(id,run_id,node_id,user_id,role,status,model_round,payload_json,leased_at,heartbeat_at,expires_at)
+       SELECT 'hist_'||i,?1,?2,?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`,
+    ).bind(run.id, learner.nodeId, admin.user.id, now, future),
+    raw.prepare(
+      seq(2000) +
+      `INSERT INTO uploads(id,lease_id,run_id,user_id,kind,round,sha256,size_bytes,status,created_at,grant_times,last_grant_at)
+       SELECT ?1||'/shards/hist_'||i||'/h', 'hist_'||i, ?1, ?2, 'shard', 1, 'h', 128,
+         CASE WHEN i <= 1500 THEN 'deleted' ELSE 'committed' END, ?3, '[]', ?3 FROM q`,
+    ).bind(run.id, admin.user.id, now),
+    raw.prepare("UPDATE task_leases SET status='completed', completed_at=? WHERE id LIKE 'hist_%'").bind(now),
+  ]);
+
+  // Verify EXPLAIN QUERY PLAN chooses uploads_current / actor_versions (no SCAN uploads).
+  const plan = async (sql: string, ...params: unknown[]) =>
+    ((await raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...params).all<{ detail: string }>()).results)
+      .map((r) => r.detail)
+      .join(" | ");
+
+  const supersedePlan = await plan(
+    "UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'",
+    r1.lease_id, "resume", "a".repeat(64),
+  );
+  const checkUploadsPlan = await plan(
+    "SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'",
+    r1.lease_id,
+  );
+  const committedResumePlan = await plan(
+    "SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1",
+    r1.lease_id,
+  );
+  const liveActorPlan = await plan(
+    "SELECT 1 FROM uploads m WHERE m.run_id = ? AND m.kind = 'actor_model' AND m.round = ? AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0",
+    run.id, 1,
+  );
+  for (const [label, detail] of [
+    ["supersede", supersedePlan],
+    ["checkUploads", checkUploadsPlan],
+    ["committedResume", committedResumePlan],
+  ]) {
+    expect(detail, label).toMatch(/uploads_current/);
+    expect(detail, label).not.toMatch(/SCAN uploads/);
+  }
+  expect(liveActorPlan, "liveActorModel").toMatch(/actor_versions/);
+  expect(liveActorPlan, "liveActorModel").not.toMatch(/SCAN uploads/);
+
+  // Measure actual D1 rows_read on delayed POST /uploads (resume), POST /resume, and idempotent retry.
+  const grant = await m.measure("delayed resume POST /uploads", () =>
+    requestUpload(ctx, learner, r1.lease_id, "resume", "delayed_resume_blob"),
+  );
+  expect(grant.result.status).toBe(201);
+  expect(grant.read).toBeLessThanOrEqual(30);
+  const grantJson = (await grant.result.json()) as { url: string; headers: Record<string, string> };
+  await putBlob(ctx, grantJson, "delayed_resume_blob");
+
+  const committed = await m.measure("delayed POST /tasks/:id/resume", () =>
+    ctx.request(`/api/v1/tasks/${r1.lease_id}/resume`, { key: learner.key, body: { node_id: learner.nodeId } }),
+  );
+  expect(committed.result.status).toBe(200);
+  expect(await committed.result.json()).toEqual({ ok: true, latest_resume_round: 1 });
+  expect(committed.read).toBeLessThanOrEqual(35);
+
+  const retry = await m.measure("idempotent POST /tasks/:id/resume retry", () =>
+    ctx.request(`/api/v1/tasks/${r1.lease_id}/resume`, { key: learner.key, body: { node_id: learner.nodeId } }),
+  );
+  expect(retry.result.status).toBe(200);
+  expect(await retry.result.json()).toEqual({ ok: true, latest_resume_round: 1 });
+  expect(retry.read).toBeLessThanOrEqual(15);
+  expect(retry.written).toBe(0);
+});

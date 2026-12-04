@@ -1,6 +1,6 @@
 # D1 触发器
 
-Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。训练与存储规则见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)，导入交单规则见 [0005 迁移](../migrations/0005_import_existing_training.sql)，异步续训存档规则见 [0006 迁移](../migrations/0006_async_resume_upload.sql)。
+Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。训练与存储规则见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)，导入交单规则见 [0005 迁移](../migrations/0005_import_existing_training.sql)，异步续训存档规则见 [0008 迁移](../migrations/0008_async_resume_upload.sql)。
 
 ### 租约、上传和分片
 
@@ -8,7 +8,7 @@ Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D
 |---|---|---|
 | `finish_active_lease` | 任务改为已完成或失败前，确认租约仍在执行且未到期，否则终止整批写入。 | 并发交单或超时回收时，只有持有效租约的一方能发布产物、记贡献。 |
 | `finish_import_lease` | 导入交单时确认训练线仍在等待文件、处于暂停状态，且节点与创建者仍有权限。 | 核对文件期间训练线可被归档或节点被停用；拒绝时应一起撤销两份文件的发布。 |
-| `grant_active_upload` | 登记上传前检查租约有效、同任务同类文件最多 4 种指纹、同一指纹申报的大小相同；已完成且要求 `upload_resume` 的 `learn_round` 租约，只要对应训练线 `epoch` 未变、未归档、未因校验总闸暂停、`session_node` 为空或仍归该节点、`latest_resume_round < model_round`，且节点与账号仍具备正常学习权限，也允许补领 `resume` 上传链接。重领已有版本也会检查。 | 登记版本的同时核对租约、训练批次、节点/账号权限与版本数，既支持完结或切换会话后的后台收尾上传，又防止回退、归档、隔离或被更新存档覆盖后的旧轮次签发链接或并发突破上限。 |
+| `grant_active_upload` | 登记上传前检查租约有效、同任务同类文件最多 4 种指纹、同一指纹申报的大小相同；已完成且要求 `upload_resume` 的 `learn_round` 租约，只要对应训练线 `epoch` 未变、未归档、未因校验总闸暂停、`session_node` 为空或仍归该节点、`latest_resume_round < model_round`、该轮 `actor_model` 仍处于已提交且未失效/未进入删除状态，且节点与账号仍具备正常学习权限，也允许补领 `resume` 上传链接。重领已有版本也会检查。 | 登记版本的同时核对租约、训练批次、对应权重存活、节点/账号权限与版本数，既支持完结或切换会话后的后台收尾上传，又防止回退、归档、隔离、权重已清理或被更新存档覆盖后的旧轮次签发链接或并发突破上限。 |
 | `charge_new_upload`、`update_grant_charge` | 初次登记或时间清单变化时，把新授权或过期授权的字节差计入账号。 | 同一文件重领链接必须逐次收费，登记和额度同时更新。 |
 | `enforce_upload_quota` | 账号已用额度增加时检查过去 24 小时的授权总量。超过额度则终止，包括这次文件登记。 | 同时领链接的请求不能各自花掉同一笔剩余额度。 |
 | `commit_current_upload` | 文件改为已提交前，确认核对过的那条记录仍是 `issued` 且未进入清理，否则终止。 | 查验 R2 和交单之间可能有人重领链接或开始清理。 |

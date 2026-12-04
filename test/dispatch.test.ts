@@ -183,41 +183,62 @@ it("estimates finite ETA from sustained external actors, keeps warm learner from
   expect(Number.isFinite(info.eta)).toBe(true);
   expect(info.eta).toBeLessThan(info.ownSeconds! * 1.25);
 
-  // Warm learner with ["learner","actor"] does NOT steal a 90s self-play shard and polls back within 2..8s.
+  // Full 90s batch wouldn't fit (ownerEta ~100.3s <= 90 * 1.25 = 112.5s), but the gap-sized batch
+  // (16384 - 14700 = 1684 rows -> 53888 evals, estPlaySec ~20.6s, 20.6 * 1.25 = 25.8s < 100.3s) DOES fit!
+  const gapLease = (await take(ctx, warm, ["learner", "actor"])).lease;
+  expect(gapLease.payload.kind).toBe("self_play_batch");
+  expect(gapLease.payload.target_evals).toBe(53888);
+  const storedGap = JSON.parse(
+    (await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?").bind(gapLease.lease_id).first<string>("payload_json"))!,
+  );
+  expect(storedGap.estimated_rows).toBe(1684);
+  await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id=?").bind(gapLease.lease_id).run();
+  await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL WHERE id=?").bind(warm.nodeId).run();
+
+  // When external actors are nearly finished (75s elapsed -> remaining 15s, ownerEta ~25.3s < 20.6 * 1.25 = 25.8s),
+  // even the gap-sized batch doesn't fit, so warm learner does NOT steal a shard and polls back within 2..8s.
+  const nearlyDone = new Date(Date.now() - 75_000).toISOString();
+  await ctx.env.DB.prepare("UPDATE task_leases SET leased_at=? WHERE id IN (?,?)").bind(nearlyDone, a1.lease_id, a2.lease_id).run();
   const waited = await take(ctx, warm, ["learner", "actor"]);
   expect(waited.lease).toBeNull();
   expect(waited.reason).toBe("waiting_for_work");
   expect(waited.retry_after_sec).toBeGreaterThanOrEqual(2);
   expect(waited.retry_after_sec).toBeLessThanOrEqual(8);
 
-  // When an external actor is too slow so warm learner helps play, target_evals shrinks to just the deficit.
+  // Mixed ["learner", "actor"] node with NO prior self-play speed (ownSeconds === null) falls back to TARGET_SHARD_SEC (90s)
+  // scaled to playEvals, so it still takes a gap-sized batch when an external actor is slow.
   await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id=?").bind(a2.lease_id).run();
+  await ctx.env.DB.prepare("UPDATE task_leases SET leased_at=? WHERE id=?").bind(new Date().toISOString(), a1.lease_id).run();
   await ctx.env.DB.prepare("UPDATE node_run_speeds SET actor_seconds=360,actor_evals=235200,actor_rows=7350 WHERE run_id=? AND node_id=?")
     .bind(run.id, actorA.nodeId).run();
-  // Put 12000 rows pending + 7350 in flight -> deficit is small (actually clamp test: 14000 rows total so deficit = 2384 rows -> 76288 evals < 235200).
+  await ctx.env.DB.prepare("DELETE FROM node_run_speeds WHERE run_id=? AND node_id=?").bind(run.id, warm.nodeId).run();
   await ctx.env.DB.prepare(
     `INSERT INTO selfplay_shards(id,run_id,node_id,user_id,target_evals,model_round,object_key,sha256,size_bytes,evals_spent,games_count,rows_count,status,created_at,model_rounds,epoch)
-     SELECT 'gap_seed',run_id,node_id,user_id,64000,1,'runs/x/s','0',1,64000,1,6650,'pending',leased_at,'[1]',0 FROM task_leases WHERE id=?`,
+     SELECT 'gap_seed',run_id,node_id,user_id,64000,1,'runs/x/s','0',1,64000,1,7800,'pending',leased_at,'[1]',0 FROM task_leases WHERE id=?`,
   ).bind(a1.lease_id).run();
-  const helper = (await take(ctx, warm, ["learner", "actor"])).lease;
-  expect(helper.payload.kind).toBe("self_play_batch");
-  // Deficit is 16384 - 6650 - 7350 = 2384 rows -> ~76288 evals, strictly smaller than full 90s budget (235200).
-  expect(helper.payload.target_evals).toBeGreaterThanOrEqual(32000);
-  expect(helper.payload.target_evals).toBeLessThan(235200);
-  const storedHelper = JSON.parse(
-    (await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id=?").bind(helper.lease_id).first<string>("payload_json"))!,
-  );
-  expect(storedHelper.estimated_rows).toBe(Math.max(1, Math.round(helper.payload.target_evals / 32)));
+  // Deficit = 16384 - 7800 - 7350 = 1234 rows -> 39488 evals (< cold-start 64000); estPlaySec = 90 * 39488 / 64000 = 55.5s, ownerEta > 360s.
+  const coldHelper = (await take(ctx, warm, ["learner", "actor"])).lease;
+  expect(coldHelper.payload.kind).toBe("self_play_batch");
+  expect(coldHelper.payload.target_evals).toBe(Math.ceil(1234 * 32));
+  await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id=?").bind(coldHelper.lease_id).run();
+  await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL WHERE id=?").bind(warm.nodeId).run();
 
-  // Pure actor encountering enough_workers still uses regular retryDelay (>= 15s).
-  await ctx.env.DB.prepare("UPDATE selfplay_shards SET rows_count=65536 WHERE id='gap_seed'").run();
+  // When in-flight shards hit limit_rows (reason === "enough_workers"), mixed ["learner", "actor"] gets fast 2..8s retry,
+  // while pure ["actor"] still uses regular retryDelay (>= 15s).
+  await ctx.env.DB.prepare("DELETE FROM selfplay_shards WHERE id='gap_seed'").run();
+  await ctx.env.DB.prepare("UPDATE task_leases SET payload_json=json_set(payload_json,'$.estimated_rows',65536) WHERE id=?").bind(a1.lease_id).run();
+  const mixedEnough = await take(ctx, warm, ["learner", "actor"]);
+  expect(mixedEnough.lease).toBeNull();
+  expect(mixedEnough.reason).toBe("enough_workers");
+  expect(mixedEnough.retry_after_sec).toBeGreaterThanOrEqual(2);
+  expect(mixedEnough.retry_after_sec).toBeLessThanOrEqual(8);
+
   const actorIdle = await take(ctx, actorB, ["actor"]);
   expect(actorIdle.lease).toBeNull();
   expect(actorIdle.reason).toBe("enough_workers");
   expect(actorIdle.retry_after_sec).toBeGreaterThanOrEqual(15);
 
   // Pure learner waiting with no in-flight actors (eta = Infinity) uses fast fallback retry (5s).
-  await ctx.env.DB.prepare("DELETE FROM selfplay_shards WHERE id='gap_seed'").run();
   await ctx.env.DB.prepare("DELETE FROM task_leases WHERE status='leased'").run();
   const pureLearnerIdle = await take(ctx, warm, ["learner"]);
   expect(pureLearnerIdle.lease).toBeNull();

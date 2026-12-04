@@ -67,7 +67,7 @@ export async function requestUpload(
       lease.status === "completed" &&
       Boolean(lease.upload_resume);
     if (!delayedResume) return fail(409, `lease_not_active_${lease.status}`);
-    if (lease.epoch === null) return fail(409, "stale_resume_round");
+    if (lease.epoch === null || lease.model_round === null) return fail(409, "stale_resume_round");
     const allowed = await env.DB.prepare(
       `SELECT 1 AS ok
        FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
@@ -76,12 +76,17 @@ export async function requestUpload(
          AND r.status <> 'archived'
          AND r.verification_pause_reason IS NULL
          AND r.latest_resume_round < ?4
+         AND EXISTS (
+           SELECT 1 FROM uploads m
+           WHERE m.run_id = r.id AND m.kind = 'actor_model' AND m.round = ?4
+             AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
+         )
          AND n.id = ?3 AND n.status <> 'quarantined'
          AND p.approval_status = 'approved'
          AND (p.role = 'admin' OR p.can_learn)
          AND p.verification_reason IS NULL`,
     )
-      .bind(lease.run_id, lease.epoch, nodeId, lease.model_round ?? 0)
+      .bind(lease.run_id, lease.epoch, nodeId, lease.model_round)
       .first<{ ok: number }>();
     if (!allowed) {
       return fail(409, "stale_resume_round");
@@ -112,7 +117,7 @@ export async function requestUpload(
       db.prepare(`UPDATE uploads SET grant_times=(SELECT json_group_array(value) FROM json_each(grant_times) WHERE value>?1)
         WHERE user_id=?2 AND json_array_length(grant_times)>0 AND json_extract(grant_times,'$[0]')<=?1`)
         .bind(Date.parse(now)-ABANDONED_MS,identity.id),
-      db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status = 'issued'")
+      db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'")
         .bind(lease.id, kind, sha256),
       db.prepare(
         `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
@@ -144,7 +149,7 @@ export async function checkUploads(
   required: ArtifactKind[],
 ): Promise<{ error: Record<string, unknown> } | { files: Map<ArtifactKind, UploadRow>; commit: D1PreparedStatement }> {
   const { results } = await env.DB.prepare(
-    `SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND status = 'issued'`,
+    `SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'`,
   )
     .bind(lease.id)
     .all<UploadRow>();

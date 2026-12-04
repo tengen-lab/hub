@@ -487,8 +487,9 @@ describe("resident learning and artifact retention", () => {
     });
 
     // Simulate extreme low-lag retirement marking on round 2's committed actor_model before delayed resume commits.
+    const retiredAt = new Date().toISOString();
     await ctx.env.DB.prepare("UPDATE uploads SET retired_at=? WHERE run_id=? AND kind='actor_model' AND round=2")
-      .bind(new Date().toISOString(), run.id).run();
+      .bind(retiredAt, run.id).run();
 
     // Delayed /uploads + PUT + /resume succeeds even though session_node is NULL and run is completed.
     await upload(ctx, learner, r2.lease_id, "resume", "final_resume_2");
@@ -501,8 +502,210 @@ describe("resident learning and artifact retention", () => {
       latest_resume_round: 2,
       latest_resume_sha256: await sha256("final_resume_2"),
     });
+    // retired_at stays intact; storage_files protects the round's actor_model via protection='resume_required'.
     expect(await ctx.env.DB.prepare("SELECT retired_at FROM uploads WHERE run_id=? AND kind='actor_model' AND round=2")
-      .bind(run.id).first("retired_at")).toBeNull();
+      .bind(run.id).first("retired_at")).toBe(retiredAt);
+    expect(await ctx.env.DB.prepare("SELECT protection FROM storage_files WHERE run_id=? AND kind='actor_model' AND round=2")
+      .bind(run.id).first("protection")).toBe("resume_required");
+    await sweepArtifacts(ctx.env, Date.parse(retiredAt) + 3 * 3_600_000);
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE run_id=? AND kind='actor_model' AND round=2")
+      .bind(run.id).first("status")).toBe("committed");
+  });
+
+  it("rejects delayed resume upload and commit when the round actor_model is deleting or deleted, preserving prior latest_resume_round", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 2 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+    const asyncStep = async () => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      return l;
+    };
+
+    // Round 1 completes synchronously -> recoverable latest_resume_round = 1.
+    await learnRound(ctx, learner);
+    await playShard(ctx, actor);
+    const r2 = await asyncStep(); // round 2 (milestone, upload_resume = true)
+    await upload(ctx, learner, r2.lease_id, "resume", "resume_r2_issued");
+    await playShard(ctx, actor);
+    await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
+      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+    const r3 = await asyncStep(); // round 3 (upload_resume = true), resume not yet uploaded
+
+    // Mark round 2's actor_model as deleting=1 and round 3's actor_model as status='deleted'.
+    await ctx.env.DB.prepare("UPDATE uploads SET deleting=1 WHERE run_id=? AND kind='actor_model' AND round=2")
+      .bind(run.id).run();
+    await ctx.env.DB.prepare("UPDATE uploads SET status='deleted', stored_bytes=NULL, deleting=0 WHERE run_id=? AND kind='actor_model' AND round=3")
+      .bind(run.id).run();
+
+    // Round 2 (/resume with deleting=1 actor_model) and round 3 (/uploads with deleted actor_model) are both rejected with 409.
+    const r2Commit = await commitResumeReq(r2.lease_id);
+    expect(r2Commit.status).toBe(409);
+    expect(await r2Commit.json()).toEqual({ error: "stale_resume_round" });
+    const r2Grant = await requestUpload(ctx, learner, r2.lease_id, "resume", "resume_r2_retry");
+    expect(r2Grant.status).toBe(409);
+    expect(await r2Grant.json()).toEqual({ error: "stale_resume_round" });
+
+    const r3Grant = await requestUpload(ctx, learner, r3.lease_id, "resume", "resume_r3_blocked");
+    expect(r3Grant.status).toBe(409);
+    expect(await r3Grant.json()).toEqual({ error: "stale_resume_round" });
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(1);
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE lease_id=? AND kind='resume'")
+      .bind(r2.lease_id).first("status")).toBe("issued");
+
+    // Verify grant_active_upload DB trigger itself blocks direct INSERTs when actor_model is deleting or deleted.
+    for (const [round, leaseId, hex] of [[2, r2.lease_id, "c"], [3, r3.lease_id, "d"]] as const) {
+      await expect(ctx.env.DB.prepare(
+        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
+         VALUES (?, ?, ?, (SELECT user_id FROM task_leases WHERE id=?), 'resume', ?, ?, 10, ?, json_array(?), ?)`,
+      ).bind(`runs/${run.id}/checkpoints/r${round}_${leaseId}/${hex.repeat(64)}.pt.zst`, leaseId, run.id, leaseId, round, hex.repeat(64),
+        new Date().toISOString(), Date.now(), new Date().toISOString()).run()).rejects.toThrow(/lease_not_active/);
+    }
+
+    // Verify atomic commitResume UPDATE also rejects if actor_model flips to deleting=1 after precheck (during R2 head).
+    await ctx.env.DB.prepare("UPDATE uploads SET deleting=0 WHERE run_id=? AND kind='actor_model' AND round=2").bind(run.id).run();
+    const rawHead = ctx.env.ARTIFACT_BUCKET.head.bind(ctx.env.ARTIFACT_BUCKET);
+    let flipped = false;
+    ctx.env.ARTIFACT_BUCKET.head = (async (key: string) => {
+      if (!flipped && key.includes(`r2_${r2.lease_id}`)) {
+        flipped = true;
+        await ctx.env.DB.prepare("UPDATE uploads SET deleting=1 WHERE run_id=? AND kind='actor_model' AND round=2").bind(run.id).run();
+      }
+      return rawHead(key);
+    }) as typeof ctx.env.ARTIFACT_BUCKET.head;
+    const racedCommit = await commitResumeReq(r2.lease_id);
+    ctx.env.ARTIFACT_BUCKET.head = rawHead;
+    expect(racedCommit.status).toBe(409);
+    expect(await racedCommit.json()).toEqual({ error: "stale_resume_round" });
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(1);
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE lease_id=? AND kind='resume'")
+      .bind(r2.lease_id).first("status")).toBe("issued");
+  });
+
+  it("preserves actor_model retired_at on delayed resume so 2-hour cleanup reclaims it once a newer resume commits", async () => {
+    const { ctx, run, learner, actor } = await setup({ max_model_lag_rounds: 1, milestone_interval: 100 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+    const asyncStep = async () => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      return l;
+    };
+
+    await learnRound(ctx, learner); // round 1 sync (latest_resume_round = 1)
+    await playShard(ctx, actor);
+    await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
+      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+    const r2 = await asyncStep(); // round 2 async (upload_resume = true)
+    expect(r2.payload.upload_resume).toBe(true);
+
+    // Advance rounds 3, 4, 5 so round 2's actor_model gets retired_at set (5 - 1 - 2 = 2).
+    for (let i = 0; i < 3; i++) {
+      await playShard(ctx, actor);
+      await asyncStep();
+    }
+    const r2ActorBefore = await ctx.env.DB.prepare(
+      "SELECT id, retired_at, status FROM uploads WHERE run_id=? AND kind='actor_model' AND round=2",
+    ).bind(run.id).first<{ id: string; retired_at: string | null; status: string }>();
+    expect(r2ActorBefore?.retired_at).toBeTruthy();
+    expect(r2ActorBefore?.status).toBe("committed");
+
+    // Delayed resume for round 2 commits while round 2's actor_model is still live (not yet past 2h sweep).
+    await upload(ctx, learner, r2.lease_id, "resume", "delayed_resume_2");
+    const c2 = await commitResumeReq(r2.lease_id);
+    expect(c2.status).toBe(200);
+    expect(await c2.json()).toEqual({ ok: true, latest_resume_round: 2 });
+
+    // retired_at must NOT be cleared, yet storage_files protects it while latest_resume_round = 2.
+    expect(await ctx.env.DB.prepare("SELECT retired_at FROM uploads WHERE id=?")
+      .bind(r2ActorBefore!.id).first("retired_at")).toBe(r2ActorBefore!.retired_at);
+    expect(await ctx.env.DB.prepare("SELECT protection FROM storage_files WHERE id=?")
+      .bind(r2ActorBefore!.id).first("protection")).toBe("resume_required");
+    await sweepArtifacts(ctx.env, Date.parse(r2ActorBefore!.retired_at!) + 3 * 3_600_000);
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE id=?")
+      .bind(r2ActorBefore!.id).first("status")).toBe("committed");
+
+    // Advance round 6 with a newer resume so latest_resume_round becomes 6.
+    await playShard(ctx, actor);
+    await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
+      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+    const r6 = await asyncStep();
+    expect(r6.payload.upload_resume).toBe(true);
+    await upload(ctx, learner, r6.lease_id, "resume", "delayed_resume_6");
+    expect((await commitResumeReq(r6.lease_id)).status).toBe(200);
+    expect((await state(ctx, run.id)).latest_resume_round).toBe(6);
+
+    // Protection drops to NULL and scheduled 2-hour cleanup reclaims round 2's actor_model.
+    expect(await ctx.env.DB.prepare("SELECT protection FROM storage_files WHERE id=?")
+      .bind(r2ActorBefore!.id).first("protection")).toBeNull();
+    await sweepArtifacts(ctx.env, Date.parse(r2ActorBefore!.retired_at!) + 2 * 3_600_000 + 1);
+    expect(await ctx.env.DB.prepare("SELECT status FROM uploads WHERE id=?")
+      .bind(r2ActorBefore!.id).first("status")).toBe("deleted");
+    expect(await ctx.env.ARTIFACT_BUCKET.head(r2ActorBefore!.id)).toBeNull();
+  });
+
+  it("handles overlapping /resume retries idempotently including a race during checkUploads", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 2 });
+    const commitResumeReq = (leaseId: string) =>
+      ctx.request(`/api/v1/tasks/${leaseId}/resume`, { key: learner.key, body: { node_id: learner.nodeId } });
+    const asyncStep = async () => {
+      const l = (await lease(ctx, learner, "learner"))!;
+      l.sessionId = l.payload.session_id ?? crypto.randomUUID();
+      learner.sessions = [{ run_id: run.id, session_id: l.sessionId!, epoch: l.payload.run.epoch, round: l.payload.target_round }];
+      await upload(ctx, learner, l.lease_id, "actor_model", `actor_model_${l.payload.target_round}`);
+      expect((await complete(ctx, learner, l.lease_id, learned(l))).status).toBe(200);
+      return l;
+    };
+
+    // Case 1: concurrent request commits between precheck and checkUploads -> checkUploads returns missing_artifact,
+    // and commitResume re-checks committed status to return 200 instead of 400.
+    const r1 = await asyncStep();
+    await upload(ctx, learner, r1.lease_id, "resume", "resume_r1_race");
+    const rawPrepare = ctx.env.DB.prepare.bind(ctx.env.DB);
+    let raced = false;
+    ctx.env.DB.prepare = ((sql: string) => {
+      const stmt = rawPrepare(sql);
+      if (!raced && sql.includes("FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'")) {
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = ((...vals: unknown[]) => {
+          const bound = origBind(...vals);
+          const origAll = bound.all.bind(bound);
+          bound.all = (async () => {
+            if (!raced) {
+              raced = true;
+              ctx.env.DB.prepare = rawPrepare;
+              const winner = await commitResumeReq(r1.lease_id);
+              expect(winner.status).toBe(200);
+              expect(await winner.json()).toEqual({ ok: true, latest_resume_round: 1 });
+            }
+            return origAll();
+          }) as typeof bound.all;
+          return bound;
+        }) as typeof stmt.bind;
+      }
+      return stmt;
+    }) as typeof ctx.env.DB.prepare;
+    const loser = await commitResumeReq(r1.lease_id);
+    ctx.env.DB.prepare = rawPrepare;
+    expect(raced).toBe(true);
+    expect(loser.status).toBe(200);
+    expect(await loser.json()).toEqual({ ok: true, latest_resume_round: 1 });
+
+    // Case 2: two concurrent /resume calls on round 2 both succeed with 200.
+    await playShard(ctx, actor);
+    const r2 = await asyncStep();
+    await upload(ctx, learner, r2.lease_id, "resume", "resume_r2_concurrent");
+    const [a, b] = await Promise.all([commitResumeReq(r2.lease_id), commitResumeReq(r2.lease_id)]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(await a.json()).toEqual({ ok: true, latest_resume_round: 2 });
+    expect(await b.json()).toEqual({ ok: true, latest_resume_round: 2 });
   });
 
   it.each(["quarantined", "archived"] as const)("rejects delayed resume upload and commit when the %s guard trips", async (mode) => {

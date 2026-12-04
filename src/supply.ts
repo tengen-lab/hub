@@ -1,4 +1,5 @@
 import {
+  TARGET_SHARD_SEC,
   actorBudget,
   shardFitsLag,
   neededRows,
@@ -72,7 +73,7 @@ export async function runSupply(
     const leaseNodeId = String(l.node_id);
     const rate = speeds.get(leaseNodeId);
     const evals = Number(l.evals);
-    const duration = rate && evals > 0 ? evals / rate : 90;
+    const duration = rate && evals > 0 ? evals / rate : TARGET_SHARD_SEC;
     const rows = Number(l.rows);
     if (leaseNodeId !== nodeId && rows > 0 && duration > 0) {
       sustainedRowsPerSec += rows / duration;
@@ -123,7 +124,7 @@ export async function runSupply(
     run.max_model_lag_rounds,
     learnSec,
     learning.results.length ? nextSlot : null,
-    ownSeconds ?? 90,
+    ownSeconds ?? TARGET_SHARD_SEC,
   );
   return {
     supply,
