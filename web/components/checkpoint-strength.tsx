@@ -25,16 +25,15 @@ interface Gap {
   pm: number;
 }
 
-/** 分差和误差画在同一把尺上，竖线是 0；误差线碰到竖线，就还不能确定变强或变弱，点画成空心。 */
-function Gain({ g, lo, hi }: { g: Gap; lo: number; hi: number }) {
-  const at = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`;
+/** 深色是误差范围内至少涨了（跌了）的部分，浅色是还说不准的部分。深色越长越确定。 */
+function Gain({ g }: { g: Gap }) {
+  const size = Math.abs(g.diff);
+  const sure = Math.max(0, size - g.pm);
   const label = `${signed(g.diff)} ± ${int(g.pm)} 分`;
   return (
     <Kpi title={<>比第{int(g.from.milestone)}轮</>} value={signed(g.diff)} unit="分">
-      <span className="kpi-gap" role="img" aria-label={label} title={label}>
-        <i className="zero" style={{ left: at(0) }} />
-        <i className="ci" style={{ left: at(g.diff - g.pm), right: `calc(100% - ${at(g.diff + g.pm)})` }} />
-        <i className={Math.abs(g.diff) > g.pm ? "dot" : "dot few"} style={{ left: at(g.diff) }} />
+      <span className={g.diff < 0 ? "kpi-gain down" : "kpi-gain"} role="img" aria-label={label} title={label}>
+        <i style={{ width: `${(100 * sure) / (size + g.pm)}%` }} />
       </span>
     </Kpi>
   );
@@ -86,8 +85,6 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
   const i = points.indexOf(p);
   const before = points[Math.max(0, i - RECENT)];
   const gaps: Gap[] = [...new Set([points[Math.max(0, i - 1)], before])].map((from) => ({ from, diff: p.elo - from.elo, pm: gap(p.id, from.id) }));
-  const lo = Math.min(0, ...gaps.map((g) => g.diff - g.pm));
-  const hi = Math.max(0, ...gaps.map((g) => g.diff + g.pm));
   const e = d.evals.find((x) => x.milestone === p.milestone);
   const byId = new Map(points.map((n) => [n.id, n]));
   const rivals = p.records.flatMap((r) => {
@@ -131,7 +128,7 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
       </div>
       {i > 0 && (
         <dl className="kpis">
-          {gaps.map((g) => <Gain key={g.from.id} g={g} lo={lo} hi={hi} />)}
+          {gaps.map((g) => <Gain key={g.from.id} g={g} />)}
           {i >= RECENT && <Pace gains={points.slice(i - RECENT + 1, i + 1).map((n, k) => n.elo - points[i - RECENT + k].elo)} />}
           <PublicRank d={d} />
         </dl>

@@ -1943,8 +1943,14 @@ input[type="radio"] {
 .round-games > h3 {
   font: 700 17px/1.5 var(--serif);
 }
+/* 四格直接接在标签栏的横线下面，不再多画一条 */
+.tab-body:has(> .res) {
+  padding-top: 0;
+  margin-top: 0;
+}
 .res .kpis {
-  margin-top: 4px;
+  margin-top: 0;
+  border-top: 0;
 }
 .res-sec {
   margin: 0 0 var(--section-gap);
@@ -2946,52 +2952,43 @@ input[type="radio"] {
   letter-spacing: 0;
   color: var(--ink-2);
 }
+/* 四格的小图占满整格，高度一样，底边对齐 */
 .kpis dd > span {
   position: relative;
-  display: block;
+  display: flex;
+  align-items: flex-end;
   height: 26px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
-.kpi-gap i {
-  position: absolute;
-  top: 50%;
+.kpis .kpi-gain {
+  height: 10px;
+  margin-top: 26px;
+  background: color-mix(in srgb, var(--ink) 22%, var(--paper));
 }
-.kpi-gap .zero {
-  inset-block: 0;
-  top: 0;
-  border-left: 1px solid var(--ink);
-}
-.kpi-gap .ci {
-  height: 4px;
-  margin-top: -2px;
-  background: var(--rule-2);
-}
-.kpi-gap .dot {
-  width: 12px;
-  height: 12px;
-  margin: -6px;
-  border-radius: 50%;
+.kpi-gain i {
+  height: 100%;
   background: var(--ink);
-  box-shadow: 0 0 0 2px var(--paper);
 }
-.kpi-gap .dot.few {
-  background: var(--paper);
-  border: 2px solid var(--ink);
+.kpis .kpi-gain.down {
+  background: color-mix(in srgb, var(--s2) 30%, var(--paper));
+}
+.kpi-gain.down i {
+  background: var(--s2);
 }
 .kpis .kpi-pace {
-  display: flex;
+  align-items: stretch;
   gap: 4px;
 }
 .kpi-pace i {
   position: relative;
-  width: 12px;
+  flex: 1;
   background: var(--ink);
 }
 .kpi-pace .old {
-  background: var(--rule-2);
+  background: color-mix(in srgb, var(--ink) 22%, var(--paper));
 }
 .kpis .kpi-strip {
-  display: flex;
+  align-items: stretch;
   gap: 2px;
   height: 10px;
   margin-top: 14px;
@@ -3001,8 +2998,8 @@ input[type="radio"] {
   min-width: 2px;
 }
 .kpis .kpi-tank {
-  height: 16px;
-  margin-top: 11px;
+  height: 12px;
+  margin-top: 13px;
   border: 1px solid var(--rule-2);
 }
 .kpi-tank i {
@@ -3035,15 +3032,18 @@ input[type="radio"] {
 .tone-3 { --depth: 36%; }
 .tone-4 { --depth: 22%; }
 .kpis .kpi-rank {
-  display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  height: 18px;
+  margin-top: 18px;
+  background: linear-gradient(var(--rule-2), var(--rule-2)) center / 100% 1px no-repeat;
 }
 .kpi-rank i {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
   border: 1px solid var(--rule-2);
+  background: var(--paper);
 }
 .kpi-rank .us {
   width: 18px;
@@ -3836,12 +3836,7 @@ input[type="radio"] {
   .kpis dd b {
     font-size: 27px;
   }
-  .kpis .kpi-rank {
-    gap: 5px;
-  }
-  .kpi-pace i {
-    width: 9px;
-  }
+
   .round-games .kifus {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0 16px;
