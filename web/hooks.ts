@@ -36,9 +36,9 @@ export function useOverview() {
 export function useMe() {
   const connect = useLocation({ select: (l) => l.pathname === "/connect" });
   const poll = usePoll();
-  const { data } = useQuery({ ...meQuery, staleTime: Infinity, refetchInterval: (q) =>
+  const { data, error } = useQuery({ ...meQuery, staleTime: Infinity, refetchInterval: (q) =>
     connect && (new URLSearchParams(location.search).has("user_code") || q.state.data?.user.approval_status === "pending") ? poll : false });
-  return { me: data, isAdmin: data?.user.role === "admin" };
+  return { me: data, isAdmin: data?.user.role === "admin", error };
 }
 
 /**

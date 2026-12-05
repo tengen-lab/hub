@@ -4369,6 +4369,442 @@ input[type="radio"] {
     min-width: 42px;
   }
 }
+/* ---------- 管理页 ----------
+   标签和训练线页一样是下划线；窄屏时一行放不下就横向滑。
+   设置一行三格：名称（悬停看说明）、当前值、改的地方。占用条和训练线列表点开看明细。 */
+.adm-tabs {
+  border-bottom: 1px solid var(--ink);
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.adm-tabs::-webkit-scrollbar {
+  display: none;
+}
+.adm-tabs a {
+  margin-bottom: -1px;
+  flex: none;
+}
+.adm-tabs {
+  margin-top: 18px;
+}
+.adm-count {
+  margin-left: 6px;
+  font: 600 12px var(--sans);
+  color: var(--ochre);
+  vertical-align: 2px;
+}
+.adm-tabs + .ink-in > .sec:first-child {
+  padding-top: 8px;
+}
+.adm-tabs + .ink-in > .kpis:first-child {
+  margin-top: 0;
+  border-top: 0;
+}
+.adm-tabs + .ink-in > .sec:first-child .sec-label {
+  border-top: 0;
+}
+.adm-tabs + .ink-in > .empty:first-child,
+.adm-tabs + .ink-in > .table-wrap:first-child {
+  margin-top: 8px;
+}
+.adm-set {
+  display: grid;
+  grid-template-columns: 150px minmax(120px, 0.8fr) minmax(0, 1.6fr);
+  gap: 6px 24px;
+  align-items: baseline;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+}
+.adm-set:first-child {
+  border-top: 1px solid var(--rule-2);
+}
+.adm-set-name {
+  color: var(--ink-2);
+}
+.adm-set-name[title] {
+  text-decoration: underline dotted var(--rule-2);
+  text-underline-offset: 4px;
+  cursor: help;
+}
+.adm-set-now {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.adm-rate-now {
+  display: block;
+  font-weight: 400;
+}
+.adm-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.adm-edit > input,
+.adm-edit > select {
+  width: auto;
+  flex: 0 1 200px;
+  min-height: 32px;
+  padding-block: 2px;
+}
+.adm-edit > input[type="number"] {
+  flex-basis: 110px;
+}
+.adm-edit .msg {
+  flex-basis: 100%;
+}
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  .adm-edit > select:not([multiple], [size]) {
+    height: 32px;
+  }
+}
+.adm-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+}
+.adm-unit input {
+  width: 110px;
+  min-height: 32px;
+  padding-block: 2px;
+}
+.adm-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.adm-sub {
+  font-size: 14px;
+  margin: 26px 0 8px;
+}
+.adm-stamp {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+.adm-rates {
+  display: grid;
+  gap: 6px;
+  max-width: 520px;
+}
+.adm-rate {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px auto;
+  gap: 8px;
+  align-items: center;
+}
+.adm-rate input {
+  min-height: 32px;
+  padding-block: 2px;
+}
+.adm-rates .btn-row {
+  margin-top: 4px;
+}
+.form.row.adm-invite {
+  margin-top: 14px;
+  max-width: 860px;
+}
+.form.row.adm-invite .field {
+  flex: 1 1 150px;
+}
+.form.row.adm-invite .field:nth-child(2) {
+  flex: 0 1 100px;
+}
+.adm-invite .adm-check {
+  min-height: var(--control-height);
+}
+.adm-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.adm-item p + p {
+  margin-top: 2px;
+}
+.adm-item .btn {
+  margin: 8px 6px 0 0;
+}
+.adm-roles {
+  font-size: 13px;
+  margin-top: 2px;
+}
+.adm-roles summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  width: max-content;
+}
+.adm-roles[open] {
+  padding-bottom: 6px;
+}
+.adm-roles .adm-edit {
+  margin: 6px 0 4px;
+}
+.adm-history ul {
+  list-style: none;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.adm-set-edit .adm-history {
+  margin: 6px 0 0;
+}
+.adm-set-edit .adm-history summary {
+  padding: 2px 0;
+}
+textarea {
+  font: 15px/1.6 var(--sans);
+  color: var(--ink);
+  background: var(--raise);
+  border: 1px solid var(--rule-2);
+  border-radius: 0;
+  padding: 6px 11px;
+  width: 100%;
+  resize: vertical;
+}
+.adm-runs {
+  list-style: none;
+  border-top: 1px solid var(--rule-2);
+}
+.adm-run {
+  border-bottom: 1px solid var(--rule);
+}
+.adm-run-head {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.6fr) 110px minmax(90px, 0.7fr) 72px minmax(170px, 1fr);
+  gap: 6px 20px;
+  align-items: center;
+  padding: 10px 0;
+  font-size: 14px;
+}
+.adm-run-name {
+  display: grid;
+  justify-items: start;
+  gap: 1px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.adm-run-name b {
+  font-size: 15px;
+}
+.adm-run-name:hover b,
+.adm-run[data-open] .adm-run-name b {
+  text-decoration: underline;
+  text-decoration-color: var(--rule-2);
+  text-underline-offset: 4px;
+}
+.adm-run-act {
+  justify-self: end;
+  text-align: right;
+}
+.adm-run-act .quiet {
+  font-size: 13px;
+  margin-right: 8px;
+}
+.adm-run-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px clamp(24px, 3.4vw, 48px);
+  padding: 6px 0 22px;
+}
+.adm-run-body h4 {
+  font-size: 14px;
+  margin: 6px 0 10px;
+}
+.adm-run-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 24px;
+  font-size: 13.5px;
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+}
+.adm-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+.adm-params {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 10px 14px;
+  max-width: 640px;
+}
+.adm-params .btn-row,
+.adm-params .msg {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+}
+.adm-override {
+  margin-top: 12px;
+}
+.adm-override > select {
+  flex-basis: 170px;
+}
+.adm-override > input {
+  flex-basis: 90px;
+}
+.adm-notice {
+  max-width: none;
+  gap: 10px;
+}
+.adm-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  gap: 10px;
+}
+.adm-new {
+  margin-top: 18px;
+}
+.adm-new .adm-params {
+  max-width: 820px;
+}
+.ledger td.adm-target {
+  min-width: 140px;
+  max-width: 220px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.adm-detail {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  max-width: min(420px, 60vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stor-kpis {
+  margin-bottom: 18px;
+}
+.stor-key {
+  margin-bottom: 8px;
+}
+.stor-key .key {
+  width: 10px;
+  height: 10px;
+}
+.stor-list {
+  list-style: none;
+  border-top: 1px solid var(--rule-2);
+}
+.stor-row {
+  border-bottom: 1px solid var(--rule);
+}
+.stor-head {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.9fr) minmax(0, 2fr) 92px;
+  gap: 4px 20px;
+  align-items: center;
+  width: 100%;
+  padding: 11px 0;
+  font: inherit;
+  font-size: 14px;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.stor-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  min-width: 0;
+}
+.stor-name b {
+  font-weight: 600;
+}
+.stor-head:hover .stor-name b,
+.stor-row[data-open] .stor-name b {
+  text-decoration: underline;
+  text-decoration-color: var(--rule-2);
+  text-underline-offset: 4px;
+}
+.stor-track {
+  display: block;
+  height: 12px;
+  background: var(--paper-2);
+}
+.stor-fill {
+  display: flex;
+  gap: 1px;
+  height: 100%;
+  min-width: 2px;
+}
+.stor-fill i {
+  flex: 0 1 0;
+  min-width: 2px;
+}
+.stor-size {
+  text-align: right;
+}
+.stor-body {
+  padding: 2px 0 18px;
+  font-size: 14px;
+}
+.stor-body > .btn {
+  margin-top: 12px;
+}
+.stor-body .note {
+  margin-top: 14px;
+}
+.stor-kept {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin-top: 10px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+@media (max-width: 760px) {
+  .adm-tabs {
+    gap: 20px;
+  }
+  .adm-tabs a {
+    font-size: 16px;
+  }
+  .adm-set {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .adm-set-now {
+    text-align: right;
+  }
+  .adm-set-edit {
+    grid-column: 1 / -1;
+  }
+  .adm-run-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .adm-run-head > :nth-child(2n + 1):not(:first-child) {
+    justify-self: end;
+  }
+  .adm-run-act {
+    grid-column: 1 / -1;
+    justify-self: start;
+    text-align: left;
+  }
+  .adm-run-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .stor-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .stor-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
 /* ---------- 动作：墨与子 ----------
    出现像墨落在宣纸上晕开，离开像墨色淡去，不滑、不弹。
    只有棋子和印章有“落”的力道：落子、盖印各一下，不重复。

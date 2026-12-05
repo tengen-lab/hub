@@ -329,17 +329,77 @@ export interface AdminUser {
   created_at: string;
 }
 
+/** 管理状态里的训练线是整行（r.*），这里多列出管理页要改的几项。 */
+export type AdminRun = Run &
+  Pick<TrainingRunRow, "priority" | "config_overrides_json" | "latest_resume_round" | "config_patched_at"> & {
+    verification_pause_reason: string | null;
+    restore_blocked: number;
+    import_pending: number;
+  };
+
 export interface AdminState {
   settings: ServiceSettings;
   users: AdminUser[];
   invites: Invite[];
   gate: { opened_at: string | null; reason: string | null };
   blocked_evaluations: { id: number; title: string; milestone: number; rejection_reason: string }[];
-  runs: (Run & { verification_pause_reason: string | null; restore_blocked: number; import_pending:number })[];
+  runs: AdminRun[];
   nodes: (ClusterNode & { verification_reason: string | null; verification_review: string | null; self_check_failure: string | null })[];
   comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
   disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
     first_node: string; second_node: string }[];
+}
+
+/** GET /api/v1/admin/audit 的一条，新的在前。 */
+export interface AuditEntry {
+  id: number;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  actor_key_id: string | null;
+  actor_key_name: string | null;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  detail_json: string | null;
+  created_at: string;
+}
+
+/** 天元在公开天梯上下哪几档：current 为 null 表示没设过，天梯机按自己的 --evals 下。 */
+export interface LadderTiers {
+  game: string;
+  current: number[] | null;
+  history: { since: string; evals: number[]; created_by: string | null }[];
+}
+
+/** GET /api/v1/admin/storage */
+export interface StorageFile {
+  id: string;
+  round: number;
+  kind: string;
+  size_bytes: number;
+  stored_bytes: number | null;
+  created_at: string;
+  status: string;
+  can_delete: boolean;
+  protection: string | null;
+  breaks_resume: number;
+}
+export interface StorageRun {
+  id: string;
+  title: string;
+  status: string;
+  restore_blocked: number;
+  kinds: { kind: string; files: number; bytes: number }[];
+  files: StorageFile[];
+}
+export interface StorageOverview {
+  total_bytes: number;
+  total_files: number;
+  monthly_usd: number;
+  ladder_archives: { files: number; bytes: number };
+  runs: StorageRun[];
+  inventory: { checked_at: string | null; orphan_files: number; orphan_bytes: number };
+  orphans: { id: string; object_key: string; size_bytes: number; uploaded_at: string }[];
 }
 
 export interface ReplayItem {

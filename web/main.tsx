@@ -12,7 +12,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { type LibrarySearch, queryClient } from "./api";
 import { hasNewBuild, mayReload, reloadOnce } from "./build";
-import { connectLoader, gamesLoader, ladderLoader, overviewLoader, runLoader } from "./loaders";
+import { ADMIN_TABS, type AdminTab, adminLoader, connectLoader, gamesLoader, ladderLoader, overviewLoader, runLoader } from "./loaders";
 import { Home } from "./pages/home";
 import { NotFound, Shell } from "./shell";
 import { PagePending } from "./ui";
@@ -92,6 +92,9 @@ const routeTree = root.addChildren([
     getParentRoute: () => root,
     path: "/admin",
     component: lazyRouteComponent(() => import("./pages/admin"), "Admin"),
+    validateSearch: (s: Record<string, unknown>): { tab?: AdminTab } =>
+      ADMIN_TABS.includes(s.tab as AdminTab) ? { tab: s.tab as AdminTab } : {},
+    loader: ({ location }) => adminLoader((location.search as { tab?: AdminTab }).tab),
   }),
 ]);
 

@@ -9,7 +9,7 @@ import { cnText, hours, int, nodeHardware, ROLE } from "../format";
 import { useMe, useTitle } from "../hooks";
 import { toast } from "../store";
 import type { Me } from "../types";
-import { ActionButton, Ago, Command, Facts, Field, Form, Section, Status, Table } from "../ui";
+import { ActionButton, Ago, Command, Facts, Field, Form, PagePending, Section, Status, Table } from "../ui";
 
 const right = (text: string) => ({ text, right: true }) as const;
 
@@ -526,7 +526,7 @@ function Steps({ me, onDone }: { me: Me | null; onDone(): void }) {
 
 export function Connect() {
   useTitle("接入");
-  const { me } = useMe();
+  const { me, error } = useMe();
   const { user_code: code } = useSearch({ strict: false });
   const navigate = useNavigate();
   const onDone = () => {
@@ -539,7 +539,7 @@ export function Connect() {
         <h1>接入</h1>
       </div>
       {me === undefined ? (
-        <p className="quiet loading">正在确认登录状态…</p>
+        error ? <p className="quiet loading">登录状态读取失败：{error.message}</p> : <PagePending />
       ) : (
         <>
           {code && <DevicePanel me={me} code={code} onDone={onDone} />}

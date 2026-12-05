@@ -231,12 +231,15 @@ export function Form({
   name,
   className = "form",
   resetOnSuccess = false,
+  confirm: question,
   onSubmit,
   children,
 }: {
   name: string;
   className?: string;
   resetOnSuccess?: boolean;
+  /** 风险大的改动先弹窗确认：返回要问的话，返回空则直接提交。 */
+  confirm?(values: Record<string, string>): string | null | undefined | false;
   onSubmit(values: Record<string, string>): Promise<string | void>;
   children: (pending: boolean) => ReactNode;
 }) {
@@ -246,6 +249,8 @@ export function Form({
     ev.preventDefault();
     if (m.isPending) return;
     const values = Object.fromEntries([...new FormData(ev.currentTarget)].map(([k, v]) => [k, String(v)]));
+    const ask = question?.(values);
+    if (ask && !confirm(ask)) return;
     m.mutate(values, { onSuccess: () => resetOnSuccess && ref.current?.reset() });
   };
   return (

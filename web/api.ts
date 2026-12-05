@@ -1,7 +1,7 @@
 // 请求、错误文案与 TanStack Query 查询定义。
 import { infiniteQueryOptions, keepPreviousData, MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
 import { noteServerBuild } from "./build";
-import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail, RunGames, RunGamesPage, RunTiming, ZoomMetric } from "./types";
+import type { AdminState, AuditEntry, AuthMeta, LadderTiers, StorageOverview, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail, RunGames, RunGamesPage, RunTiming, ZoomMetric } from "./types";
 
 export const POLL_MS = 30_000;
 
@@ -31,6 +31,15 @@ const ERRORS: Record<string, string> = {
   storage_cleanup_in_progress: "文件正在清理",
   unauthorized: "请先登录",
   admin_required: "需要管理员权限",
+  target_rounds_already_reached: "目标轮数要大于已经训到的轮数",
+  learner_client_upgrade_required: "学习机器的客户端太旧，升级后才能热改这几项",
+  verification_gate_open: "自动停用总闸还开着，先在待办里恢复",
+  import_pending: "导入的文件还没传完，暂时不能恢复",
+  gate_not_open: "自动停用没有暂停",
+  evaluation_not_blocked: "这次评测已经不在等待批准",
+  evaluation_not_disputed: "这次评测已经不在争议中",
+  account_not_held: "这个账号没有被校验限制",
+  unknown_game: "没有这个棋种",
 };
 
 export class ApiError extends Error {
@@ -221,3 +230,43 @@ export const adminQuery = queryOptions({
   queryKey: ["admin"],
   queryFn: () => api<AdminState>("/api/v1/admin/state"),
 });
+
+/** 存储用量要扫全部文件，不轮询；打开存储页时缓存超过半分钟才重取。 */
+export const adminStorageQuery = queryOptions({
+  queryKey: ["admin-storage"],
+  queryFn: () => api<StorageOverview>("/api/v1/admin/storage"),
+});
+
+export const AUDIT_PAGE = 50;
+/** 操作记录从新到旧，每页 50 条，翻页把上一页最后一条的 id 传给 before。 */
+export const adminAuditQuery = infiniteQueryOptions({
+  queryKey: ["admin-audit"],
+  queryFn: ({ pageParam }) =>
+    api<{ entries: AuditEntry[] }>(`/api/v1/admin/audit?limit=${AUDIT_PAGE}${pageParam === null ? "" : `&before=${pageParam}`}`),
+  initialPageParam: null as number | null,
+  getNextPageParam: (last) => (last.entries.length === AUDIT_PAGE ? last.entries.at(-1)!.id : undefined),
+});
+
+/**
+ * 管理状态里没有机器的角色限制，只能从最近的操作记录里找每台机器最后一次设置。
+ * 早于最近 200 条的设置找不到。
+ */
+export const nodeRolesQuery = queryOptions({
+  queryKey: ["admin-audit", "node-roles"],
+  queryFn: async () => {
+    const { entries } = await api<{ entries: AuditEntry[] }>("/api/v1/admin/audit?limit=200");
+    const roles = new Map<string, { roles: string[] | null; at: string }>();
+    for (const e of entries) {
+      if (e.action !== "admin.node.roles" || !e.target_id || roles.has(e.target_id)) continue;
+      const detail = JSON.parse(e.detail_json ?? "{}") as { roles?: string[] | null };
+      roles.set(e.target_id, { roles: detail.roles ?? null, at: e.created_at });
+    }
+    return roles;
+  },
+});
+
+export const ladderTiersQuery = (game: string) =>
+  queryOptions({
+    queryKey: ["admin-tiers", game],
+    queryFn: () => api<LadderTiers>(`/api/v1/admin/ladder/${encodeURIComponent(game)}/tiers`),
+  });

@@ -1,13 +1,20 @@
 // 路由的数据预取：鼠标停在链接上就开始取，点下去时多半已经到了。
 // 数据仍只放在 TanStack Query 里；这里只负责提前取，页面照旧用 useQuery 读。
 import type { QueryExecuteOptions, QueryKey } from "@tanstack/react-query";
+import { GAME_CATALOG } from "../src/games";
 import {
+  adminAuditQuery,
+  adminQuery,
+  adminStorageQuery,
   authMetaQuery,
   ladderQuery,
   type LibrarySearch,
   libraryFilter,
   libraryGames,
   libraryQuery,
+  ladderTiersQuery,
+  meQuery,
+  nodeRolesQuery,
   overviewQuery,
   PUBLIC_LADDER_GAME,
   queryClient,
@@ -75,7 +82,31 @@ export async function gamesLoader(search: LibrarySearch) {
   if (games.length) await warm(libraryQuery(libraryFilter(search, games)));
 }
 
-/** 登录方式先到，表单不会在出现之后再长出“使用第三方登录”一段。登录状态由页眉取。 */
+/** 登录方式和登录状态先到：表单不会在出现之后再长出“使用第三方登录”一段，也不会先闪一下“正在确认登录状态”。 */
 export async function connectLoader() {
-  await warm(authMetaQuery);
+  await Promise.all([warm(authMetaQuery), warm(meQuery)]);
+}
+
+/** 管理页的标签；待办是默认标签，不写进网址。 */
+export const ADMIN_TABS = ["people", "runs", "site", "ladder", "storage", "audit"] as const;
+export type AdminTab = (typeof ADMIN_TABS)[number];
+
+/** 各标签要的数据，规则同 warm()：缓存里有就不挡路。 */
+function adminTabData(tab: AdminTab | undefined): unknown {
+  if (tab === "storage") return warm(adminStorageQuery);
+  if (tab === "ladder") return Promise.all(GAME_CATALOG.map((g) => warm(ladderTiersQuery(g.game_id))));
+  if (tab === "audit") {
+    const cached = queryClient.getQueryData(adminAuditQuery.queryKey);
+    const pending = queryClient.infiniteQuery(adminAuditQuery).catch(() => null);
+    return cached === undefined && booted ? pending : cached;
+  }
+  if (tab === "people") void get(nodeRolesQuery);
+  return warm(adminQuery);
+}
+
+/** 先确认是管理员，再取当前标签的数据。打开网站的第一屏不等，只把请求发出去。 */
+export async function adminLoader(tab: AdminTab | undefined) {
+  const data = (me: { user: { role: string } } | null | undefined) => (me?.user.role === "admin" ? adminTabData(tab) : undefined);
+  if (!booted) return void get(meQuery).then(data);
+  await data(await warm(meQuery));
 }
