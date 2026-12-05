@@ -1,5 +1,6 @@
 // 公开天梯：可信评测机通过租约领单并上传对局，页面读取汇总战绩、热表棋谱与 R2 不可变按月归档。
 import type { Identity } from "./auth";
+import { auditStatement } from "./audit";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
 import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
@@ -150,7 +151,58 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
 /** 天梯上的一代最多占这么久。某一档一直没人下，或分数已在榜首、榜尾、误差缩不下去时，到时也换下一代。 */
 const LADDER_HOLD_MS = 12 * 3600_000;
 
-type RatingPool = { players: Pick<LadderPlayer, "id" | "run_id" | "milestone">[]; pairs: Pick<LadderPair, "first" | "second" | "wins" | "draws" | "losses">[] };
+/**
+ * 天元每一代在公开天梯上下哪几档（每步评估次数），存在 ladder_tiers 表里，由管理接口追加。一代进榜时按当时生效的那一行定下，
+ * 之后不变：改档位只影响之后进榜的代；早于第一行进榜的代沿用它已有的档位。天梯机照 hub 给每一代的档位下，
+ * 不在其中的档不派对局、不算进定级。
+ */
+type TierRule = { since: string; evals: number[] };
+
+async function readTierRules(db: D1Database, game: string): Promise<TierRule[]> {
+  const { results } = await db.prepare("SELECT since, evals_json FROM ladder_tiers WHERE game=?1 ORDER BY since").bind(game)
+    .all<{ since: string; evals_json: string }>();
+  return results.map((r) => ({ since: r.since, evals: JSON.parse(r.evals_json) as number[] }));
+}
+
+function tiersAt(rules: TierRule[], at: number): number[] | null {
+  let hit: TierRule | null = null;
+  for (const r of rules) if (Date.parse(r.since) <= at) hit = r;
+  return hit ? [...hit.evals] : null;
+}
+
+const MAX_TIERS = 8;
+const MAX_TIER_EVALS = 100_000;
+
+export async function getLadderTiers(env: Env, game: string) {
+  const { results } = await env.DB.prepare("SELECT since, evals_json, created_by FROM ladder_tiers WHERE game=?1 ORDER BY since").bind(game)
+    .all<{ since: string; evals_json: string; created_by: string | null }>();
+  const history = results.map((r) => ({ since: r.since, evals: JSON.parse(r.evals_json) as number[], created_by: r.created_by }));
+  return { game, current: history.at(-1)?.evals ?? null, history };
+}
+
+/** 设置之后进榜的代下哪几档。已进榜的代不受影响。 */
+export async function setLadderTiers(env: Env, admin: Identity, game: string, body: unknown, now = Date.now()) {
+  const evals = (body as { evals?: unknown } | null)?.evals;
+  if (!Array.isArray(evals) || evals.length < 1 || evals.length > MAX_TIERS ||
+    !evals.every((e) => Number.isSafeInteger(e) && (e as number) >= 1 && (e as number) <= MAX_TIER_EVALS) || new Set(evals).size !== evals.length) {
+    return Response.json({ error: `evals must be 1–${MAX_TIERS} distinct integers between 1 and ${MAX_TIER_EVALS}` }, { status: 400 });
+  }
+  const sorted = [...(evals as number[])].sort((a, b) => a - b);
+  const since = new Date(now).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO ladder_tiers (game, since, evals_json, created_by) VALUES (?1, ?2, ?3, ?4)").bind(game, since, JSON.stringify(sorted), admin.id),
+    auditStatement(env.DB, admin, "admin.ladder.tiers", "ladder", game, { evals: sorted, since }),
+  ]);
+  return Response.json(await getLadderTiers(env, game));
+}
+
+/** `evals 129` 这种计算量里的评估次数；其他写法返回 null。 */
+export function limitEvals(limit: string): number | null {
+  const m = /^evals (\d+)$/.exec(limit);
+  return m ? Number(m[1]) : null;
+}
+
+type RatingPool = { players: Pick<LadderPlayer, "id" | "run_id" | "milestone" | "search_limit">[]; pairs: Pick<LadderPair, "first" | "second" | "wins" | "draws" | "losses">[] };
 
 type LadderCheckpointRow = { run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string };
 
@@ -183,11 +235,24 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
   const held = new Map((onLadder.results as (LadderCheckpointRow & { entered_at: string })[]).map((h) => [h.run_id, h]));
   let errors: ReturnType<typeof ladderErrors> | undefined;
   let games: Map<string, number> | undefined;
-  const offers: LadderCheckpointRow[] = [];
+  const offers: (LadderCheckpointRow & { evals?: number[] })[] = [];
+  // 已进榜的代按进榜时定下的档位；早于 LADDER_TIERS 的代沿用它已有的档位；还没进榜的代按现在的设置。
+  const rules = await readTierRules(db, game);
+  const generationEvals = async (row: LadderCheckpointRow, enteredAt: string | null) => {
+    const fixed = tiersAt(rules, enteredAt === null ? now : Date.parse(enteredAt));
+    if (fixed || enteredAt === null) return fixed;
+    pool ??= await readRatingPool(db, game);
+    const own = pool.players.filter((p) => p.run_id === row.run_id && p.milestone === row.milestone).map((p) => limitEvals(p.search_limit));
+    return own.length && own.every((e) => e !== null) ? [...new Set(own as number[])].sort((a, b) => a - b) : null;
+  };
+  const offer = async (row: LadderCheckpointRow, enteredAt: string | null) => {
+    const evals = await generationEvals(row, enteredAt);
+    offers.push(evals ? { ...row, evals } : row);
+  };
   for (const latest of newest.results as LadderCheckpointRow[]) {
     const h = held.get(latest.run_id);
     if (!h || h.milestone >= latest.milestone || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) {
-      offers.push(latest);
+      await offer(latest, h && h.milestone === latest.milestone ? h.entered_at : null);
       continue;
     }
     pool ??= await readRatingPool(db, game);
@@ -196,12 +261,16 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
       // 天元权重之间的对局不算分，也不算进定级要的盘数。
       for (const p of ratedPairs(pool.players, pool.pairs)) for (const id of [p.first, p.second]) games.set(id, (games.get(id) ?? 0) + p.wins + p.draws + p.losses);
     }
-    const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone);
-    const counted = tiers.length > 0 && tiers.every((p) => (games!.get(p.id) ?? 0) >= LADDER_MIN_GAMES);
+    // 进榜后才定下档位的代只看这些档；它们都得有人下过、都定级了才换代。
+    const fixed = tiersAt(rules, Date.parse(h.entered_at));
+    const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone &&
+      (!fixed || fixed.includes(limitEvals(p.search_limit) ?? -1)));
+    const counted = tiers.length > 0 && tiers.length >= (fixed?.length ?? 0) && tiers.every((p) => (games!.get(p.id) ?? 0) >= LADDER_MIN_GAMES);
     errors ??= counted ? ladderErrors(pool.players, pool.pairs) : undefined;
     const rated = counted && tiers.every((p) => preciseEnough(errors!.get(p.id)));
-    const { entered_at: _entered, ...row } = h;
-    offers.push(rated ? latest : row);
+    const { entered_at: enteredAt, ...row } = h;
+    if (rated) await offer(latest, null);
+    else await offer(row, enteredAt);
   }
   return {
     archived: (archived.results as { id: string }[]).map((r) => r.id),
@@ -213,7 +282,7 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
 
 async function readRatingPool(db: D1Database, game: string): Promise<RatingPool> {
   const [players, pairs] = await db.batch([
-    db.prepare(`SELECT id, run_id, milestone FROM ladder_players
+    db.prepare(`SELECT id, run_id, milestone, search_limit FROM ladder_players
       WHERE game=?1 AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM training_runs WHERE status='archived'))`).bind(game),
     db.prepare("SELECT first, second, wins, draws, losses FROM ladder_pairs WHERE game=?1").bind(game),
   ]);
@@ -535,12 +604,16 @@ export async function leaseLadderPairs(
   if (evaluating) return Response.json({ game, leases: [], checkpoints: ckpts.checkpoints, archived: ckpts.archived });
   // 只有当前可下载的最新已完成里程碑权重允许参赛，保证派发的神经网络租约一定有对应下载链接。
   const activeCkptKeys = new Set(ckpts.checkpoints.map((c) => `${c.run_id}:${c.milestone}`));
+  // 每一代只派 hub 给它定下的档位；旧天梯机按自己参数登记的其他档不下棋。
+  const ckptEvals = new Map(ckpts.checkpoints.map((c) => [`${c.run_id}:${c.milestone}`, c.evals ?? null]));
   const eligibleIds = new Set(
     allPlayers
       .filter((p) => {
         if (p.run_id === null) return engineAllow === null || engineAllow.has(p.engine);
         if (!allow_networks) return false;
         if (p.milestone == null || !activeCkptKeys.has(`${p.run_id}:${p.milestone}`)) return false;
+        const fixed = ckptEvals.get(`${p.run_id}:${p.milestone}`);
+        if (fixed && !fixed.includes(limitEvals(p.search_limit) ?? -1)) return false;
         return evalAllow === null || evalAllow.has(p.search_limit);
       })
       .map((p) => p.id),

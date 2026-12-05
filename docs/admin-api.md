@@ -49,6 +49,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 解除普通账号校验限制 | `POST /api/v1/admin/users/:id/verification/release` | 空对象。清零账号与名下所有节点的证据，适用于触发节点已删除的情况 |
 | 建邀请码 | `POST /api/v1/admin/invites` | `note`、`max_uses`（默认 5）、`grants_learn`（默认否）、`code`（不填则自动生成） |
 | 隔离、解除隔离节点 | `POST /api/v1/admin/nodes/:id/quarantine` | `quarantined`：`true` 或 `false` |
+| 看、改天元在公开天梯上的档位 | `GET`、`PUT /api/v1/admin/ladder/:game/tiers` | `PUT` 传 `evals`：1 到 8 个不重复的每步评估次数（1..100000），例如 `{"evals":[129,1025]}`。这是该棋种的默认值，之后进榜的每一代都按它下；已经在榜上的那一代不受影响。只追加不改旧值，`history` 列出每次设置及生效时间，写入操作记录。没设过时天梯机按自己的 `--evals` 下 |
 | 触发天梯棋谱归档 | `POST /api/v1/admin/ladder/archive` | `game`、`max_games`（默认 500，范围 1..500）、`retention_days`（默认 14，范围 1..3650）均可选。把尚未归档的 `ladder_games` 按月写入 R2 不可变 `.jsonl.gz` 分片，刷新各配对精选保留局，清理超过保留期的非精选明细，并记录操作审计 |
 
 `self_check_failure` 显示最近一次设备自查或校验方对照失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
@@ -92,7 +93,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `reuse` | 4 | 每个通过校验的新根局面可学几条，正整数 |
 | `milestone_interval` | `1048576 / samples_per_round`，四舍五入，至少 1 轮 | 每隔多少轮保存一份里程碑权重并安排评测。每轮学 65,536 个局面时，默认每 16 轮一次 |
 | `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
-| `config_overrides` | `{}` | 原样传给 engine 的配置覆盖 |
+| `config_overrides` | `{}` | 原样传给 engine 的配置覆盖。`eval_mcts_evals` 是里程碑评测（含复核）时天元每步的评估次数，不设时用 engine 天梯文件里的值（象棋 64）；评测和复核各自读任务里的覆盖项，改它要等手上的评测都复核完，以免一次评测按旧值下、按新值复核 |
 
 常规训练线建好就是 `active`，有节点在线会立刻开始派任务。
 

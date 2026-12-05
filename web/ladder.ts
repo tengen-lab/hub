@@ -211,19 +211,65 @@ export interface CheckpointHistory {
   gap: Ladder["gap"];
 }
 
+/**
+ * 一条线历代权重的内部分数。评测换过每步评估次数时，每档各自一张榜（不同档的对局不能互相比），
+ * 新一档最早几次评测的对手是上一档评测过的权重，同一轮的权重在两档里都有分：按这些共同的轮次把新一段平移接到旧一段后面。
+ * 接不上（没有共同的轮次）时只画最新一档。
+ */
 export function checkpointHistory(run: RatedRun, pools: LadderPool[], getLadder: (pool: LadderPool) => Ladder = buildLadder): CheckpointHistory | null {
   let best: CheckpointHistory | null = null;
   for (const pool of pools) {
-    const latest = pool.matches.findLast(m => m.run.id === run.id && m.match.kind === "internal");
-    if (!latest) continue;
-    const pointsFrom = (board: Ladder) => board.entries.filter((e): e is NetEntry =>
-      e.kind === "net" && e.run.id === run.id && e.budget === latest.match.our_budget);
-    const focus = netId(run, latest.milestone, latest.match.our_budget);
-    let board = getLadder(pool);
-    if (!pointsFrom(board).some(e => e.id === focus)) board = buildLadder(pool, focus);
-    const points = pointsFrom(board);
+    const own = pool.matches.filter(m => m.run.id === run.id && m.match.kind === "internal");
+    if (!own.length) continue;
+    // 每档最后一次评测，按出现先后排
+    const lastOf = new Map<number | null, (typeof own)[number]>();
+    for (const m of own) {
+      lastOf.delete(m.match.our_budget);
+      lastOf.set(m.match.our_budget, m);
+    }
+    const segments = [...lastOf.values()].sort((a, b) => a.milestone - b.milestone).map((latest) => {
+      const pointsFrom = (board: Ladder) => board.entries.filter((e): e is NetEntry =>
+        e.kind === "net" && e.run.id === run.id && e.budget === latest.match.our_budget);
+      const focus = netId(run, latest.milestone, latest.match.our_budget);
+      let board = getLadder(pool);
+      if (!pointsFrom(board).some(e => e.id === focus)) board = buildLadder(pool, focus);
+      return { points: pointsFrom(board).sort((a, b) => a.milestone - b.milestone), board };
+    });
+    let points = segments[0].points;
+    const owner = new Map(points.map(p => [p.id, segments[0].board]));
+    // 跨段的分差经过接缝那一轮：两段各自的误差合起来
+    const bridges: { from: NetEntry; to: NetEntry }[] = [];
+    for (const seg of segments.slice(1)) {
+      const byMilestone = new Map(points.map(p => [p.milestone, p]));
+      const shared = seg.points.filter(p => byMilestone.has(p.milestone));
+      if (!shared.length) {
+        points = seg.points;
+        owner.clear();
+        bridges.length = 0;
+        for (const p of points) owner.set(p.id, seg.board);
+        continue;
+      }
+      const shift = shared.reduce((s, p) => s + byMilestone.get(p.milestone)!.elo - p.elo, 0) / shared.length;
+      const last = Math.max(...points.map(p => p.milestone));
+      const bridge = shared.reduce((a, b) => (b.milestone > a.milestone ? b : a));
+      bridges.push({ from: byMilestone.get(bridge.milestone)!, to: { ...bridge, elo: bridge.elo + shift } });
+      const added = seg.points.filter(p => p.milestone > last).map(p => ({ ...p, elo: p.elo + shift }));
+      for (const p of [...added, bridge]) owner.set(p.id, seg.board);
+      points = [...points, ...added];
+    }
+    const segmentOf = (id: string) => owner.get(id);
+    const gap = (a: string, b: string): number => {
+      const sa = segmentOf(a), sb = segmentOf(b);
+      if (!sa || !sb) return 0;
+      if (sa === sb) return sa.gap(a, b);
+      // a 在前一段、b 在后一段：a → 接缝（旧档）+ 接缝（新档）→ b，两段的对局互相独立
+      const [early, late] = points.findIndex(p => p.id === a) < points.findIndex(p => p.id === b) ? [a, b] : [b, a];
+      const link = bridges.find(l => segmentOf(l.to.id) === segmentOf(late)) ?? bridges.at(-1)!;
+      const before = gap(early, link.from.id), after = segmentOf(late)!.gap(link.to.id, late);
+      return Math.sqrt(before ** 2 + after ** 2);
+    };
     if (points.length >= 2 && points.length > (best?.points.length ?? 0)) {
-      best = { rule: pool.rule, points: points.sort((a, b) => a.milestone - b.milestone), gap: board.gap };
+      best = { rule: pool.rule, points, gap };
     }
   }
   return best;

@@ -174,16 +174,25 @@ export interface OutsidePoint {
 /**
  * 训练页的天梯分图上叠加的公开天梯分数：这条线定级了的各代，只取和内部评测同样计算量（evals budget）的那档。
  * 两种分数的零点不同，把最早一代平移到内部分数上（那一代内部没有分数时用最近的一代），之后两条线拉开多少，
- * 就是内部分数（只和自己的旧版本比）比对外部引擎的实际进步多涨了多少。
+ * 就是内部分数（只和自己的旧版本比）比对外部引擎的实际进步多涨了多少。内部评测换过计算量时，每档的公开分数各取对应的那几代、各自平移。
  */
-export function outsidePoints(board: PublicBoard | null, runId: string, budget: number | null, inside: { milestone: number; elo: number }[]): OutsidePoint[] {
-  if (!board || budget === null || !inside.length) return [];
-  const rated = [...board.players.values()]
-    .filter((p) => p.run_id === runId && p.milestone !== null && p.search_limit === `evals ${budget}` && !p.provisional)
-    .sort((a, b) => a.milestone! - b.milestone!);
-  if (!rated.length) return [];
-  const first = rated[0].milestone!;
-  const near = inside.reduce((a, b) => (Math.abs(b.milestone - first) < Math.abs(a.milestone - first) ? b : a));
-  const shift = near.elo - rated[0].elo;
-  return rated.map((p) => ({ milestone: p.milestone!, elo: p.elo + shift, pm: p.pm }));
+export function outsidePoints(board: PublicBoard | null, runId: string, inside: { milestone: number; elo: number; budget: number | null }[]): OutsidePoint[] {
+  if (!board || !inside.length) return [];
+  const out: OutsidePoint[] = [];
+  const budgets = [...new Set(inside.map((p) => p.budget))].filter((b): b is number => b !== null);
+  for (const budget of budgets) {
+    const own = inside.filter((p) => p.budget === budget);
+    const from = Math.min(...own.map((p) => p.milestone));
+    const later = budgets.filter((b) => b !== budget).map((b) => Math.min(...inside.filter((p) => p.budget === b).map((p) => p.milestone))).filter((m) => m > from);
+    const until = later.length ? Math.min(...later) : Infinity;
+    const rated = [...board.players.values()]
+      .filter((p) => p.run_id === runId && p.milestone !== null && p.search_limit === `evals ${budget}` && !p.provisional)
+      .sort((a, b) => a.milestone! - b.milestone!);
+    if (!rated.length) continue;
+    const first = rated[0].milestone!;
+    const near = (first >= from && first < until ? own : inside).reduce((a, b) => (Math.abs(b.milestone - first) < Math.abs(a.milestone - first) ? b : a));
+    const shift = near.elo - rated[0].elo;
+    out.push(...rated.map((p) => ({ milestone: p.milestone!, elo: p.elo + shift, pm: p.pm })));
+  }
+  return out.sort((a, b) => a.milestone - b.milestone);
 }

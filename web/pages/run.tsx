@@ -381,8 +381,7 @@ export type RunTab = (typeof TABS)[number][0];
 function useOutside(d: RunDetail, history: CheckpointHistory | null) {
   const { data } = useQuery({ ...ladderQuery(d.run.game), staleTime: 60_000 });
   return useMemo(() => {
-    const budget = history?.points[0]?.budget ?? null;
-    return outsidePoints(data ? buildPublicBoard(data) : null, d.run.id, budget, history?.points ?? []);
+    return outsidePoints(data ? buildPublicBoard(data) : null, d.run.id, history?.points ?? []);
   }, [data, d.run.id, history]);
 }
 

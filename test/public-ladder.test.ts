@@ -188,6 +188,80 @@ it("keeps offering the generation on the ladder until every search budget of it 
   expect(lease.leases.every((l: any) => [l.first, l.second].some((id: string) => id.startsWith("live:r48@")))).toBe(true);
 });
 
+it("plays each generation at the search budgets in force when it entered the ladder", async () => {
+  const { ctx, admin, key } = await setup();
+  const db = ctx.env.DB;
+  const now = new Date().toISOString();
+  const earlier = new Date(Date.now() - 3600_000).toISOString();
+  await db.batch([
+    db.prepare("DROP TRIGGER grant_active_upload"),
+    db.prepare("INSERT INTO training_runs (id, title, game, arm, seed, status, created_at, updated_at) VALUES ('live','Live','xiangqi','XQ_b6c512',17,'active',?1,?1)").bind(now),
+    ...[32, 48, 64].map((m) => db.prepare(
+      `INSERT INTO uploads (id, run_id, lease_id, user_id, kind, round, size_bytes, sha256, status, created_at, grant_times, last_grant_at)
+       VALUES (?1, 'live', ?1, 'u', 'actor_model', ?2, 1, 'f', 'committed', ?3, '[]', ?3)`).bind(`live/${m}`, m, now)),
+    ...[32, 48].map((m) => db.prepare(
+      "INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at) VALUES ('live',?1,'completed',?2,?3,?4,?4)")
+      .bind(m, `live/${m}`, `sha${m}`, now)),
+    ...["a", "b", "c"].map((e) => db.prepare(
+      `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+       VALUES (?1, 'xiangqi', ?2, ?2, '1', 'nodes 10', NULL, NULL, '{}', ?3)`).bind(`${e}@n10`, e, earlier)),
+    ...[["a@n10", "b@n10"], ["b@n10", "c@n10"], ["a@n10", "c@n10"]].map(([x, y]) => db.prepare(
+      "INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', ?1, ?2, 1000, 0, 1000, 1, 1)").bind(x, y)),
+  ]);
+  const offered = async () =>
+    (await (await ctx.request("/api/v1/ladder-runner/checkpoints/xiangqi", { key })).json<any>()).checkpoints.map((c: any) => [c.milestone, c.evals ?? null]);
+  const enter = (m: number, evals: number[], at: string) => db.batch(evals.map((e) => db.prepare(
+    `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+     VALUES (?1, 'xiangqi', 'live', 'Live', ?2, ?3, 'live', ?2, '{}', ?4)`).bind(`live:r${m}@e${e}`, m, `evals ${e}`, at)));
+  const play = (id: string, games: number) => db.batch(["a@n10", "b@n10"].map((opp) => db.prepare(
+    "INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', ?1, ?2, ?3, 0, ?3, 1, 1)")
+    .bind(id, opp, games / 4)));
+  const setTiers = (body: unknown, auth: { cookie?: string; key?: string } = { cookie: admin.cookie }) =>
+    ctx.request("/api/v1/admin/ladder/xiangqi/tiers", { ...auth, method: "PUT", body });
+
+  // Nothing set: a new generation gets no budgets (the machine uses its own), one on the ladder keeps the ones it has.
+  expect(await offered()).toEqual([[48, null]]);
+  await enter(32, [64, 800], earlier);
+  expect(await offered()).toEqual([[32, [64, 800]]]);
+
+  // Setting 129 and 1025 leaves the generation on the ladder alone.
+  expect((await setTiers({ evals: [0] })).status).toBe(400);
+  expect((await setTiers({ evals: [129, 129] })).status).toBe(400);
+  expect((await setTiers({ evals: [129, 1025] }, { key })).status).toBe(403);
+  const set = await (await setTiers({ evals: [1025, 129] })).json<any>();
+  expect(set.current).toEqual([129, 1025]);
+  expect(set.history.map((h: any) => h.evals)).toEqual([[129, 1025]]);
+  expect(await offered()).toEqual([[32, [64, 800]]]);
+  const audit = await db.prepare("SELECT detail_json FROM audit_log WHERE action='admin.ladder.tiers'").first<{ detail_json: string }>();
+  expect(JSON.parse(audit!.detail_json).evals).toEqual([129, 1025]);
+
+  // Once it is rated the next generation enters with the new budgets.
+  await play("live:r32@e64", 400);
+  await play("live:r32@e800", 400);
+  expect(await offered()).toEqual([[48, [129, 1025]]]);
+
+  // A machine still on its old flags registers 64 and 800 for it: those tiers get no games and do not count towards rating.
+  const entered = new Date().toISOString();
+  await enter(48, [64, 800], entered);
+  await enter(48, [129, 1025], entered);
+  await db.batch([
+    db.prepare("INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at) VALUES ('live',64,'completed','live/64','sha64',?1,?1)").bind(now),
+  ]);
+  await play("live:r48@e64", 400);
+  await play("live:r48@e800", 400);
+  expect(await offered()).toEqual([[48, [129, 1025]]]);
+  const lease = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "gpu", count: 8, max_openings: 4, available_engines: ["a", "b", "c"], allow_networks: true, evals: [64, 129, 800, 1025] },
+  })).json<any>();
+  const ours = lease.leases.flatMap((l: any) => [l.first, l.second]).filter((id: string) => id.startsWith("live:"));
+  expect(ours.length).toBeGreaterThan(0);
+  expect(ours.every((id: string) => /@e(129|1025)$/.test(id))).toBe(true);
+  await play("live:r48@e129", 400);
+  await play("live:r48@e1025", 400);
+  expect(await offered()).toEqual([[64, [129, 1025]]]);
+});
+
 it("stops dispatching pairs whose outcome is no longer in doubt once they have met", async () => {
   const { ctx, key } = await setup();
   const db = ctx.env.DB;

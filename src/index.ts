@@ -37,7 +37,7 @@ import {
 import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
-import { activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
+import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -521,6 +521,17 @@ app.post("/api/v1/admin/ladder/archive", async (c) => {
     skipped_locked: summary.skipped_locked,
   });
   return c.json({ ok: true, ...summary });
+});
+
+app.get("/api/v1/admin/ladder/:game/tiers", async (c) => {
+  const game = c.req.param("game");
+  if (!GAME_CATALOG.some((g) => g.game_id === game)) return c.json({ error: "unknown_game" }, 400);
+  return c.json(await getLadderTiers(c.env, game));
+});
+app.put("/api/v1/admin/ladder/:game/tiers", async (c) => {
+  const game = c.req.param("game");
+  if (!GAME_CATALOG.some((g) => g.game_id === game)) return c.json({ error: "unknown_game" }, 400);
+  return setLadderTiers(c.env, c.get("identity"), game, await readJson(c.req.raw));
 });
 
 app.get("/api/v1/admin/state", async (c) => c.json(await getAdminState(c.env)));

@@ -23,6 +23,30 @@ it("measures the error of a difference between two generations, not of each one"
   expect(gap(last.id, last.id)).toBe(0);
 });
 
+it("joins the internal history across a change of search budget at the generations rated under both", () => {
+  const at = (budget: number) => (opponent: number, games: number, score: number): EvalMatch => ({
+    ...match(opponent, games, score), our_budget: budget, anchor_budget: budget,
+  });
+  const m64 = at(64), m129 = at(129);
+  const switched = { id: "s", game: "xiangqi", title: "S", status: "active", ratings: [
+    { milestone: 32, status: "completed", completed_at: null, matches: [m64(16, 400, 0.6)] },
+    { milestone: 48, status: "completed", completed_at: null, matches: [m64(32, 400, 0.6), m64(16, 400, 0.7)] },
+    // 换成 129 后第一次评测：对手是 64 档评过的第 48、32 轮
+    { milestone: 64, status: "completed", completed_at: null, matches: [m129(48, 400, 0.6), m129(32, 400, 0.7)] },
+    { milestone: 80, status: "completed", completed_at: null, matches: [m129(64, 400, 0.6), m129(48, 400, 0.7)] },
+  ] } as unknown as RatedRun;
+  const { points, gap } = checkpointHistory(switched, ladderPools([switched]), buildLadder)!;
+  expect(points.map((p) => [p.milestone, p.budget])).toEqual([[16, 64], [32, 64], [48, 64], [64, 129], [80, 129]]);
+  const by = new Map(points.map((p) => [p.milestone, p]));
+  // 新一段按共同的第 32、48 轮平移，接上之后仍是一路上涨
+  for (let i = 1; i < points.length; i++) expect(points[i].elo).toBeGreaterThan(points[i - 1].elo);
+  expect(by.get(64)!.elo - by.get(48)!.elo).toBeGreaterThan(30);
+  expect(by.get(64)!.elo - by.get(48)!.elo).toBeLessThan(120);
+  // 跨段的误差不小于段内的
+  expect(gap(by.get(80)!.id, by.get(16)!.id)).toBeGreaterThan(gap(by.get(80)!.id, by.get(64)!.id));
+  expect(gap(by.get(16)!.id, by.get(80)!.id)).toBeCloseTo(gap(by.get(80)!.id, by.get(16)!.id));
+});
+
 it("turns a difference into how sure it is", () => {
   expect(normal(0)).toBeCloseTo(0.5, 6);
   expect(normal(1.6449)).toBeCloseTo(0.95, 4);

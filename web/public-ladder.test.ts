@@ -109,13 +109,30 @@ describe("public ladder", () => {
     // A generation still being rated stays off the chart.
     const fresh = tier(64, "evals 64");
     board.players.set(fresh.id, { ...board.players.get("net16@evals 64")!, ...fresh, provisional: true });
-    const inside = [{ milestone: 16, elo: 1000 }, { milestone: 32, elo: 1300 }, { milestone: 48, elo: 1600 }];
-    const points = outsidePoints(board, "run_a", 64, inside);
+    const inside = [{ milestone: 16, elo: 1000, budget: 64 }, { milestone: 32, elo: 1300, budget: 64 }, { milestone: 48, elo: 1600, budget: 64 }];
+    const points = outsidePoints(board, "run_a", inside);
     expect(points.map((x) => x.milestone)).toEqual([16, 48]);
     expect(points[0].elo).toBeCloseTo(1000, 6);
     expect(points[1].elo - points[0].elo).toBeCloseTo(board.players.get("net48@evals 64")!.elo - board.players.get("net16@evals 64")!.elo, 6);
-    expect(outsidePoints(board, "run_a", 800, inside).map((x) => x.milestone)).toEqual([48]);
-    expect(outsidePoints(board, "run_b", 64, inside)).toEqual([]);
-    expect(outsidePoints(null, "run_a", 64, inside)).toEqual([]);
+    expect(outsidePoints(board, "run_a", inside.map((p) => ({ ...p, budget: 800 }))).map((x) => x.milestone)).toEqual([48]);
+    expect(outsidePoints(board, "run_b", inside)).toEqual([]);
+    expect(outsidePoints(null, "run_a", inside)).toEqual([]);
+  });
+
+  it("aligns each search budget's generations separately once the internal evaluation changes budget", () => {
+    const tier = (m: number, limit: string) => player(`net${m}@${limit}`, { engine: "run_a", name: "A", run_id: "run_a", milestone: m, search_limit: limit });
+    const engines: [LadderPlayer, number][] = [[player("a@n1"), 0], [player("b@n1"), 300], [player("c@n1"), 600]];
+    const board = buildPublicBoard(ladder([...engines, [tier(16, "evals 64"), 100], [tier(48, "evals 64"), 250],
+      [tier(80, "evals 129"), 400], [tier(96, "evals 129"), 450]], 400))!;
+    const inside = [
+      { milestone: 16, elo: 1000, budget: 64 }, { milestone: 48, elo: 1600, budget: 64 },
+      { milestone: 80, elo: 2000, budget: 129 }, { milestone: 96, elo: 2100, budget: 129 },
+    ];
+    const points = outsidePoints(board, "run_a", inside);
+    expect(points.map((x) => x.milestone)).toEqual([16, 48, 80, 96]);
+    expect(points[0].elo).toBeCloseTo(1000, 6);
+    // 129 那一段从它自己最早的一代对齐，不接在 64 那一段的公开分数后面
+    expect(points[2].elo).toBeCloseTo(2000, 6);
+    expect(points[3].elo - points[2].elo).toBeCloseTo(board.players.get("net96@evals 129")!.elo - board.players.get("net80@evals 129")!.elo, 6);
   });
 });
