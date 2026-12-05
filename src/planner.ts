@@ -8,6 +8,8 @@ export const MIN_LEARNER_VRAM_MB = 14 * 1024;
 const DEFAULT_LEARNER_SEC = 90;
 const DEFAULT_ACTOR_RPS = 90;
 
+export type SpeedEvidence = "measured" | "gpu_class" | "model_relative" | "cold_prior" | "none";
+
 export interface ClusterNode {
   id: string;
   gpu_name: string | null;
@@ -15,9 +17,13 @@ export interface ClusterNode {
   roles: WorkerRole[];
   can_learn: boolean;
   can_evaluate: boolean;
+  /** Exact eligibility for the specific evaluation currently being scheduled, if known. */
+  can_evaluate_current?: boolean;
   can_play_external: boolean;
   internal_eval: boolean;
   eval_opponent_pairs: boolean;
+  /** Whether this node supports v12+ handover/release_session/discard_sessions. */
+  can_handover?: boolean;
   /** Whether this node currently holds an active non-expired lease on any run. */
   busy: boolean;
   /** Whether this node already owns a live learning session on a different active run. */
@@ -44,7 +50,10 @@ export interface GpuSpeedPriors {
 }
 
 export interface LearnerPlan {
+  /** Best actionable learner right now (respects handover hysteresis & busy state). */
   bestNodeId: string | null;
+  /** Best steady-state learner overall ignoring transient busy state (for reservation). */
+  preferredNodeId: string | null;
   bestThroughput: number;
   currentThroughput: number;
   shouldHandover: boolean;
@@ -120,55 +129,92 @@ export function computeGpuSpeedPriors(rows: SpeedSampleRow[]): GpuSpeedPriors {
 }
 
 /**
- * Coarse hardware-tier fallback used only when neither node-level nor GPU-class history
- * exists for the run. Returns estimated (learner_seconds, actor_rows_per_sec).
+ * Recognized GPU model relative speed table (baseline = XQ_b6c512 seconds & rows/s).
+ * Only matches explicit GPU model families; never guesses from VRAM alone.
  */
-export function estimateGpuHardwarePrior(
+export function estimateGpuModelPrior(
   gpuName: string | null,
-  gpuVramMb: number | null,
 ): { learnerSec: number; actorRps: number } | null {
   const key = normalizeGpuKey(gpuName);
-  if (key) {
-    if (/\b(b200|b100|h200|h100)\b/.test(key)) return { learnerSec: 20, actorRps: 420 };
-    if (/\ba100\b/.test(key)) return { learnerSec: 33, actorRps: 300 };
-    if (/\b(rtx\s*5090|rtx\s*4090|l40s?)\b/.test(key)) return { learnerSec: 36, actorRps: 280 };
-    if (/\b(rtx\s*5080|rtx\s*4080|rtx\s*4070\s*ti\s*super|a6000|a40)\b/.test(key)) {
-      return { learnerSec: 52, actorRps: 160 };
-    }
-    if (/\b(rtx\s*4070|rtx\s*3090|rtx\s*3080|a10g?)\b/.test(key)) {
-      return { learnerSec: 68, actorRps: 135 };
-    }
-    if (/\bl4\b/.test(key)) return { learnerSec: 90, actorRps: 105 };
-    if (/\b(rtx\s*2080\s*ti|v100|t4)\b/.test(key)) return { learnerSec: 120, actorRps: 85 };
-    if (/\bgtx\s*1080\s*ti\b/.test(key)) return { learnerSec: 190, actorRps: 50 };
+  if (!key) return null;
+  if (/\b(b200|b100|h200|h100)\b/.test(key)) return { learnerSec: 20, actorRps: 420 };
+  if (/\ba100\b/.test(key)) return { learnerSec: 33, actorRps: 300 };
+  if (/\b(rtx\s*5090|rtx\s*4090|l40s?)\b/.test(key)) return { learnerSec: 36, actorRps: 280 };
+  if (/\b(rtx\s*5080|rtx\s*4080|rtx\s*4070\s*ti\s*super|a6000|a40)\b/.test(key)) {
+    return { learnerSec: 52, actorRps: 160 };
   }
-  if (typeof gpuVramMb === "number" && Number.isFinite(gpuVramMb) && gpuVramMb > 0) {
-    if (gpuVramMb >= 38 * 1024) return { learnerSec: 35, actorRps: 260 };
-    if (gpuVramMb >= 20 * 1024) return { learnerSec: 85, actorRps: 105 };
-    if (gpuVramMb >= 15 * 1024) return { learnerSec: 65, actorRps: 140 };
-    return { learnerSec: 180, actorRps: 55 };
+  if (/\b(rtx\s*4070|rtx\s*3090|rtx\s*3080|a10g?)\b/.test(key)) {
+    return { learnerSec: 68, actorRps: 135 };
   }
+  if (/\bl4\b/.test(key)) return { learnerSec: 90, actorRps: 105 };
+  if (/\b(rtx\s*2080\s*ti|v100|t4)\b/.test(key)) return { learnerSec: 120, actorRps: 85 };
+  if (/\bgtx\s*1080\s*ti\b/.test(key)) return { learnerSec: 190, actorRps: 50 };
   return null;
 }
 
-export function estimateLearnerSeconds(
+/**
+ * Monotonic VRAM-only fallback used ONLY for cold-start ranking when GPU model is unrecognized.
+ */
+export function estimateVramColdPrior(
+  gpuVramMb: number | null,
+): { learnerSec: number; actorRps: number } | null {
+  if (typeof gpuVramMb !== "number" || !Number.isFinite(gpuVramMb) || gpuVramMb <= 0) {
+    return null;
+  }
+  if (gpuVramMb >= 38 * 1024) return { learnerSec: 35, actorRps: 260 };
+  if (gpuVramMb >= 20 * 1024) return { learnerSec: 75, actorRps: 115 };
+  if (gpuVramMb >= 15 * 1024) return { learnerSec: 80, actorRps: 110 };
+  return { learnerSec: 180, actorRps: 55 };
+}
+
+/**
+ * Estimate a node's learner round seconds along with the quality of evidence.
+ * When `referenceNode` has a measured speed on this run and both GPUs are recognized models,
+ * scale the recognized model ratio against `referenceNode`'s measured speed so estimates remain
+ * arm-calibrated (e.g., on a large arm where 4070TiS takes 110s, L4 estimates ~190s, never 90s).
+ */
+export function estimateLearnerSpeed(
   node: Pick<ClusterNode, "learner_seconds" | "gpu_name" | "gpu_vram_mb">,
   priors: GpuSpeedPriors,
-): number | null {
+  referenceNode?: Pick<ClusterNode, "learner_seconds" | "gpu_name"> | null,
+): { seconds: number | null; evidence: SpeedEvidence } {
   if (
     typeof node.learner_seconds === "number" &&
     Number.isFinite(node.learner_seconds) &&
     node.learner_seconds > 0
   ) {
-    return node.learner_seconds;
+    return { seconds: node.learner_seconds, evidence: "measured" };
   }
   const key = normalizeGpuKey(node.gpu_name);
   if (key) {
     const fromClass = priors.learnerSecondsByGpu.get(key);
-    if (fromClass !== undefined) return fromClass;
+    if (fromClass !== undefined) {
+      return { seconds: fromClass, evidence: "gpu_class" };
+    }
   }
-  const hw = estimateGpuHardwarePrior(node.gpu_name, node.gpu_vram_mb);
-  return hw ? hw.learnerSec : null;
+  const modelPrior = estimateGpuModelPrior(node.gpu_name);
+  if (modelPrior) {
+    if (
+      referenceNode &&
+      typeof referenceNode.learner_seconds === "number" &&
+      Number.isFinite(referenceNode.learner_seconds) &&
+      referenceNode.learner_seconds > 0
+    ) {
+      const refModel = estimateGpuModelPrior(referenceNode.gpu_name);
+      if (refModel) {
+        return {
+          seconds: referenceNode.learner_seconds * (modelPrior.learnerSec / refModel.learnerSec),
+          evidence: "model_relative",
+        };
+      }
+    }
+    return { seconds: modelPrior.learnerSec, evidence: "cold_prior" };
+  }
+  const vramPrior = estimateVramColdPrior(node.gpu_vram_mb);
+  if (vramPrior) {
+    return { seconds: vramPrior.learnerSec, evidence: "cold_prior" };
+  }
+  return { seconds: null, evidence: "none" };
 }
 
 export function estimateActorRowsPerSec(
@@ -187,14 +233,14 @@ export function estimateActorRowsPerSec(
     const fromClass = priors.actorRpsByGpu.get(key);
     if (fromClass !== undefined) return fromClass;
   }
-  const hw = estimateGpuHardwarePrior(node.gpu_name, node.gpu_vram_mb);
+  const hw = estimateGpuModelPrior(node.gpu_name) ?? estimateVramColdPrior(node.gpu_vram_mb);
   return hw ? hw.actorRps : DEFAULT_ACTOR_RPS;
 }
 
 /**
  * 16 GiB cards (e.g. RTX 4070 Ti SUPER) keep ~12.5 GiB inside the resident CUDAGraph pool
  * while holding a live learning session. Avoid co-running native self-play on that same GPU
- * whenever external actors are supplying positions; allow solo fallback if it is the only actor.
+ * whenever any other online actor can supply positions; allow solo fallback only if truly alone.
  */
 export function canCoRunActorWithSession(
   gpuVramMb: number | null | undefined,
@@ -208,10 +254,7 @@ export function canCoRunActorWithSession(
 }
 
 function isLearnerEligible(node: ClusterNode): boolean {
-  if (!node.can_learn || !node.roles.includes("learner")) return false;
-  // Exclude small VRAM GPUs (e.g. 11 GiB 1080 Ti) when larger learner candidates exist;
-  // handled via soft penalty in throughput so small-arm / solo runs still work.
-  return true;
+  return node.can_learn && node.roles.includes("learner");
 }
 
 function learnerVramPenalty(node: ClusterNode, hasSufficientVramPeer: boolean): number {
@@ -226,11 +269,23 @@ function learnerVramPenalty(node: ClusterNode, hasSufficientVramPeer: boolean): 
   return 1.0;
 }
 
+function isHandoverEvidence(evidence: SpeedEvidence): boolean {
+  return evidence === "measured" || evidence === "gpu_class" || evidence === "model_relative";
+}
+
+function isAvailableActorForRun(node: ClusterNode, candidateId: string, currentRunId: string | null): boolean {
+  if (node.id === candidateId) return false;
+  if (!node.roles.includes("actor")) return false;
+  // Do not count nodes dedicated to another active run's learning session as free actor supply here.
+  if (node.holds_other_session) return false;
+  if (node.active_role === "learner" && currentRunId && node.active_run_id && node.active_run_id !== currentRunId) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Compute steady-state cluster throughput (rounds/sec) if `candidate` is assigned as Learner.
- * Models the two-stage bottleneck:
- *   R_base(L) = min(1 / T_learn(L), S_other(L) / rows_per_round)
- * plus optional gap-filling self-play on L when L has actor capability and sufficient VRAM.
  */
 export function clusterThroughputForLearner(
   candidate: ClusterNode,
@@ -239,30 +294,27 @@ export function clusterThroughputForLearner(
   priors: GpuSpeedPriors,
   hasPendingEval: boolean,
   hasSufficientVramPeer: boolean,
+  referenceNode?: Pick<ClusterNode, "learner_seconds" | "gpu_name"> | null,
+  currentRunId: string | null = null,
 ): number {
-  const estLearn = estimateLearnerSeconds(candidate, priors);
-  // If no timing is known anywhere on this candidate, fall back conservatively so measured
-  // fast peers win cold starts, matching legacy behavior while still letting GPU-class priors work.
-  const learnSec = estLearn ?? DEFAULT_LEARNER_SEC * 1.5;
+  const est = estimateLearnerSpeed(candidate, priors, referenceNode);
+  const learnSec = est.seconds ?? DEFAULT_LEARNER_SEC * 1.5;
   const learnRate = 1 / Math.max(1, learnSec);
 
-  const otherActors = allNodes.filter(
-    (n) => n.id !== candidate.id && n.roles.includes("actor"),
-  );
+  const otherActors = allNodes.filter((n) => isAvailableActorForRun(n, candidate.id, currentRunId));
   let otherActorRps = 0;
   for (const a of otherActors) {
     otherActorRps += estimateActorRowsPerSec(a, priors);
   }
 
-  // If there is active/pending evaluation work and a non-learner node can evaluate,
-  // reserve the cheapest evaluator's actor throughput from steady-state supply.
   if (hasPendingEval) {
     const evalPeers = allNodes.filter(
       (n) =>
         n.id !== candidate.id &&
+        !n.holds_other_session &&
         n.can_evaluate &&
         n.roles.includes("evaluator") &&
-        (n.can_play_external || n.internal_eval),
+        (n.can_evaluate_current ?? (n.can_play_external || n.internal_eval)),
     );
     if (evalPeers.length > 0 && otherActors.length > 1) {
       const cheapestActorLoss = Math.min(
@@ -279,7 +331,6 @@ export function clusterThroughputForLearner(
   let rate: number;
 
   if (otherActors.length === 0) {
-    // Pure learner-only cluster (e.g. cold tests with no online actors): rank directly by learner speed.
     if (candidate.roles.includes("actor")) {
       const ownActorRps = estimateActorRowsPerSec(candidate, priors);
       rate = ownActorRps / (targetRows + learnSec * ownActorRps);
@@ -287,14 +338,11 @@ export function clusterThroughputForLearner(
       rate = learnRate;
     }
   } else if (baseSupplyRate >= learnRate) {
-    // Actors already saturate this learner; cluster speed is bounded by the learner itself.
     rate = learnRate;
   } else if (
     candidate.roles.includes("actor") &&
     canCoRunActorWithSession(candidate.gpu_vram_mb, otherActors.length > 0)
   ) {
-    // Learner can help self-play during idle gaps:
-    // S_other * (T_learn + x) + r_L * x = N  =>  T_round = (N + T_learn * r_L) / (S_other + r_L)
     const ownActorRps = estimateActorRowsPerSec(candidate, priors);
     const coRunRate = (otherActorRps + ownActorRps) / (targetRows + learnSec * ownActorRps);
     rate = Math.min(learnRate, coRunRate);
@@ -302,9 +350,6 @@ export function clusterThroughputForLearner(
     rate = baseSupplyRate;
   }
 
-  // Tie-breaker: when two learners both saturate actors identically (or both are actor-starved
-  // with zero co-run), prefer the one with faster intrinsic learning speed so bursts drain faster
-  // and actor surplus is preserved.
   const intrinsicBonus = 1 + Math.min(0.02, learnRate * 0.1);
   return rate * intrinsicBonus * learnerVramPenalty(candidate, hasSufficientVramPeer);
 }
@@ -317,11 +362,13 @@ export function planLearner(input: {
   rowsPerRound: number;
   priors: GpuSpeedPriors;
   hasPendingEval: boolean;
+  currentRunId?: string | null;
 }): LearnerPlan {
   const candidates = input.nodes.filter(isLearnerEligible);
   if (candidates.length === 0) {
     return {
       bestNodeId: null,
+      preferredNodeId: null,
       bestThroughput: 0,
       currentThroughput: 0,
       shouldHandover: false,
@@ -332,87 +379,115 @@ export function planLearner(input: {
   const hasSufficientVramPeer = candidates.some(
     (n) => n.gpu_vram_mb === null || n.gpu_vram_mb >= MIN_LEARNER_VRAM_MB,
   );
+  const currentNode = input.sessionNodeId
+    ? candidates.find((c) => c.id === input.sessionNodeId) ?? null
+    : null;
+  const referenceNode =
+    currentNode && typeof currentNode.learner_seconds === "number" && currentNode.learner_seconds > 0
+      ? currentNode
+      : candidates.find((c) => typeof c.learner_seconds === "number" && c.learner_seconds > 0) ?? null;
 
-  // Exclude nodes already dedicated to another run's active learning session unless no free
-  // candidate exists, and on cold starts prefer idle nodes so a busy evaluator doesn't stall.
   const freeSessionCandidates = candidates.filter(
     (n) => !n.holds_other_session || n.id === input.sessionNodeId,
   );
   const effectiveCandidates =
     freeSessionCandidates.length > 0 ? freeSessionCandidates : candidates;
-  const coldPool =
-    input.sessionNodeId === null
-      ? effectiveCandidates.filter((n) => !n.busy)
-      : effectiveCandidates;
-  const pool = coldPool.length > 0 ? coldPool : effectiveCandidates;
 
-  let best: ClusterNode | null = null;
-  let bestScore = -1;
   const scores = new Map<string, number>();
-
+  const evidences = new Map<string, SpeedEvidence>();
   for (const c of candidates) {
-    const score = clusterThroughputForLearner(
-      c,
-      input.nodes,
-      input.rowsPerRound,
-      input.priors,
-      input.hasPendingEval,
-      hasSufficientVramPeer,
+    const est = estimateLearnerSpeed(c, input.priors, referenceNode);
+    evidences.set(c.id, est.evidence);
+    scores.set(
+      c.id,
+      clusterThroughputForLearner(
+        c,
+        input.nodes,
+        input.rowsPerRound,
+        input.priors,
+        input.hasPendingEval,
+        hasSufficientVramPeer,
+        referenceNode,
+        input.currentRunId ?? null,
+      ),
     );
-    scores.set(c.id, score);
   }
 
-  for (const c of pool) {
-    const score = scores.get(c.id) ?? 0;
-    const tied = best !== null && Math.abs(score - bestScore) <= 1e-12;
-    const preferOnTie =
-      tied &&
-      (c.id === input.sessionNodeId ||
-        (best!.id !== input.sessionNodeId && c.id === input.requestingNodeId));
-    if (best === null || score > bestScore + 1e-12 || preferOnTie) {
-      best = c;
-      bestScore = score;
+  const pickBestFrom = (pool: ClusterNode[]): ClusterNode | null => {
+    let best: ClusterNode | null = null;
+    let bestScore = -1;
+    for (const c of pool) {
+      const score = scores.get(c.id) ?? 0;
+      const tied = best !== null && Math.abs(score - bestScore) <= 1e-12;
+      const preferOnTie =
+        tied &&
+        (c.id === input.sessionNodeId ||
+          (best!.id !== input.sessionNodeId && c.id === input.requestingNodeId));
+      if (best === null || score > bestScore + 1e-12 || preferOnTie) {
+        best = c;
+        bestScore = score;
+      }
     }
-  }
+    return best;
+  };
 
-  if (!best) {
-    return {
-      bestNodeId: null,
-      bestThroughput: 0,
-      currentThroughput: 0,
-      shouldHandover: false,
-      canPreemptNow: false,
-    };
-  }
+  // Overall preferred node ignoring transient busy status (used to keep an incoming faster learner
+  // from grabbing a long self-play batch while waiting to take over).
+  const preferredOverall = pickBestFrom(effectiveCandidates);
+  const preferredNodeId = preferredOverall?.id ?? null;
 
-  const currentNode = input.sessionNodeId
-    ? candidates.find((c) => c.id === input.sessionNodeId) ?? null
-    : null;
-  const currentThroughput = currentNode ? (scores.get(currentNode.id) ?? 0) : 0;
-
+  // Cold start (no live session owner): prefer idle candidates.
   if (!currentNode) {
+    const idlePool = effectiveCandidates.filter((n) => !n.busy);
+    const pool = idlePool.length > 0 ? idlePool : effectiveCandidates;
+    const best = pickBestFrom(pool);
+    if (!best) {
+      return {
+        bestNodeId: null,
+        preferredNodeId,
+        bestThroughput: 0,
+        currentThroughput: 0,
+        shouldHandover: false,
+        canPreemptNow: false,
+      };
+    }
     return {
       bestNodeId: best.id,
-      bestThroughput: bestScore,
+      preferredNodeId,
+      bestThroughput: scores.get(best.id) ?? 0,
       currentThroughput: 0,
       shouldHandover: false,
       canPreemptNow: false,
     };
   }
 
-  // Only hand over when a strictly better candidate has real speed evidence (measured speed,
-  // GPU-class history, or known GPU hardware tier) and clears the hysteresis threshold (15% gain).
-  const bestHasEvidence = estimateLearnerSeconds(best, input.priors) !== null;
-  const shouldHandover =
-    best.id !== currentNode.id &&
-    bestHasEvidence &&
-    bestScore >= currentThroughput * HANDOVER_MIN_GAIN;
+  const currentThroughput = scores.get(currentNode.id) ?? 0;
 
-  const canPreemptNow = shouldHandover && input.resumeSynced && !best.busy;
+  // Active handover requires:
+  // 1) Current holder supports v12 handover/VRAM release (can_handover !== false);
+  // 2) Challenger is NOT busy (prevents self-handover loops where current releases and re-claims);
+  // 3) Challenger has real/arm-calibrated speed evidence (measured, GPU-class median, or model-relative);
+  // 4) Cluster steady-state throughput improves by at least HANDOVER_MIN_GAIN (15%).
+  const holderCanHandover = currentNode.can_handover !== false;
+  const idleChallengers = effectiveCandidates.filter(
+    (c) =>
+      c.id !== currentNode.id &&
+      !c.busy &&
+      !c.holds_other_session &&
+      isHandoverEvidence(evidences.get(c.id) ?? "none"),
+  );
+  const bestChallenger = holderCanHandover ? pickBestFrom(idleChallengers) : null;
+  const challengerScore = bestChallenger ? (scores.get(bestChallenger.id) ?? 0) : 0;
+
+  const shouldHandover = Boolean(
+    bestChallenger && challengerScore >= currentThroughput * HANDOVER_MIN_GAIN,
+  );
+  const canPreemptNow = shouldHandover && input.resumeSynced;
 
   return {
-    bestNodeId: shouldHandover ? best.id : currentNode.id,
-    bestThroughput: shouldHandover ? bestScore : currentThroughput,
+    bestNodeId: shouldHandover ? bestChallenger!.id : currentNode.id,
+    preferredNodeId,
+    bestThroughput: shouldHandover ? challengerScore : currentThroughput,
     currentThroughput,
     shouldHandover,
     canPreemptNow,
@@ -429,6 +504,7 @@ export function planEvaluation(input: {
   roundSeconds: number | null;
   priors: GpuSpeedPriors;
   reservedLearnerId: string | null;
+  currentRunId?: string | null;
 }): EvalPlan {
   if (input.runStatus === "completed") {
     return { maxConcurrency: Number.MAX_SAFE_INTEGER, shouldYield: false };
@@ -440,14 +516,14 @@ export function planEvaluation(input: {
     .filter(
       (n) =>
         n.id !== input.reservedLearnerId &&
+        !n.holds_other_session &&
         n.roles.includes("actor") &&
-        n.active_role !== "evaluator",
+        n.active_role !== "evaluator" &&
+        !(n.active_role === "learner" && input.currentRunId && n.active_run_id && n.active_run_id !== input.currentRunId),
     )
-    .reduce((sum, n) => sum + estimateActorRowsPerSec(n, priorsOrEmpty(input.priors)), 0);
+    .reduce((sum, n) => sum + estimateActorRowsPerSec(n, input.priors), 0);
   const supplyRatio = nonLearnerActorRps / Math.max(1, input.rowsPerRound * learnerRate);
 
-  // Default to 1 concurrent milestone eval on an active run so actors are never starved.
-  // Expand to 2 only when the cluster is large, actor supply has >= 25% surplus, and queue >= 3.
   const maxConcurrency =
     totalOnline >= 4 && supplyRatio >= 1.25 && input.pendingEvalCount >= 3 ? 2 : 1;
 
@@ -455,24 +531,24 @@ export function planEvaluation(input: {
     return { maxConcurrency, shouldYield: true };
   }
 
-  // Never tie up the chosen optimal learner with a long milestone evaluation if another eligible
-  // evaluator is online.
   const ownActorRps = input.requestingNode.roles.includes("actor")
     ? estimateActorRowsPerSec(input.requestingNode, input.priors)
     : 0;
+
+  const canRunThisEval = (n: ClusterNode) =>
+    n.can_evaluate &&
+    n.roles.includes("evaluator") &&
+    (n.can_evaluate_current ?? (n.can_play_external || n.internal_eval));
 
   const eligibleIdlePeers = input.allNodes.filter(
     (n) =>
       n.id !== input.requestingNode.id &&
       n.id !== input.reservedLearnerId &&
       !n.busy &&
-      n.can_evaluate &&
-      n.roles.includes("evaluator") &&
-      (n.can_play_external || n.internal_eval),
+      !n.holds_other_session &&
+      canRunThisEval(n),
   );
 
-  // Opportunity-cost routing: yield evaluation to an idle peer whose actor throughput is
-  // meaningfully lower (or 0 for evaluator-only nodes) so faster cards stay on self-play.
   const hasCheaperPeer = eligibleIdlePeers.some((peer) => {
     const peerActorRps = peer.roles.includes("actor")
       ? estimateActorRowsPerSec(peer, input.priors)
@@ -481,14 +557,8 @@ export function planEvaluation(input: {
     return ownActorRps > 0 && ownActorRps >= peerActorRps * EVAL_YIELD_MIN_RATIO;
   });
 
-  // If this node is the reserved optimal learner and any other eligible evaluator (even busy)
-  // is online, keep the learner free for training.
   const hasAnyOtherEvaluator = input.allNodes.some(
-    (n) =>
-      n.id !== input.requestingNode.id &&
-      n.can_evaluate &&
-      n.roles.includes("evaluator") &&
-      (n.can_play_external || n.internal_eval),
+    (n) => n.id !== input.requestingNode.id && canRunThisEval(n),
   );
   const yieldAsLearner =
     input.requestingNode.id === input.reservedLearnerId && hasAnyOtherEvaluator;
@@ -497,8 +567,4 @@ export function planEvaluation(input: {
     maxConcurrency,
     shouldYield: yieldAsLearner || hasCheaperPeer,
   };
-}
-
-function priorsOrEmpty(p: GpuSpeedPriors): GpuSpeedPriors {
-  return p;
 }

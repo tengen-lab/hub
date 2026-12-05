@@ -234,8 +234,16 @@ describe("dynamic cluster planner (unit)", () => {
 });
 
 describe("dynamic scheduling end-to-end (D1)", () => {
-  it("recovers within SESSION_TTL_SEC (3.5 min) after a learner hard-drops without waiting 10 minutes", async () => {
-    const { ctx, run, learner, actor } = await setup({ milestone_interval: 16 });
+  it("recovers within SESSION_TTL_SEC (3.5 min) after a v12 learner hard-drops without waiting 10 minutes", async () => {
+    const { ctx, learner, actor } = await setup({ milestone_interval: 16 });
+    const primary = await registerWithHardware(
+      ctx,
+      learner.key,
+      "colab-a100",
+      ["learner", "actor"],
+      "NVIDIA A100-SXM4-40GB",
+      40441,
+    );
     const standby = await registerWithHardware(
       ctx,
       learner.key,
@@ -245,17 +253,17 @@ describe("dynamic scheduling end-to-end (D1)", () => {
       16375,
     );
 
-    // Primary learner runs round 1 (archived) and round 2 (unarchived).
-    await learnRound(ctx, learner);
+    // Primary v12 learner runs round 1 (archived) and round 2 (unarchived).
+    await learnRound(ctx, primary);
     await playShard(ctx, actor);
-    const r2 = await learnRound(ctx, learner);
+    const r2 = await learnRound(ctx, primary);
     expect(r2.payload.upload_resume).toBe(false);
 
     // Primary learner disappears for 4 minutes (> SESSION_TTL_SEC=210s, < old 600s CONTACT_TTL_SEC).
     const fourMinAgo = new Date(Date.now() - (SESSION_TTL_SEC + 30) * 1000).toISOString();
     await ctx.env.DB.batch([
-      ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(fourMinAgo, learner.nodeId),
-      ctx.env.DB.prepare("UPDATE task_leases SET completed_at=?, heartbeat_at=? WHERE node_id=?").bind(fourMinAgo, fourMinAgo, learner.nodeId),
+      ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(fourMinAgo, primary.nodeId),
+      ctx.env.DB.prepare("UPDATE task_leases SET completed_at=?, heartbeat_at=? WHERE node_id=?").bind(fourMinAgo, fourMinAgo, primary.nodeId),
     ]);
 
     // Standby polls and immediately rolls back to round 1 and takes over round 2.
@@ -564,5 +572,414 @@ describe("dynamic scheduling end-to-end (D1)", () => {
     await ctx.env.DB.prepare("UPDATE task_leases SET status='completed', completed_at=? WHERE id=?").bind(new Date().toISOString(), slowEval1.lease_id).run();
     const l4Fallback = (await pollNode(ctx, slow, ["actor", "evaluator"])).lease;
     expect(l4Fallback.payload.kind).toBe("self_play_batch");
+  });
+
+  it("takes over immediately when a synced-round session owner goes offline (Codex H1)", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 16 });
+    const primary = await registerWithHardware(
+      ctx,
+      learner.key,
+      "colab-a100",
+      ["learner", "actor"],
+      "NVIDIA A100-SXM4-40GB",
+      40441,
+    );
+    const standby = await registerWithHardware(
+      ctx,
+      learner.key,
+      "4070tis",
+      ["learner", "actor"],
+      "NVIDIA GeForce RTX 4070 Ti SUPER",
+      16375,
+    );
+
+    // Round 1 always saves resume, so current_round === latest_resume_round === 1.
+    await learnRound(ctx, primary);
+    await playShard(ctx, actor);
+
+    const fourMinAgo = new Date(Date.now() - (SESSION_TTL_SEC + 30) * 1000).toISOString();
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(fourMinAgo, primary.nodeId),
+      ctx.env.DB.prepare("UPDATE task_leases SET completed_at=?, heartbeat_at=? WHERE node_id=?").bind(fourMinAgo, fourMinAgo, primary.nodeId),
+    ]);
+
+    const takeover = (await pollNode(ctx, standby, ["learner", "actor"])).lease;
+    expect(takeover).toBeTruthy();
+    expect(takeover.payload).toMatchObject({
+      kind: "learn_round",
+      run: { id: run.id, epoch: 0 },
+      target_round: 2,
+      resume_download: { filename: "round_1_resume.pt" },
+    });
+  });
+
+  it("protects slow handover resume uploads from premature session clearing and rollback (Claude C1 / Codex H2)", async () => {
+    const { ctx, run, learner } = await setup({ milestone_interval: 16, samples_per_round: 65536, reuse: 4 });
+    const rtx4070 = await registerWithHardware(ctx, learner.key, "4070tis", ["learner", "actor"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375);
+    const l4Actor = await registerWithHardware(ctx, learner.key, "colab-l4-1", ["actor"], "NVIDIA L4", 22563);
+    const oldOffline = new Date(Date.now() - 3600_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, learner.nodeId).run();
+
+    const r1 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    await prepareRound(ctx, rtx4070, r1);
+    expect((await complete(ctx, rtx4070, r1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [] })).status).toBe(200);
+    await playShard(ctx, l4Actor, 16384);
+    const r2 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    await prepareRound(ctx, rtx4070, r2);
+    expect((await complete(ctx, rtx4070, r2.lease_id, { kind: "learn_done", rows_added: 16384, samples_trained: 65536, session_id: r2.sessionId, shard_verdicts: r2.payload.shards.map((s: any) => verdict(s.shard_id)) })).status).toBe(200);
+    await ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds) VALUES(?,?,55)").bind(run.id, rtx4070.nodeId).run();
+
+    const a100 = await registerWithHardware(ctx, learner.key, "a100-new", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+    await pollNode(ctx, a100, ["learner"]);
+    await playShard(ctx, l4Actor, 16384);
+
+    const r3 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    expect(r3.payload).toMatchObject({ target_round: 3, upload_resume: true, release_session: true });
+    r3.sessionId = r2.sessionId;
+    await upload(ctx, rtx4070, r3.lease_id, "actor_model", "actor_model_3");
+    expect((await complete(ctx, rtx4070, r3.lease_id, { kind: "learn_done", rows_added: 16384, samples_trained: 65536, session_id: r3.sessionId, shard_verdicts: r3.payload.shards.map((s: any) => verdict(s.shard_id)) })).status).toBe(200);
+
+    // Issue the resume upload (simulating slow R2 PUT in flight).
+    const grant = await requestUpload(ctx, rtx4070, r3.lease_id, "resume", "slow_resume_3");
+    expect(grant.status).toBe(201);
+
+    // Even if rtx4070 polls with empty live_sessions during the grace window, Hub must NOT clear session_node.
+    rtx4070.sessions = [];
+    await pollNode(ctx, rtx4070, ["learner", "actor"]);
+    // And even if a100 polls right now, Hub must NOT roll back round 3 -> round 1!
+    await pollNode(ctx, a100, ["learner"]);
+    const mid = await ctx.env.DB.prepare("SELECT epoch, current_round, session_node FROM training_runs WHERE id=?").bind(run.id).first<any>();
+    expect(mid).toEqual({ epoch: 0, current_round: 3, session_node: rtx4070.nodeId });
+
+    // Once the slow resume upload finishes and commits, session clears cleanly with epoch=0.
+    await putBlob(ctx, (await grant.json()) as any, "slow_resume_3");
+    const committed = await ctx.request(`/api/v1/tasks/${r3.lease_id}/resume`, {
+      key: rtx4070.key,
+      body: { node_id: rtx4070.nodeId },
+    });
+    expect(committed.status).toBe(200);
+    const post = await ctx.env.DB.prepare("SELECT epoch, current_round, latest_resume_round, session_node FROM training_runs WHERE id=?").bind(run.id).first<any>();
+    expect(post).toEqual({ epoch: 0, current_round: 3, latest_resume_round: 3, session_node: null });
+  });
+
+  it("handles interleaved multi-run tasks during handover and guards late commitResume (Codex H3)", async () => {
+    const { ctx, run: runA, learner, admin } = await setup({ milestone_interval: 16, samples_per_round: 65536, reuse: 4 });
+    const runBRes = await ctx.request("/api/v1/admin/runs", { cookie: admin.cookie, body: { game: "go9", arm: "mini", priority: 1, samples_per_round: 4096, reuse: 4 } });
+    const runB = ((await runBRes.json()) as any).run;
+    const rtx4070 = await registerWithHardware(ctx, learner.key, "4070tis", ["learner", "actor"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375);
+    const l4Actor = await registerWithHardware(ctx, learner.key, "colab-l4-1", ["actor"], "NVIDIA L4", 22563);
+    const oldOffline = new Date(Date.now() - 3600_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, learner.nodeId).run();
+
+    // Advance runA to round 2 (unsaved), then trigger handover on round 3.
+    const a1 = (await pollNode(ctx, rtx4070, ["learner"], ["go9"])).lease;
+    await prepareRound(ctx, rtx4070, a1);
+    expect((await complete(ctx, rtx4070, a1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: a1.sessionId, shard_verdicts: [] })).status).toBe(200);
+    await playShard(ctx, l4Actor, 16384);
+    const a2 = (await pollNode(ctx, rtx4070, ["learner"])).lease;
+    await prepareRound(ctx, rtx4070, a2);
+    expect((await complete(ctx, rtx4070, a2.lease_id, { kind: "learn_done", rows_added: 16384, samples_trained: 65536, session_id: a2.sessionId, shard_verdicts: a2.payload.shards.map((s: any) => verdict(s.shard_id)) })).status).toBe(200);
+    await ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds) VALUES(?,?,55)").bind(runA.id, rtx4070.nodeId).run();
+
+    const a100 = await registerWithHardware(ctx, learner.key, "a100-new", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+    await ctx.request("/api/v1/tasks/lease", {
+      key: a100.key,
+      body: { node_id: a100.nodeId, roles: ["learner"], games: ["go9"], run_id: runA.id, live_sessions: [], driver: "pytorch" },
+    });
+    await playShard(ctx, l4Actor, 16384);
+
+    const a3 = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: rtx4070.key,
+      body: { node_id: rtx4070.nodeId, roles: ["learner"], games: ["go9"], run_id: runA.id, live_sessions: rtx4070.sessions, driver: "pytorch" },
+    })).json() as any).lease;
+    expect(a3.payload).toMatchObject({ run: { id: runA.id }, target_round: 3, release_session: true });
+    a3.sessionId = a2.sessionId;
+    await upload(ctx, rtx4070, a3.lease_id, "actor_model", "a_model_3");
+    expect((await complete(ctx, rtx4070, a3.lease_id, { kind: "learn_done", rows_added: 16384, samples_trained: 65536, session_id: a3.sessionId, shard_verdicts: a3.payload.shards.map((s: any) => verdict(s.shard_id)) })).status).toBe(200);
+    rtx4070.sessions = [{ run_id: runA.id, epoch: 0, round: 3, session_id: a3.sessionId }];
+
+    // Interleaved task on runB overwrites worker_nodes.current_lease_id on rtx4070.
+    const b1 = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: rtx4070.key,
+      body: { node_id: rtx4070.nodeId, roles: ["learner"], games: ["go9"], run_id: runB.id, live_sessions: rtx4070.sessions, driver: "pytorch" },
+    })).json() as any).lease;
+    expect(b1.payload.run.id).toBe(runB.id);
+    await prepareRound(ctx, rtx4070, b1);
+    expect((await complete(ctx, rtx4070, b1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: b1.sessionId, shard_verdicts: [] })).status).toBe(200);
+    const bothSessions = [{ run_id: runA.id, epoch: 0, round: 3, session_id: a3.sessionId }, ...(rtx4070.sessions ?? [])];
+
+    // Now poll specifically for runA: even though current_lease_id points to runB, runA must STILL report handover_pending!
+    await playShard(ctx, l4Actor, 16384);
+    const pollA = await (await ctx.request("/api/v1/tasks/lease", {
+      key: rtx4070.key,
+      body: { node_id: rtx4070.nodeId, roles: ["learner"], games: ["go9"], run_id: runA.id, live_sessions: bothSessions, driver: "pytorch" },
+    })).json() as any;
+    expect(pollA).toMatchObject({ lease: null, reason: "handover_pending" });
+
+    // If runA later advances to round 4 (e.g. after handover grace expires), a late commitResume for round 3 must NOT clear round 4's session!
+    const oldCompleted = new Date(Date.now() - 180_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE task_leases SET completed_at=? WHERE id=?").bind(oldCompleted, a3.lease_id).run();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, a100.nodeId).run();
+    const a4 = (await (await ctx.request("/api/v1/tasks/lease", {
+      key: rtx4070.key,
+      body: { node_id: rtx4070.nodeId, roles: ["learner"], games: ["go9"], run_id: runA.id, live_sessions: bothSessions, driver: "pytorch" },
+    })).json() as any).lease;
+    expect(a4.payload.target_round).toBe(4);
+    a4.sessionId = a3.sessionId;
+    await upload(ctx, rtx4070, a4.lease_id, "actor_model", "a_model_4");
+    expect((await complete(ctx, rtx4070, a4.lease_id, { kind: "learn_done", rows_added: 16384, samples_trained: 65536, session_id: a4.sessionId, shard_verdicts: a4.payload.shards.map((s: any) => verdict(s.shard_id)) })).status).toBe(200);
+
+    const g3 = await requestUpload(ctx, rtx4070, a3.lease_id, "resume", "late_resume_3");
+    expect(g3.status).toBe(201);
+    await putBlob(ctx, (await g3.json()) as any, "late_resume_3");
+    expect((await ctx.request(`/api/v1/tasks/${a3.lease_id}/resume`, { key: rtx4070.key, body: { node_id: rtx4070.nodeId } })).status).toBe(200);
+
+    const stateA = await ctx.env.DB.prepare("SELECT current_round, latest_resume_round, session_node, session_id FROM training_runs WHERE id=?").bind(runA.id).first<any>();
+    expect(stateA).toEqual({ current_round: 4, latest_resume_round: 3, session_node: rtx4070.nodeId, session_id: a4.sessionId });
+  });
+
+  it("does not emit discard_sessions for a valid paused run's resident session (Codex H5 / Claude M2)", async () => {
+    const { ctx, run, learner, admin } = await setup({ milestone_interval: 16 });
+    const v12 = await registerWithHardware(ctx, learner.key, "v12-learner", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+    await learnRound(ctx, v12);
+    expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, { method: "PATCH", cookie: admin.cookie, body: { status: "paused" } })).status).toBe(200);
+
+    const polled = await pollNode(ctx, v12, ["learner"]);
+    expect(polled.lease).toBeNull();
+    expect(polled.discard_sessions).toBeUndefined();
+  });
+
+  it("enforces worker auth, exact session match, synced-resume guard, and preserves dispatch_json on stale /sessions/release (Codex H6 / L3)", async () => {
+    const { ctx, run, learner, actor, admin } = await setup({ milestone_interval: 16 });
+    const v12 = await registerWithHardware(ctx, learner.key, "v12-learner", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+    await learnRound(ctx, v12);
+
+    // Admin API key must be rejected by workerOnly middleware with 403.
+    const adminKeyRes = await ctx.request("/api/v1/account/keys", {
+      cookie: admin.cookie,
+      body: { kind: "admin", name: "test-admin-key" },
+    });
+    expect(adminKeyRes.status).toBe(201);
+    const adminKey = ((await adminKeyRes.json()) as { key: string }).key;
+    const adminRes = await ctx.request("/api/v1/sessions/release", {
+      key: adminKey,
+      body: { node_id: v12.nodeId, sessions: v12.sessions },
+    });
+    expect(adminRes.status).toBe(403);
+
+    // Advance to round 2 (unsaved: latest_resume_round=1 < current_round=2).
+    await playShard(ctx, actor);
+    const r2 = await learnRound(ctx, v12);
+    expect(r2.payload.upload_resume).toBe(false);
+
+    // Record dispatch_json via a poll.
+    await pollNode(ctx, v12, ["learner"]);
+    const beforeDispatch = await ctx.env.DB.prepare("SELECT dispatch_json FROM worker_nodes WHERE id=?").bind(v12.nodeId).first<string>("dispatch_json");
+    expect(beforeDispatch).toBeTruthy();
+
+    // Release attempt on unsaved round 2 must NOT clear session_node or wipe dispatch_json.
+    const unsavedRel = await ctx.request("/api/v1/sessions/release", {
+      key: v12.key,
+      body: { node_id: v12.nodeId, sessions: v12.sessions },
+    });
+    expect(unsavedRel.status).toBe(200);
+    expect(await unsavedRel.json()).toEqual({ ok: true, released: 0 });
+    expect(await ctx.env.DB.prepare("SELECT session_node FROM training_runs WHERE id=?").bind(run.id).first("session_node")).toBe(v12.nodeId);
+    expect(await ctx.env.DB.prepare("SELECT dispatch_json FROM worker_nodes WHERE id=?").bind(v12.nodeId).first("dispatch_json")).toBe(beforeDispatch);
+
+    // Stale replay with wrong round/session_id against a synced run must also return released: 0 and keep dispatch_json!
+    await ctx.env.DB.prepare("UPDATE training_runs SET latest_resume_round = current_round WHERE id=?").bind(run.id).run();
+    const staleRel = await ctx.request("/api/v1/sessions/release", {
+      key: v12.key,
+      body: { node_id: v12.nodeId, sessions: [{ run_id: run.id, session_id: "stale-old-id", epoch: 0, round: 1 }] },
+    });
+    expect(await staleRel.json()).toEqual({ ok: true, released: 0 });
+    expect(await ctx.env.DB.prepare("SELECT session_node FROM training_runs WHERE id=?").bind(run.id).first("session_node")).toBe(v12.nodeId);
+    expect(await ctx.env.DB.prepare("SELECT dispatch_json FROM worker_nodes WHERE id=?").bind(v12.nodeId).first("dispatch_json")).toBe(beforeDispatch);
+
+    // Exact match on synced session releases cleanly!
+    const exactRel = await ctx.request("/api/v1/sessions/release", {
+      key: v12.key,
+      body: { node_id: v12.nodeId, sessions: v12.sessions },
+    });
+    expect(await exactRel.json()).toEqual({ ok: true, released: 1 });
+    expect(await ctx.env.DB.prepare("SELECT session_node FROM training_runs WHERE id=?").bind(run.id).first("session_node")).toBeNull();
+  });
+
+  it("renews v12 learn_round heartbeats to 180s and legacy/actor leases to 600s (Codex M1 / Claude M6)", async () => {
+    const { ctx, learner, actor } = await setup({ milestone_interval: 16 });
+    const v12 = await registerWithHardware(ctx, learner.key, "v12-learner", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+
+    const lV12 = (await pollNode(ctx, v12, ["learner"])).lease;
+    expect(lV12.heartbeat_interval_sec).toBe(45);
+    const hbV12 = await (await ctx.request(`/api/v1/tasks/${lV12.lease_id}/heartbeat`, {
+      key: v12.key,
+      body: { node_id: v12.nodeId, evals_done: 10, games_done: 1, sps: 5 },
+    })).json() as any;
+    expect(hbV12.ok).toBe(true);
+    expect(Math.abs(Date.parse(hbV12.expires_at) - Date.now() - 180_000)).toBeLessThan(3000);
+
+    // Complete round 1 so actor can lease a self_play_batch.
+    await prepareRound(ctx, v12, lV12);
+    expect((await complete(ctx, v12, lV12.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: lV12.sessionId, shard_verdicts: [] })).status).toBe(200);
+
+    const aLease = (await lease(ctx, actor, "actor"))!;
+    const hbActor = await (await ctx.request(`/api/v1/tasks/${aLease.lease_id}/heartbeat`, {
+      key: actor.key,
+      body: { node_id: actor.nodeId, evals_done: 10, games_done: 1, sps: 5 },
+    })).json() as any;
+    expect(Math.abs(Date.parse(hbActor.expires_at) - Date.now() - 600_000)).toBeLessThan(3000);
+  });
+
+  it("does not trigger handover to a busy challenger or with uncalibrated cold priors, and keeps incoming A100 free during isLearning (Claude H1/H2)", async () => {
+    const priorsEmpty = computeGpuSpeedPriors([]);
+    // Heavy arm: 4070TiS measured at 110s; fresh L4 must estimate ~190s (relative), never steal!
+    const armNodes: ClusterNode[] = [
+      makeNode({ id: "4070tis", gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER", gpu_vram_mb: 16375, roles: ["learner", "actor"], learner_seconds: 110, actor_rows_per_sec: 150 }),
+      makeNode({ id: "l4-fresh", gpu_name: "NVIDIA L4", gpu_vram_mb: 22563, roles: ["learner", "actor"], learner_seconds: null, actor_rows_per_sec: 100 }),
+      makeNode({ id: "unknown-big", gpu_name: "Custom Accelerator X", gpu_vram_mb: 48000, roles: ["learner"], learner_seconds: null }),
+    ];
+    const noSteal = planLearner({
+      nodes: armNodes,
+      sessionNodeId: "4070tis",
+      resumeSynced: false,
+      rowsPerRound: 16384,
+      priors: priorsEmpty,
+      hasPendingEval: false,
+    });
+    expect(noSteal.shouldHandover).toBe(false);
+    expect(noSteal.bestNodeId).toBe("4070tis");
+
+    // Busy challenger must NOT trigger shouldHandover (prevents self-handover loop).
+    const busyA100Nodes: ClusterNode[] = [
+      makeNode({ id: "4070tis", gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER", gpu_vram_mb: 16375, roles: ["learner", "actor"], learner_seconds: 55, actor_rows_per_sec: 150 }),
+      makeNode({ id: "a100", gpu_name: "NVIDIA A100-SXM4-40GB", gpu_vram_mb: 40441, roles: ["learner", "actor"], busy: true, learner_seconds: 33 }),
+      makeNode({ id: "l4", gpu_name: "NVIDIA L4", gpu_vram_mb: 22563, roles: ["actor"], actor_rows_per_sec: 110 }),
+    ];
+    const busyPlan = planLearner({
+      nodes: busyA100Nodes,
+      sessionNodeId: "4070tis",
+      resumeSynced: false,
+      rowsPerRound: 16384,
+      priors: priorsEmpty,
+      hasPendingEval: false,
+    });
+    expect(busyPlan.shouldHandover).toBe(false);
+    expect(busyPlan.preferredNodeId).toBe("a100");
+
+    // End-to-end: while 4070tis is actively running a learn_round (isLearning=true) and supply covers next round,
+    // incoming A100 stays free instead of grabbing a self_play_batch.
+    const { ctx, run, learner } = await setup({ milestone_interval: 16, samples_per_round: 65536, reuse: 4 });
+    const rtx4070 = await registerWithHardware(ctx, learner.key, "4070tis", ["learner", "actor"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375);
+    const l4Actor = await registerWithHardware(ctx, learner.key, "l4-actor", ["actor"], "NVIDIA L4", 22563);
+    const oldOffline = new Date(Date.now() - 3600_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, learner.nodeId).run();
+
+    const r1 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    await prepareRound(ctx, rtx4070, r1);
+    expect((await complete(ctx, rtx4070, r1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [] })).status).toBe(200);
+    await ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds) VALUES(?,?,55)").bind(run.id, rtx4070.nodeId).run();
+    await playShard(ctx, l4Actor, 16384);
+
+    // 4070tis starts round 2 (now isLearning === true), and another shard is already pending for round 3.
+    const r2 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    expect(r2.payload.kind).toBe("learn_round");
+    await playShard(ctx, l4Actor, 16384);
+
+    const a100 = await registerWithHardware(ctx, learner.key, "a100-incoming", ["learner", "actor"], "NVIDIA A100-SXM4-40GB", 40441);
+    const a100Poll = await pollNode(ctx, a100, ["learner", "actor"]);
+    expect(a100Poll.lease).toBeNull();
+    expect(a100Poll.reason).toBe("waiting_for_work");
+  });
+
+  it("gates handover, preemption, and discard_sessions on client_version >= 12 (Claude H3 / Codex M5)", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 16, samples_per_round: 65536, reuse: 4 });
+    // `learner` from setup() has client_version: 3 (legacy).
+    await learnRound(ctx, learner);
+    await ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds) VALUES(?,?,90)").bind(run.id, learner.nodeId).run();
+    await playShard(ctx, actor, 16384);
+
+    const a100 = await registerWithHardware(ctx, learner.key, "a100-v12", ["learner"], "NVIDIA A100-SXM4-40GB", 40441);
+    // Even though resume is synced and A100 is faster, legacy holder must NOT be preempted.
+    const a100Poll = await pollNode(ctx, a100, ["learner"]);
+    expect(a100Poll.lease).toBeNull();
+
+    // And legacy holder polling round 2 must NOT receive release_session: true.
+    const r2 = (await pollNode(ctx, learner, ["learner"])).lease;
+    expect(r2.payload.release_session).toBeUndefined();
+    expect(r2.heartbeat_interval_sec).toBe(120);
+  });
+
+  it("does not yield external-only milestone eval to internal-only peer and enforces maxConcurrency atomically (Codex M2/M3)", async () => {
+    const { ctx, run, learner } = await setup({ milestone_interval: 1, samples_per_round: 65536, reuse: 4 });
+    const fastExt = await registerWithHardware(ctx, learner.key, "4070tis-katago", ["actor", "evaluator"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375, ["katago"]);
+    const slowNoExt = await registerWithHardware(ctx, learner.key, "l4-no-katago", ["actor", "evaluator"], "NVIDIA L4", 22563, []);
+    await learnRound(ctx, learner);
+
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE worker_nodes SET dispatch_json=? WHERE id=?").bind(
+        JSON.stringify({ roles: ["actor", "evaluator"], games: ["go9"], run_id: null, driver: "pytorch" }),
+        slowNoExt.nodeId,
+      ),
+      ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,actor_seconds,actor_evals,actor_rows) VALUES(?,?,50,260000,8000)").bind(run.id, fastExt.nodeId),
+      ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,actor_seconds,actor_evals,actor_rows) VALUES(?,?,80,260000,8000)").bind(run.id, slowNoExt.nodeId),
+    ]);
+
+    // fastExt must NOT yield go9/katago milestone to slowNoExt (which lacks katago)!
+    const fastJob = (await pollNode(ctx, fastExt, ["actor", "evaluator"])).lease;
+    expect(fastJob.payload).toMatchObject({ kind: "eval_milestone", milestone: 1 });
+
+    // Now test atomic maxConcurrency=1 under concurrent polls with 2 pending milestones.
+    await playShard(ctx, slowNoExt, 16384);
+    await learnRound(ctx, learner); // milestone 2
+    await playShard(ctx, slowNoExt, 16384);
+    await learnRound(ctx, learner); // milestone 3
+    await ctx.env.DB.prepare("UPDATE eval_results SET status='completed' WHERE run_id=? AND milestone=1").bind(run.id).run();
+    const evalA = await registerWithHardware(ctx, learner.key, "eval-a", ["evaluator"], "NVIDIA L4", 22563, ["katago"]);
+    const evalB = await registerWithHardware(ctx, learner.key, "eval-b", ["evaluator"], "NVIDIA L4", 22563, ["katago"]);
+    const [resA, resB] = await Promise.all([
+      pollNode(ctx, evalA, ["evaluator"]),
+      pollNode(ctx, evalB, ["evaluator"]),
+    ]);
+    const grantedEvals = [resA.lease, resB.lease].filter((l) => l?.payload?.kind === "eval_milestone");
+    expect(grantedEvals).toHaveLength(1);
+  });
+
+  it("holds 16 GiB VRAM guard even when an external actor is between leases (Codex M4) and preserves discard_sessions on replayHandoff (Codex M6)", async () => {
+    const { ctx, run, learner } = await setup({ milestone_interval: 16, samples_per_round: 65536, reuse: 4 });
+    const rtx4070 = await registerWithHardware(ctx, learner.key, "4070tis", ["learner", "actor"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375);
+    const extActor = await registerWithHardware(ctx, learner.key, "ext-actor", ["actor"], "NVIDIA L4", 22563);
+    const oldOffline = new Date(Date.now() - 3600_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, learner.nodeId).run();
+
+    // 4070tis holds round 1 session; extActor is online with dispatch_json but 0 active actor leases right now.
+    const r1 = (await pollNode(ctx, rtx4070, ["learner", "actor"])).lease;
+    await prepareRound(ctx, rtx4070, r1);
+    expect((await complete(ctx, rtx4070, r1.lease_id, { kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [] })).status).toBe(200);
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET dispatch_json=? WHERE id=?").bind(
+      JSON.stringify({ roles: ["actor"], games: ["go9"], run_id: null, driver: "pytorch" }),
+      extActor.nodeId,
+    ).run();
+
+    // 4070tis must NOT co-run self_play_batch while holding its 16 GiB resident session!
+    const guarded = await pollNode(ctx, rtx4070, ["learner", "actor"]);
+    expect(guarded.lease).toBeNull();
+
+    // Verify replayHandoff preserves discard_sessions on retried /complete with next.
+    const play = (await pollNode(ctx, extActor, ["actor"])).lease;
+    await upload(ctx, extActor, play.lease_id, "shard", "replay-test-shard");
+    const staleSession = [{ run_id: run.id, epoch: 0, round: 1, session_id: "stale-sess" }];
+    const completeBody = {
+      node_id: extActor.nodeId,
+      report: { kind: "self_play_done", rows_count: 1024, epoch: 0, model_rounds: [1] },
+      next: { node_id: extActor.nodeId, roles: ["actor"], games: ["go9"], live_sessions: staleSession, driver: "pytorch" },
+    };
+    const firstComplete = await (await ctx.request(`/api/v1/tasks/${play.lease_id}/complete`, { key: extActor.key, body: completeBody })).json() as any;
+    expect(firstComplete.next.discard_sessions).toEqual([run.id]);
+    expect(firstComplete.next.lease.payload.kind).toBe("self_play_batch");
+
+    const replayed = await (await ctx.request(`/api/v1/tasks/${play.lease_id}/complete`, { key: extActor.key, body: completeBody })).json() as any;
+    expect(replayed.next.discard_sessions).toEqual([run.id]);
+    expect(replayed.next.lease.lease_id).toBe(firstComplete.next.lease.lease_id);
   });
 });

@@ -23,7 +23,7 @@ import {
   type LearnerPlan,
   type SpeedSampleRow,
 } from "./planner";
-import { rollbackIfUnavailable, type LiveSession } from "./checkpoints";
+import { HANDOVER_MIN_CLIENT_VERSION, rollbackIfUnavailable, type LiveSession } from "./checkpoints";
 import { compareEvaluations, scheduleRepeat } from "./eval-comparisons";
 import { milestonePairCounts, type InternalResult } from "./eval-opponents";
 import type { Identity } from "./auth";
@@ -243,6 +243,7 @@ type NodeRow = {
   current_status: string | null;
   current_kind: string | null;
   current_started: string | null;
+  current_completed_at: string | null;
   current_run_id: string | null;
   current_release_session: number | string | null;
 };
@@ -251,7 +252,7 @@ async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:Worker
   const deny=(status:number,error:string,detail:Record<string,unknown>={})=>({denied:{status,body:{error,...detail}}});
   if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
   const node=await env.DB.prepare(`SELECT n.id,n.status,n.gpu_name,n.capabilities_json,n.current_lease_id,n.idle_next_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
-    l.run_id AS current_run_id, l.payload_json->>'$.release_session' AS current_release_session,
+    l.completed_at AS current_completed_at, l.run_id AS current_run_id, l.payload_json->>'$.release_session' AS current_release_session,
     (SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
     FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
   if(!node)return deny(404,"unknown_node",{message:"Worker node not found for this account."});
@@ -324,6 +325,7 @@ async function leasedTask(
   issued: string,
   payload: DispatchPayload,
   discardSessions: string[] = [],
+  supportsHandover = true,
 ) {
   const downloads = [
     payload.model_download,
@@ -341,7 +343,10 @@ async function leasedTask(
   await Promise.all(downloads.map(async file => {
     if (file) file.url = await issueBlobDownloadUrl(env, origin, file.url, issuedAt);
   }));
-  const heartbeatSec = payload.kind === "learn_round" ? LEARN_HEARTBEAT_INTERVAL_SEC : HEARTBEAT_INTERVAL_SEC;
+  const heartbeatSec =
+    payload.kind === "learn_round" && supportsHandover
+      ? LEARN_HEARTBEAT_INTERVAL_SEC
+      : HEARTBEAT_INTERVAL_SEC;
   return {
     lease: { lease_id: id, run_id: run, expires_at: expires, heartbeat_interval_sec: heartbeatSec, payload },
     retry_after_sec: 5,
@@ -352,13 +357,36 @@ async function leasedTask(
 
 async function replayHandoff(env: Env, origin: string, nodeId: string, parent: string) {
   const row = await env.DB.prepare(
-    `SELECT n.idle_next_json,l.id,l.run_id,l.expires_at,l.leased_at,l.payload_json->'$.reply' AS reply
+    `SELECT n.idle_next_json, n.capabilities_json, l.id, l.run_id, l.expires_at, l.leased_at,
+            l.payload_json->'$.reply' AS reply, l.payload_json->'$.discard_sessions' AS discard_sessions
      FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id AND l.status='leased' AND l.expires_at>?
        AND l.payload_json->>'$.parent'=? WHERE n.id=?`
   ).bind(new Date().toISOString(), parent, nodeId)
-    .first<{ idle_next_json: string | null; id: string | null; run_id: string; expires_at: string; leased_at: string; reply: string | null }>();
+    .first<{
+      idle_next_json: string | null;
+      capabilities_json: string | null;
+      id: string | null;
+      run_id: string;
+      expires_at: string;
+      leased_at: string;
+      reply: string | null;
+      discard_sessions: string | null;
+    }>();
   if (row?.id && row.reply) {
-    const body = await leasedTask(env, origin, row.id, row.run_id, row.expires_at, row.leased_at, JSON.parse(row.reply));
+    const caps = safeJsonParse(row.capabilities_json ?? "{}");
+    const clientVer = Number.isSafeInteger(caps.client_version) ? Number(caps.client_version) : 0;
+    const discard = row.discard_sessions ? (JSON.parse(row.discard_sessions) as string[]) : [];
+    const body = await leasedTask(
+      env,
+      origin,
+      row.id,
+      row.run_id,
+      row.expires_at,
+      row.leased_at,
+      JSON.parse(row.reply),
+      discard,
+      clientVer >= HANDOVER_MIN_CLIENT_VERSION,
+    );
     return { status: 200, body };
   }
   const idle = JSON.parse(row?.idle_next_json ?? "null");
@@ -373,10 +401,15 @@ export async function leaseNextTask(
   const access=await eligibleNode(env,identity,body.node_id,body.roles);
   if("denied" in access)return access.denied;
   const {node,capabilities}=access;
+  const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+  const supportsHandover = clientVersion >= HANDOVER_MIN_CLIENT_VERSION;
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + CONTACT_TTL_SEC * 1000).toISOString();
-  const learnExpiresIso = new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString();
+  const learnExpiresIso = supportsHandover
+    ? new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString()
+    : expiresIso;
+  const handoverGraceIso = new Date(now.getTime() - 120_000).toISOString();
 
   const locals = body.live_sessions ?? [];
   if ((!Array.isArray(body.live_sessions) && body.roles.includes("learner")) ||
@@ -410,10 +443,28 @@ export async function leaseNextTask(
     driver: body.driver ?? "pytorch", exclude_runs: body.exclude_runs });
   let seenBefore = new Date(now.getTime() - SEEN_INTERVAL_SEC * 1000).toISOString();
   await env.DB.prepare(
-      `UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE session_node=?1 AND NOT EXISTS
-       (SELECT 1 FROM json_each(?2) j WHERE j.value->>'$.run_id'=training_runs.id AND j.value->>'$.round'=current_round AND
-         j.value->>'$.epoch'=epoch AND j.value->>'$.session_id'=session_id) AND EXISTS (SELECT 1 FROM worker_nodes WHERE id=?1 AND current_lease_id IS ?3)`,
-    ).bind(node.id, JSON.stringify(locals), previous).run();
+      `UPDATE training_runs SET session_id=NULL, session_node=NULL
+       WHERE session_node=?1
+         AND NOT EXISTS (
+           SELECT 1 FROM json_each(?2) j
+           WHERE j.value->>'$.run_id'=training_runs.id
+             AND j.value->>'$.round'=current_round
+             AND j.value->>'$.epoch'=epoch
+             AND j.value->>'$.session_id'=session_id
+         )
+         AND NOT (
+           latest_resume_round < current_round
+           AND EXISTS (
+             SELECT 1 FROM task_leases hl
+             WHERE hl.run_id = training_runs.id AND hl.node_id = ?1
+               AND hl.role = 'learner' AND hl.status = 'completed'
+               AND hl.model_round = training_runs.current_round
+               AND hl.completed_at >= ?4
+               AND json_extract(hl.payload_json, '$.release_session') = 1
+           )
+         )
+         AND EXISTS (SELECT 1 FROM worker_nodes WHERE id=?1 AND current_lease_id IS ?3)`,
+    ).bind(node.id, JSON.stringify(locals), previous, handoverGraceIso).run();
 
   const discardSessions: string[] = [];
   const idle = async (reason: string, retry: number) => {
@@ -466,26 +517,43 @@ export async function leaseNextTask(
       run = await rollbackIfUnavailable(env.DB, run, nowIso) ?? run;
     candidates.push({ run, hasLocal, ...await runSupply(env.DB, run, now.getTime(), node.id) });
   }
-  // Inform the client about any resident learning sessions that are no longer owned by this node
-  // (e.g. after a zero-rollback handover to a faster GPU) so it can release resident VRAM immediately.
-  const runsById = new Map(runs.map((r) => [r.id, r]));
-  for (const local of locals) {
-    const r = runsById.get(local.run_id);
-    const stillOwned = Boolean(
-      r &&
-      r.status === "active" &&
-      r.session_node === node.id &&
-      r.session_id === local.session_id &&
-      r.epoch === local.epoch &&
-      r.current_round === local.round,
-    );
-    if (!stillOwned && !discardSessions.includes(local.run_id)) {
-      discardSessions.push(local.run_id);
+  // Inform v12+ clients about any resident learning sessions that are no longer owned by this node
+  // (e.g. after a zero-rollback handover, rollback, or completion) while preserving paused runs' sessions.
+  if (supportsHandover && locals.length > 0) {
+    const runsById = new Map(runs.map((r) => [r.id, r]));
+    const missingRunIds = [...new Set(locals.map((l) => l.run_id).filter((id) => !runsById.has(id)))];
+    const extraRunsById = new Map<
+      string,
+      { id: string; status: string; session_node: string | null; session_id: string | null; epoch: number; current_round: number }
+    >();
+    if (missingRunIds.length > 0) {
+      const { results: extraRuns } = await env.DB.prepare(
+        `SELECT id, status, session_node, session_id, epoch, current_round
+         FROM training_runs
+         WHERE id IN (SELECT value FROM json_each(?))`,
+      )
+        .bind(JSON.stringify(missingRunIds))
+        .all<{ id: string; status: string; session_node: string | null; session_id: string | null; epoch: number; current_round: number }>();
+      for (const er of extraRuns) extraRunsById.set(er.id, er);
+    }
+    for (const local of locals) {
+      const r = runsById.get(local.run_id) ?? extraRunsById.get(local.run_id);
+      const stillOwned = Boolean(
+        r &&
+        (r.status === "active" || r.status === "paused") &&
+        r.session_node === node.id &&
+        r.session_id === local.session_id &&
+        r.epoch === local.epoch &&
+        r.current_round === local.round,
+      );
+      if (!stillOwned && !discardSessions.includes(local.run_id)) {
+        discardSessions.push(local.run_id);
+      }
     }
   }
   const owned = candidates.filter((c) => c.hasLocal && hasMoreRounds(c.run));
   const holding = owned.length > 0;
-  if (holding) {
+  if (holding || (wantedRoles.has("learner") && supportsHandover)) {
     seenBefore = new Date(now.getTime() - SESSION_SEEN_INTERVAL_SEC * 1000).toISOString();
   }
   const ownerEta = Math.min(...owned.map((c) => c.eta));
@@ -535,6 +603,34 @@ export async function leaseNextTask(
     otherLearnerExistsCache = Boolean(found);
     return otherLearnerExistsCache;
   };
+  const hasOtherOnlineActor = async (run: TrainingRunRow): Promise<boolean> => {
+    if (onlineRowsCache !== null) {
+      return onlineRowsCache.some((r) => {
+        if (r.id === node.id || !r.dispatch_json) return false;
+        const d = safeJsonParse(r.dispatch_json);
+        if (!Array.isArray(d.roles) || !d.roles.includes("actor")) return false;
+        if (typeof d.driver === "string" && d.driver !== driver) return false;
+        if (typeof d.run_id === "string" && d.run_id && d.run_id !== run.id) return false;
+        if (Array.isArray(d.exclude_runs) && d.exclude_runs.includes(run.id)) return false;
+        if (Array.isArray(d.games) && d.games.length > 0 && !d.games.includes(run.game)) return false;
+        return true;
+      });
+    }
+    const found = await env.DB.prepare(
+      `SELECT 1 FROM worker_nodes
+       WHERE id <> ?1 AND status <> 'quarantined' AND dispatch_json IS NOT NULL
+         AND last_seen_at >= ?2
+         AND dispatch_json LIKE '%"actor"%'
+         AND COALESCE(dispatch_json->>'$.run_id', ?3) = ?3
+         AND COALESCE(dispatch_json->>'$.driver', ?4) = ?4
+         AND ?3 NOT IN (SELECT value FROM json_each(COALESCE(dispatch_json->'$.exclude_runs', '[]')))
+         AND (COALESCE(json_array_length(dispatch_json, '$.games'), 0) = 0 OR ?5 IN (SELECT value FROM json_each(dispatch_json, '$.games')))
+       LIMIT 1`,
+    )
+      .bind(node.id, onlineSince(now.getTime()), run.id, driver, run.game)
+      .first();
+    return Boolean(found);
+  };
   const loadOnlineRows = async (): Promise<OnlineNodeDbRow[]> => {
     if (onlineRowsCache !== null) return onlineRowsCache;
     const res = await env.DB.prepare(
@@ -557,7 +653,9 @@ export async function leaseNextTask(
     nodes: ClusterNode[];
     priors: GpuSpeedPriors;
     learnerPlan: LearnerPlan;
+    sessionLive: boolean;
   };
+  const speedRowsByRun = new Map<string, SpeedSampleRow[]>();
   const clusterByRun = new Map<string, RunClusterContext>();
   const getRunCluster = async (
     c: RunCandidate,
@@ -565,22 +663,26 @@ export async function leaseNextTask(
   ): Promise<RunClusterContext> => {
     const cached = clusterByRun.get(c.run.id);
     if (cached && !hasPendingEval) return cached;
-    const [rows, speedsRes] = await Promise.all([
-      loadOnlineRows(),
-      env.DB.prepare(
+    const loadSpeeds = async (): Promise<SpeedSampleRow[]> => {
+      const existing = speedRowsByRun.get(c.run.id);
+      if (existing) return existing;
+      const speedsRes = await env.DB.prepare(
         `SELECT s.node_id, w.gpu_name, s.learner_seconds, s.actor_seconds, s.actor_rows
          FROM node_run_speeds s
          LEFT JOIN worker_nodes w ON w.id = s.node_id
          WHERE s.run_id = ?`,
       )
         .bind(c.run.id)
-        .all<SpeedSampleRow>(),
-    ]);
-    const speedRows = speedsRes.results;
+        .all<SpeedSampleRow>();
+      speedRowsByRun.set(c.run.id, speedsRes.results);
+      return speedsRes.results;
+    };
+    const [rows, speedRows] = await Promise.all([loadOnlineRows(), loadSpeeds()]);
     const priors = computeGpuSpeedPriors(speedRows);
     const speedByNode = new Map(speedRows.map((s) => [s.node_id, s]));
     const engine = smoke ? null : GAME_CATALOG.find((g) => g.game_id === c.run.game)?.external_engine ?? null;
-    const sessionCutoff = sessionOnlineSince(now.getTime());
+    const v12SessionCutoff = sessionOnlineSince(now.getTime());
+    const legacySessionCutoff = onlineSince(now.getTime());
     const clusterNodes: ClusterNode[] = [];
 
     for (const r of rows) {
@@ -626,13 +728,15 @@ export async function leaseNextTask(
       const canPlayExt = !engine || (Array.isArray(extEngines) && extEngines.includes(engine));
       const intEval = caps.internal_eval === true;
       const oppPairs = intEval && caps.eval_opponent_pairs === true;
+      const nodeSupportsHandover = clientVer >= HANDOVER_MIN_CLIENT_VERSION;
+      const nodeSessionCutoff = nodeSupportsHandover ? v12SessionCutoff : legacySessionCutoff;
       const canLearn =
         (r.user_role === "admin" || r.can_learn === 1) &&
-        (isSelf || r.last_seen_at >= sessionCutoff);
+        (isSelf || r.last_seen_at >= nodeSessionCutoff);
       const canEvaluate = r.user_role === "admin" || r.can_evaluate === 1;
-      const activeSessionOwner = c.run.session_node === r.id && r.last_seen_at >= sessionCutoff;
+      const activeSessionOwner = c.run.session_node === r.id && r.last_seen_at >= nodeSessionCutoff;
       if (c.run.session_node === r.id && !activeSessionOwner && !isSelf) {
-        // Session holder already exceeded SESSION_TTL_SEC; do not count it as live learner.
+        // Session holder already exceeded its version-appropriate TTL; do not count it as live learner.
         continue;
       }
 
@@ -642,7 +746,7 @@ export async function leaseNextTask(
           other.status === "active" &&
           other.session_node === r.id &&
           other.session_id !== null &&
-          r.last_seen_at >= sessionCutoff,
+          r.last_seen_at >= nodeSessionCutoff,
       );
 
       clusterNodes.push({
@@ -655,6 +759,7 @@ export async function leaseNextTask(
         can_play_external: canPlayExt,
         internal_eval: intEval,
         eval_opponent_pairs: oppPairs,
+        can_handover: nodeSupportsHandover,
         busy: isSelf ? false : r.status === "online",
         holds_other_session: holdsOtherSession,
         active_role: isSelf ? null : (r.current_role as WorkerRole | null),
@@ -675,8 +780,9 @@ export async function leaseNextTask(
       rowsPerRound: Math.ceil(c.run.samples_per_round / Math.max(1, c.run.reuse)),
       priors,
       hasPendingEval,
+      currentRunId: c.run.id,
     });
-    const ctx = { nodes: clusterNodes, priors, learnerPlan };
+    const ctx = { nodes: clusterNodes, priors, learnerPlan, sessionLive };
     if (!hasPendingEval) clusterByRun.set(c.run.id, ctx);
     return ctx;
   };
@@ -692,8 +798,8 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false }: {
-        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean;
+      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null }: {
+        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null;
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
@@ -701,10 +807,12 @@ export async function leaseNextTask(
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
       const stored = {
         ...(parent ? { parent, reply: payload } : {}),
+        ...(discardSessions.length > 0 ? { discard_sessions: discardSessions } : {}),
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
         shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
         session_id: payload.session_id, upload_resume: payload.upload_resume,
         ...(payload.release_session ? { release_session: true } : {}),
+        ...(kind === "learn_round" && supportsHandover ? { heartbeat_ttl_sec: LEARN_LEASE_TTL_SEC } : {}),
         is_milestone: payload.is_milestone,
         ...(role === "actor"
           ? { config_overrides: overrides }
@@ -738,6 +846,7 @@ export async function leaseNextTask(
              AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
+           AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (SELECT COUNT(*) FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running') < ?23)
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1
              AND ((r.session_node IS ?15 AND r.session_id IS ?16)
                OR (?22 = 1 AND r.current_round = r.latest_resume_round))
@@ -751,7 +860,7 @@ export async function leaseNextTask(
                SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                  AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, leaseExpiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession)), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -766,7 +875,7 @@ export async function leaseNextTask(
       const [result] = await db.batch<{ leased_at: string }>(stmts);
       const granted = result.results[0];
       if (!granted) return null;
-      return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, leaseExpiresIso, granted.leased_at, payload, discardSessions) };
+      return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, leaseExpiresIso, granted.leased_at, payload, discardSessions, supportsHandover) };
     };
 
     if (phase === "verify" || phase === "evaluate") {
@@ -794,7 +903,12 @@ export async function leaseNextTask(
         WHERE prior.run_id=e.run_id AND prior.milestone<e.milestone AND prior.attempt=1
           AND u.status='committed' AND u.deleting=0 AND u.invalidated=0))`;
       const e = await env.DB.prepare(
-        `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256 FROM eval_results e
+        `SELECT e.*, u.size_bytes AS report_size, u.sha256 AS report_sha256,
+                CASE WHEN e.attempt > 1 THEN (
+                  SELECT first.node_id FROM eval_results first
+                  WHERE first.run_id = e.run_id AND first.milestone = e.milestone AND first.attempt = 1
+                ) ELSE NULL END AS original_node_id
+         FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
          WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.rejections < 3 AND
            (NOT ?3 OR ?10 OR e.opponents_json = '[]') AND
@@ -826,8 +940,11 @@ export async function leaseNextTask(
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
         opponents_json: string;
+        last_rejected_node: string | null;
+        original_node_id: string | null;
       }>();
       if (!e) continue;
+      let maxEvalConcurrency: number | null = null;
       if (!verify && run.status === "active") {
         const evalCounts = await env.DB.prepare(
           `SELECT SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
@@ -840,11 +957,41 @@ export async function leaseNextTask(
         const activeEvalCount = Number(evalCounts?.running ?? 0);
         const pendingEvalCount = Number(evalCounts?.pending ?? 0);
         const cluster = await getRunCluster(cand, true);
-        const selfNode = cluster.nodes.find((n) => n.id === node.id);
+        let canRunInternalOnly = false;
+        if (
+          engine &&
+          run.game === "xiangqi" &&
+          e.attempt === 1 &&
+          run.arm !== SMOKE_ARM &&
+          canAssignPairs &&
+          cluster.nodes.some(
+            (n) => n.id !== node.id && !n.can_play_external && n.internal_eval && n.eval_opponent_pairs,
+          )
+        ) {
+          const hasPrior = await env.DB.prepare(
+            `SELECT 1 FROM eval_results prior JOIN uploads u ON u.id = prior.checkpoint_key
+             WHERE prior.run_id = ?1 AND prior.milestone < ?2 AND prior.attempt = 1
+               AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
+             LIMIT 1`,
+          )
+            .bind(run.id, e.milestone)
+            .first();
+          canRunInternalOnly = Boolean(hasPrior);
+        }
+        const evalNodes: ClusterNode[] = cluster.nodes.map((n) => {
+          const canRunForMilestone =
+            n.can_evaluate &&
+            n.roles.includes("evaluator") &&
+            (!engine || n.can_play_external || (canRunInternalOnly && n.internal_eval && n.eval_opponent_pairs)) &&
+            (n.id === node.id || e.last_rejected_node !== n.id) &&
+            (e.attempt === 1 || e.original_node_id !== n.id);
+          return { ...n, can_evaluate_current: canRunForMilestone };
+        });
+        const selfNode = evalNodes.find((n) => n.id === node.id);
         if (selfNode) {
           const evalPlan = planEvaluation({
             requestingNode: selfNode,
-            allNodes: cluster.nodes,
+            allNodes: evalNodes,
             runStatus: run.status,
             activeEvalCount,
             pendingEvalCount,
@@ -852,7 +999,9 @@ export async function leaseNextTask(
             roundSeconds: run.round_seconds,
             priors: cluster.priors,
             reservedLearnerId: cluster.learnerPlan.bestNodeId,
+            currentRunId: run.id,
           });
+          maxEvalConcurrency = evalPlan.maxConcurrency;
           if (activeEvalCount >= evalPlan.maxConcurrency) continue;
           if (e.attempt === 1 && evalPlan.shouldYield) continue;
         }
@@ -911,19 +1060,40 @@ export async function leaseNextTask(
             filename: `model_r${o.milestone}.pt` } })) } : {}),
         config_overrides: overrides,
       };
-      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, { evalId: e.id, opponentsJson, needsPairs });
+      const result = await grant(payload, verify ? "learner" : "evaluator", null, e.milestone, {
+        evalId: e.id,
+        opponentsJson,
+        needsPairs,
+        maxEvalConcurrency: verify ? null : maxEvalConcurrency,
+      });
       if (result) return result;
     }
 
     // 2. Learner round step (strictly single active learner lease per run)
     if (phase === "learn" && wantedRoles.has("learner") && run.status === "active" && hasMoreRounds(run) &&
         (hasLocal || run.current_round === run.latest_resume_round)) {
-      const awaitingHandoverCommit =
-        hasLocal &&
-        run.latest_resume_round < run.current_round &&
-        node.current_status === "completed" &&
-        node.current_run_id === run.id &&
-        (node.current_release_session === 1 || node.current_release_session === "1" || node.current_release_session === "true");
+      let awaitingHandoverCommit = false;
+      if (hasLocal && run.latest_resume_round < run.current_round) {
+        const currentMatches =
+          node.current_status === "completed" &&
+          node.current_run_id === run.id &&
+          (node.current_release_session === 1 || node.current_release_session === "1" || node.current_release_session === "true") &&
+          Boolean(node.current_completed_at && node.current_completed_at >= handoverGraceIso);
+        if (currentMatches) {
+          awaitingHandoverCommit = true;
+        } else if (node.current_run_id !== run.id) {
+          const recentHandover = await env.DB.prepare(
+            `SELECT 1 FROM task_leases
+             WHERE run_id = ?1 AND node_id = ?2 AND role = 'learner' AND status = 'completed'
+               AND model_round = ?3 AND completed_at >= ?4
+               AND json_extract(payload_json, '$.release_session') = 1
+             LIMIT 1`,
+          )
+            .bind(run.id, node.id, run.current_round, handoverGraceIso)
+            .first();
+          awaitingHandoverCommit = Boolean(recentHandover);
+        }
+      }
       if (awaitingHandoverCommit) {
         handoverPending = true;
         continue;
@@ -935,7 +1105,7 @@ export async function leaseNextTask(
         let preemptSession = false;
 
         if (hasLocal) {
-          if (await hasOtherOnlineLearner()) {
+          if (supportsHandover && (await hasOtherOnlineLearner())) {
             const cluster = await getRunCluster(cand);
             const plan = cluster.learnerPlan;
             if (plan.shouldHandover) {
@@ -952,10 +1122,18 @@ export async function leaseNextTask(
           const cluster = await getRunCluster(cand);
           const plan = cluster.learnerPlan;
           if (run.session_node !== null) {
-            if (!(plan.canPreemptNow && plan.bestNodeId === node.id)) {
-              continue;
+            if (cluster.sessionLive) {
+              if (!(plan.canPreemptNow && plan.bestNodeId === node.id)) {
+                continue;
+              }
+              preemptSession = true;
+            } else {
+              // Session owner is offline and resume is already synced on R2: take over with zero rollback.
+              if (plan.bestNodeId !== null && plan.bestNodeId !== node.id) {
+                continue;
+              }
+              preemptSession = true;
             }
-            preemptSession = true;
           } else if (plan.bestNodeId !== null && plan.bestNodeId !== node.id) {
             continue;
           }
@@ -1075,7 +1253,6 @@ export async function leaseNextTask(
                 filename: `chunk_${ch.seq}_${ch.sha256.slice(0, 12)}.rc`,
               }))
             : [];
-          const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
           if (
             (resumeReplayChunks.length > 0 || models.some((m) => Boolean(m.base_object_key))) &&
             clientVersion < DELTA_MIN_CLIENT_VERSION
@@ -1155,22 +1332,33 @@ export async function leaseNextTask(
       }
       if (holding && wantedRoles.has("learner")) {
         // Protect <= 18 GiB GPUs (e.g. 4070 Ti SUPER 16 GiB) from co-running native self-play
-        // while holding a ~12.5 GiB resident CUDAGraph learner session whenever other actors exist.
-        if (!canCoRunActorWithSession(nodeVramMb, sustainedRowsPerSec > 0)) {
-          waitingEta = Math.min(waitingEta, ownerEta);
-          continue;
+        // while holding a ~12.5 GiB resident CUDAGraph learner session whenever other actors exist
+        // (including between active actor leases).
+        if (!canCoRunActorWithSession(nodeVramMb, true)) {
+          const hasOtherActors = sustainedRowsPerSec > 0 || (await hasOtherOnlineActor(run));
+          if (!canCoRunActorWithSession(nodeVramMb, hasOtherActors)) {
+            waitingEta = Math.min(waitingEta, ownerEta);
+            continue;
+          }
         }
-      } else if (wantedRoles.has("learner") && !isLearning) {
-        // If this node is the incoming preferred learner waiting for a handover or cold takeover
-        // and external actors already cover the next round, stay free to claim learning quickly.
-        const cachedCluster = clusterByRun.get(run.id);
+      } else if (
+        wantedRoles.has("learner") &&
+        supply.pending_rows + supply.in_flight_rows >= supply.needed_rows
+      ) {
+        // If this node is the incoming preferred learner waiting for a handover (including while
+        // the current holder finishes its final learn_round) or cold takeover, and external actors
+        // already cover the next round, stay free to claim learning quickly.
+        const cachedCluster =
+          clusterByRun.get(run.id) ??
+          (isLearning && run.session_node !== null ? await getRunCluster(cand) : undefined);
         if (
           cachedCluster &&
-          cachedCluster.learnerPlan.bestNodeId === node.id &&
-          (cachedCluster.learnerPlan.shouldHandover || run.session_node === null) &&
-          supply.pending_rows + supply.in_flight_rows >= supply.needed_rows
+          cachedCluster.learnerPlan.preferredNodeId === node.id &&
+          (cachedCluster.learnerPlan.shouldHandover ||
+            !cachedCluster.sessionLive ||
+            run.session_node === null)
         ) {
-          waitingEta = Math.min(waitingEta, cand.eta);
+          waitingEta = Math.min(waitingEta, isLearning ? 5 : cand.eta);
           continue;
         }
       }
@@ -1183,7 +1371,6 @@ export async function leaseNextTask(
         continue;
       }
       if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
-        const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
         if (run.latest_actor_is_delta === 1 && clientVersion < DELTA_MIN_CLIENT_VERSION) {
           continue;
         }
@@ -1245,10 +1432,21 @@ export async function heartbeatLease(
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const lease = await env.DB.prepare(
-    `SELECT id, run_id, role, status, expires_at, json_extract(payload_json, '$.kind') AS kind FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
+    `SELECT id, run_id, role, status, expires_at,
+            COALESCE(task_kind, json_extract(payload_json, '$.kind')) AS kind,
+            json_extract(payload_json, '$.heartbeat_ttl_sec') AS heartbeat_ttl_sec
+     FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<{ id: string; run_id: string; role: WorkerRole; status: string; expires_at: string; kind: string }>();
+    .first<{
+      id: string;
+      run_id: string;
+      role: WorkerRole;
+      status: string;
+      expires_at: string;
+      kind: string;
+      heartbeat_ttl_sec: number | null;
+    }>();
 
   if (!lease) {
     return { status: 404, body: { ok: false, cancel: true, expires_at: null } };
@@ -1265,10 +1463,13 @@ export async function heartbeatLease(
     return { status: 200, body: { ok: true, cancel: true, expires_at: null } };
   }
 
+  const ttlSec =
+    typeof lease.heartbeat_ttl_sec === "number" && Number.isFinite(lease.heartbeat_ttl_sec) && lease.heartbeat_ttl_sec > 0
+      ? lease.heartbeat_ttl_sec
+      : CONTACT_TTL_SEC;
   const now = new Date();
   const nowIso = now.toISOString();
-  const expiresIso = new Date(now.getTime() + CONTACT_TTL_SEC * 1000).toISOString();
-  const learnExpiresIso = new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString();
+  const expiresIso = new Date(now.getTime() + ttlSec * 1000).toISOString();
   const heartbeat = await env.DB.prepare(
       `UPDATE task_leases
        SET last_evals_done = ?, last_games_done = ?, last_sps = ?, heartbeat_at = ?, expires_at = ?
@@ -1877,8 +2078,21 @@ export async function completeLease(
     const actors = summarizeActors(ingested.map(v=>({...byId.get(v.shard_id)!,evals_verified:v.evals_verified,games_verified:v.games_verified})),run.current_round);
     const roundTelemetry=JSON.stringify({learner:telemetry,actors,before_learning:run.learned_at
       ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null});
-    const stmts = [up.commit, ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(observations.results.filter(s=>s.credited).map(s=>s.id))),
-      recordLearnerSpeed(db, run.id, lease.node_id, elapsed),
+    const isColdStartRound = payload.session_id === null && newRound > 1;
+    const coldOverhead =
+      (timings?.download ?? 0) +
+      (timings?.decompress ?? 0) +
+      (timings?.load_model ?? 0) +
+      (timings?.compile ?? 0);
+    const learnerSpeedSample = isColdStartRound
+      ? coldOverhead > 0 && elapsed > coldOverhead + 1
+        ? elapsed - coldOverhead
+        : null
+      : elapsed;
+    const stmts = [
+      up.commit,
+      ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(observations.results.filter(s=>s.credited).map(s=>s.id))),
+      ...(learnerSpeedSample !== null ? [recordLearnerSpeed(db, run.id, lease.node_id, learnerSpeedSample)] : []),
     ];
     const releaseOnSyncResume = Boolean(resumeArt && payload.release_session);
     stmts.push(
@@ -2167,8 +2381,8 @@ export async function commitResume(
       env.DB.prepare(
         `UPDATE training_runs
          SET latest_resume_key = ?1, latest_resume_sha256 = ?2, latest_resume_size = ?3, latest_resume_round = ?4,
-             session_node = CASE WHEN ?9 = 1 THEN NULL ELSE session_node END,
-             session_id = CASE WHEN ?9 = 1 THEN NULL ELSE session_id END,
+             session_node = CASE WHEN ?9 = 1 AND current_round = ?4 THEN NULL ELSE session_node END,
+             session_id = CASE WHEN ?9 = 1 AND current_round = ?4 THEN NULL ELSE session_id END,
              updated_at = ?5
          WHERE id = ?6 AND epoch = ?7
            AND (session_node IS NULL OR session_node = ?8)
@@ -2285,7 +2499,7 @@ export async function failLease(
 export async function releaseSessions(
   env: Env,
   identity: Identity,
-  body: { node_id: string; run_ids?: string[] },
+  body: { node_id: string; run_ids?: string[]; sessions?: LiveSession[] },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const owned = await env.DB.prepare(
     `SELECT id FROM worker_nodes WHERE id = ? AND user_id = ?`,
@@ -2295,37 +2509,80 @@ export async function releaseSessions(
   if (!owned) {
     return { status: 404, body: { error: "unknown_node" } };
   }
+  const hasSessionsField = Array.isArray(body.sessions);
+  const validSessions = hasSessionsField
+    ? body.sessions!
+        .filter(
+          (x): x is LiveSession =>
+            Boolean(x) &&
+            typeof x.run_id === "string" &&
+            x.run_id.length > 0 &&
+            typeof x.session_id === "string" &&
+            x.session_id.length > 0 &&
+            Number.isSafeInteger(x.epoch) &&
+            Number.isSafeInteger(x.round),
+        )
+        .slice(0, 32)
+    : [];
   const runIds = Array.isArray(body.run_ids)
     ? body.run_ids.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, 32)
     : [];
+  if (hasSessionsField && validSessions.length === 0) {
+    return { status: 200, body: { ok: true, released: 0 } };
+  }
   const nowIso = new Date().toISOString();
+  // Only clear dispatch_json if at least one matching synced session was actually released,
+  // preventing stale shutdown replays from wiping a restarted worker's dispatch state.
   const clearDispatch = env.DB.prepare(
-    `UPDATE worker_nodes SET dispatch_json = NULL, wait_reason = 'session_released' WHERE id = ?`,
+    `UPDATE worker_nodes SET dispatch_json = NULL, wait_reason = 'session_released'
+     WHERE id = ? AND changes() > 0`,
   ).bind(body.node_id);
-  const releaseStmt = runIds.length > 0
+  const releaseStmt = hasSessionsField
     ? env.DB.prepare(
         `UPDATE training_runs
          SET session_node = NULL, session_id = NULL, updated_at = ?1
          WHERE session_node = ?2
-           AND id IN (SELECT value FROM json_each(?3))
+           AND current_round = latest_resume_round
+           AND EXISTS (
+             SELECT 1 FROM json_each(?3) j
+             WHERE j.value->>'$.run_id' = training_runs.id
+               AND j.value->>'$.session_id' = training_runs.session_id
+               AND j.value->>'$.epoch' = training_runs.epoch
+               AND j.value->>'$.round' = training_runs.current_round
+           )
            AND NOT EXISTS (
              SELECT 1 FROM task_leases l
              WHERE l.run_id = training_runs.id AND l.role = 'learner' AND l.status = 'leased'
                AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
                AND l.expires_at > ?1
            )`,
-      ).bind(nowIso, body.node_id, JSON.stringify(runIds))
-    : env.DB.prepare(
-        `UPDATE training_runs
-         SET session_node = NULL, session_id = NULL, updated_at = ?1
-         WHERE session_node = ?2
-           AND NOT EXISTS (
-             SELECT 1 FROM task_leases l
-             WHERE l.run_id = training_runs.id AND l.role = 'learner' AND l.status = 'leased'
-               AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
-               AND l.expires_at > ?1
-           )`,
-      ).bind(nowIso, body.node_id);
+      ).bind(nowIso, body.node_id, JSON.stringify(validSessions))
+    : runIds.length > 0
+      ? env.DB.prepare(
+          `UPDATE training_runs
+           SET session_node = NULL, session_id = NULL, updated_at = ?1
+           WHERE session_node = ?2
+             AND current_round = latest_resume_round
+             AND id IN (SELECT value FROM json_each(?3))
+             AND NOT EXISTS (
+               SELECT 1 FROM task_leases l
+               WHERE l.run_id = training_runs.id AND l.role = 'learner' AND l.status = 'leased'
+                 AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
+                 AND l.expires_at > ?1
+             )`,
+        ).bind(nowIso, body.node_id, JSON.stringify(runIds))
+      : env.DB.prepare(
+          `UPDATE training_runs
+           SET session_node = NULL, session_id = NULL, updated_at = ?1
+           WHERE session_node = ?2
+             AND current_round = latest_resume_round
+             AND NOT EXISTS (
+               SELECT 1 FROM task_leases l
+               WHERE l.run_id = training_runs.id AND l.role = 'learner' AND l.status = 'leased'
+                 AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
+                 AND l.expires_at > ?1
+             )`,
+        ).bind(nowIso, body.node_id);
   const [res] = await env.DB.batch([releaseStmt, clearDispatch]);
   return { status: 200, body: { ok: true, released: res.meta.changes ?? 0 } };
 }

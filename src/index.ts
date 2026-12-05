@@ -308,6 +308,7 @@ const workerOnly = createMiddleware<HubEnv>(async (c, next) => {
 
 app.use("/api/v1/nodes/*", workerOnly);
 app.use("/api/v1/tasks/*", workerOnly);
+app.use("/api/v1/sessions/*", workerOnly);
 
 app.get("/api/v1/nodes/peers", async (c) => {
   const identity = c.get("identity");
@@ -427,9 +428,17 @@ app.post("/api/v1/tasks/:id/fail", async (c) => {
 });
 
 app.post("/api/v1/sessions/release", async (c) => {
-  const body = await readJson<{ node_id?: string; run_ids?: string[] }>(c.req.raw);
+  const body = await readJson<{
+    node_id?: string;
+    run_ids?: string[];
+    sessions?: { run_id: string; session_id: string; epoch: number; round: number }[];
+  }>(c.req.raw);
   if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
-  const res = await releaseSessions(c.env, c.get("identity"), { node_id: body.node_id, run_ids: body.run_ids });
+  const res = await releaseSessions(c.env, c.get("identity"), {
+    node_id: body.node_id,
+    run_ids: body.run_ids,
+    sessions: body.sessions,
+  });
   return Response.json(res.body, { status: res.status });
 });
 
