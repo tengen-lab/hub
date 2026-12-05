@@ -8,6 +8,8 @@ import { niceTicks } from "./chart";
 const FEW = 10;
 /** 尺子最多铺到总分两边这么远，再远的线头画成箭头 */
 const REACH = 1200;
+/** 只有一端的界限，朝没有界限的那边至少留这么宽 */
+const ROOM = 150;
 
 const signed = (v: number) => (v <= -0.5 ? "−" : v >= 0.5 ? "+" : "") + int(Math.abs(v));
 const plain = (v: number) => (v <= -0.5 ? "−" : "") + int(Math.abs(v));
@@ -52,14 +54,14 @@ function Row({ r, s, who, elo, onPick }: { r: ForestRow; s: Scale; who: string; 
     mark = (
       <>
         <i className="fp-open lo" style={{ left: 0, right: `calc(100% - ${s.x(r.hi)})` }} />
-        <i className="fp-arrow lo" style={{ left: s.x(r.hi) }} />
+        <i className="fp-arrow lo" style={{ left: `max(9px, ${s.x(r.hi)})` }} />
       </>
     );
   } else if (r.lo !== null) {
     mark = (
       <>
         <i className="fp-open hi" style={{ left: s.x(r.lo), right: 0 }} />
-        <i className="fp-arrow hi" style={{ left: s.x(r.lo) }} />
+        <i className="fp-arrow hi" style={{ left: `min(100% - 9px, ${s.x(r.lo)})` }} />
       </>
     );
   }
@@ -118,8 +120,9 @@ export function Forest({ rows, elo, pm, who, onPick, controls }: {
   if (!rows.length) return <p className="quiet">还没有对局。</p>;
   const swept = (r: ForestRow) => r.perf === null && !r.significant;
   const shown = rows.filter((r) => !swept(r));
-  // 尺子盖住画出来的点、两端都有的误差线、标出来的单侧界限和总分的误差带
-  const ends = [elo - pm, elo + pm, ...shown.flatMap((r) => [r.perf, r.lo, r.hi]).filter((v): v is number => v !== null)]
+  // 尺子盖住画出来的点、两端都有的误差线、标出来的单侧界限（朝没有界限的那边再留一段画箭头）和总分的误差带
+  const open = (r: ForestRow) => (r.lo === null && r.hi !== null ? r.hi - ROOM : r.hi === null && r.lo !== null ? r.lo + ROOM : null);
+  const ends = [elo - pm, elo + pm, ...shown.flatMap((r) => [r.perf, r.lo, r.hi, open(r)]).filter((v): v is number => v !== null)]
     .map((v) => Math.max(elo - REACH, Math.min(elo + REACH, v)));
   const low0 = Math.min(...ends), high0 = Math.max(...ends);
   const pad = Math.max((high0 - low0) * 0.04, 30);
