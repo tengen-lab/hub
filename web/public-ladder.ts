@@ -3,7 +3,7 @@ import type { LadderPlayer, PublicLadder } from "./types";
 import { int } from "./format";
 import { ELO, fit } from "../src/bradley-terry";
 import { LADDER_MIN_GAMES } from "../src/domain";
-import { halfWidth, ladderObservations, ratedPairs } from "../src/ladder-rating";
+import { halfWidth, ladderErrors, ladderObservations, preciseEnough, ratedPairs } from "../src/ladder-rating";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
@@ -116,16 +116,23 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
       provisional: games < MIN_GAMES,
     };
   });
+  const errors = ladderErrors(data.players, data.pairs);
   const z = (a: RatedPlayer, b: RatedPlayer) => (a.elo - b.elo) / ELO / Math.sqrt(variance(index.get(a.id)!, index.get(b.id)!));
 
   const groups = new Map<string, RatedPlayer[]>();
   for (const p of players) if (!p.retired) groups.set(p.engine, [...(groups.get(p.engine) ?? []), p]);
   const families = [...groups.values()].map((list): Family => {
     const round = (p: RatedPlayer) => p.milestone ?? 0;
+    const ours = list[0].run_id !== null;
+    // 天元按代定级：一代的每一档都下够盘数、误差也达标（和 Hub 换代同一条标准），这一代才算定级。
+    // 代表取最新定级那一代里分数最高的档，标题不会因为新一代某一档先下够盘数就来回跳；还在定级的新一代列在 entering。
+    // 外部引擎没有代，照旧取已下够盘数的档里分数最高的。
+    const settled = (p: RatedPlayer) => !p.provisional && (!ours || preciseEnough(errors.get(p.id)));
+    const done = [...new Set(list.map(round))].filter((r) => list.every((p) => round(p) !== r || settled(p)));
     const rated = list.filter((p) => !p.provisional);
-    const newest = Math.max(...(rated.length ? rated : list).map(round));
+    const newest = ours && done.length ? Math.max(...done) : Math.max(...(rated.length ? rated : list).map(round));
     // 同一轮里还在定级的档排在后面，不拿来当这一家的代表。
-    const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(a.provisional) - Number(b.provisional) || b.elo - a.elo);
+    const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(!settled(a)) - Number(!settled(b)) || b.elo - a.elo);
     const [best] = current;
     const past = list.filter((p) => round(p) < newest);
     const recent = new Set([...new Set(past.map(round))].sort((a, b) => b - a).slice(0, RECENT_GENERATIONS - 1));

@@ -67,6 +67,7 @@ function Standing({ lines, us, unit }: { lines: Line[]; us: RatedPlayer | undefi
         <i className="lad-dot" aria-hidden="true" />
         天元排第<b className="num">{rankText(me.rank)}</b>
         <small>共 {lines.length} {unit}</small>
+        {me.p.tag && <small className="standing-tier">{me.p.tag}</small>}
       </p>
       <dl>
         {gap(rivals.above, "前面是")}
