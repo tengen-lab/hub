@@ -188,6 +188,25 @@ it("keeps offering the generation on the ladder until every search budget of it 
   expect(lease.leases.every((l: any) => [l.first, l.second].some((id: string) => id.startsWith("live:r48@")))).toBe(true);
 });
 
+it("stops dispatching pairs whose outcome is no longer in doubt once they have met", async () => {
+  const { ctx, key } = await setup();
+  const db = ctx.env.DB;
+  const lease = async (ids: string[]) => (await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key, body: { game: "xiangqi", node_id: "cpu", count: 16, max_openings: 124, players: ids.map((id) => player(id, { engine: id[0] })) },
+  })).json<any>()).leases.map((l: any) => [l.first, l.second].sort().join("-"));
+  expect(await lease(["a@n10", "b@n10"])).toContain("a@n10-b@n10");
+  await db.prepare("DELETE FROM ladder_leases").run();
+  // a beat b 60-0 and close to a hundred openings are still unplayed: no more games for this pair.
+  await db.prepare("INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', 'a@n10', 'b@n10', 60, 0, 0, 1, 1)").run();
+  expect(await lease(["a@n10", "b@n10"])).toEqual([]);
+  // An even pair keeps playing, and a newcomer meets everyone once however lopsided it may turn out.
+  await db.prepare("INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', 'b@n10', 'c@n10', 30, 0, 30, 1, 1)").run();
+  const pairs = new Set(await lease(["a@n10", "b@n10", "c@n10", "d@n10"]));
+  expect(pairs.has("a@n10-b@n10")).toBe(false);
+  expect(pairs.has("b@n10-c@n10")).toBe(true);
+  expect(["a@n10-d@n10", "b@n10-d@n10", "c@n10-d@n10"].every((p) => pairs.has(p))).toBe(true);
+});
+
 it("lists our games against other engines, filtered in the path and scored from our side", async () => {
   const { ctx, post } = await setup();
   const db = ctx.env.DB;

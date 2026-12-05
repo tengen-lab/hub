@@ -15,6 +15,8 @@ export const MAX_LADDER_OPENINGS = 124; // openings_lo (0..61) + openings_hi (62
 const DEFAULT_LEASE_TTL_SEC = 1800;
 const MAX_LEASE_TTL_SEC = 14400;
 const MAX_LEASE_COUNT = 16;
+/** 按目前的分数，一方预期得分超过这个比例，这对选手交过手后就不再安排对局。 */
+const LADDER_DECIDED_SCORE = 0.97;
 
 const isGame = (game: unknown): game is string => GAME_CATALOG.some((g) => g.game_id === game);
 const text = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
@@ -647,6 +649,8 @@ export async function leaseLadderPairs(
         const ib = compIndex.get(b);
         if (ia !== undefined && ib !== undefined) {
           const p = sigmoid(bt.scores[ia] - bt.scores[ib]);
+          // 交过手、结果几乎没有悬念的一对不再下：每盘的信息量 p(1−p) 不到势均力敌时的八分之一，还很占对局机。
+          if (Math.max(p, 1 - p) > LADDER_DECIDED_SCORE) continue;
           gain = p * (1 - p) * bt.variance(ia, ib);
         } else {
           // 非主分量内部配对不抢占主分量高信息增益；真正跨分量的配对 total=0，会先被 unmet 选中。
