@@ -127,12 +127,14 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     // 天元按代定级：一代的每一档都下够盘数、误差也达标（和 Hub 换代同一条标准），这一代才算定级。
     // 代表取最新定级那一代里分数最高的档，标题不会因为新一代某一档先下够盘数就来回跳；还在定级的新一代列在 entering。
     // 外部引擎没有代，照旧取已下够盘数的档里分数最高的。
-    const settled = (p: RatedPlayer) => !p.provisional && (!ours || preciseEnough(errors.get(p.id)));
+    // Hub 已经换上更新的一代，说明这一代当时已经定级（或到了上榜时限），不再按现在的误差重判。
+    const latest = Math.max(...list.map(round));
+    const settled = (p: RatedPlayer) => !p.provisional && (!ours || round(p) < latest || preciseEnough(errors.get(p.id)));
     const done = [...new Set(list.map(round))].filter((r) => list.every((p) => round(p) !== r || settled(p)));
     const rated = list.filter((p) => !p.provisional);
     const newest = ours && done.length ? Math.max(...done) : Math.max(...(rated.length ? rated : list).map(round));
     // 同一轮里还在定级的档排在后面，不拿来当这一家的代表。
-    const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(!settled(a)) - Number(!settled(b)) || b.elo - a.elo);
+    const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(a.provisional) - Number(b.provisional) || Number(!settled(a)) - Number(!settled(b)) || b.elo - a.elo);
     const [best] = current;
     const past = list.filter((p) => round(p) < newest);
     const recent = new Set([...new Set(past.map(round))].sort((a, b) => b - a).slice(0, RECENT_GENERATIONS - 1));

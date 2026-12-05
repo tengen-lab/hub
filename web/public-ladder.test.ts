@@ -36,6 +36,16 @@ describe("public ladder", () => {
     expect(board.players.get("weak@n1")).toMatchObject({ ms: 20, games: 20_000, provisional: false });
   });
 
+  it("keeps a superseded generation as the headline even if its error has since grown, never a tier still being placed", () => {
+    const tier = (m: number, evals: number) => player(`n${m}@e${evals}`, { engine: "run_a", name: "A", run_id: "run_a", milestone: m, search_limit: `evals ${evals}` });
+    // Few games per pair: every tier is past 100 games but none is within the error target.
+    const data = ladder([[player("a@n1"), 0], [player("b@n1"), 300], [tier(16, 64), 100], [tier(16, 800), 250], [tier(32, 64), 150], [tier(32, 800), 400]], 26);
+    const thin = data.pairs.map((x) => (x.first === "n32@e800" || x.second === "n32@e800" ? { ...x, wins: x.wins / 13, losses: x.losses / 13 } : x));
+    const us = buildPublicBoard({ ...data, pairs: thin })!.families.find((f) => f.ours)!;
+    expect(us.best.id).toBe("n16@e800");
+    expect(us.entering.map((x) => x.id).sort()).toEqual(["n32@e64", "n32@e800"]);
+  });
+
   it("tells a checkpoint's search budgets apart and keeps a generation out of the headline until all its budgets are rated", () => {
     const deep = player("net32@e800", { engine: "run_a", name: "A", run_id: "run_a", milestone: 32, search_limit: "evals 800" });
     const data = ladder([[player("a@n1"), 0], [player("b@n1"), 100], [net(16), 50], [net(32), 60], [deep, 400]], 200);
