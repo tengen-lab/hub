@@ -4,7 +4,7 @@ import { int } from "./format";
 import { ELO, fit } from "../src/bradley-terry";
 import { LADDER_MIN_GAMES } from "../src/domain";
 import { halfWidth, ladderErrors, ladderObservations, preciseEnough, ratedPairs } from "../src/ladder-rating";
-import { eloOf, wilson } from "./strength";
+import { eloOf } from "./strength";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
@@ -251,7 +251,9 @@ export function outsidePoints(board: PublicBoard | null, runId: string, inside: 
 
 /**
  * 一名选手对一个对手的表现分：只看这一组对局，按得分率反推它该有多少分。和它的总分比，
- * 看对这个对手是正常发挥，还是明显偏强、偏弱。误差范围用得分率的 Wilson 区间（z = 2）换算。
+ * 看对这个对手是正常发挥，还是明显偏强、偏弱。误差范围用得分率的精确二项区间（Clopper-Pearson）换算：
+ * 画出来的是 95% 范围；要超出 99.8% 范围才算明显偏离（和漏斗图的两条控制线一样），
+ * 一次看十几二十个对手，按 95% 判会平均冒出一个假的，几盘棋的对手也不会因为区间算窄而被误判。
  */
 export interface ForestRow {
   /** 对手 */
@@ -277,9 +279,44 @@ export interface ForestRow {
   significant: boolean;
 }
 
-/** 对得分率 score 的对手 opp 下了 games 盘：表现分及范围。 */
-export function performance(opp: number, score: number, games: number): { perf: number | null; lo: number | null; hi: number | null } {
-  const [a, b] = wilson(score, games);
+/** 二项分布 P(X ≤ k)：n 盘、每盘赢的概率 p。 */
+function binomCdf(k: number, n: number, p: number): number {
+  if (k < 0) return 0;
+  if (k >= n) return 1;
+  if (p <= 0) return 1;
+  if (p >= 1) return 0;
+  // 对数里累加，几百盘时 (1 − p)^n 不会下溢成 0
+  const logs: number[] = [];
+  let t = n * Math.log1p(-p);
+  const step = Math.log(p) - Math.log1p(-p);
+  for (let i = 0; i <= k; i++) {
+    if (i > 0) t += Math.log((n - i + 1) / i) + step;
+    logs.push(t);
+  }
+  const top = Math.max(...logs);
+  return Math.min(1, Math.exp(top) * logs.reduce((s, v) => s + Math.exp(v - top), 0));
+}
+
+/** 得分率 score、games 盘的精确二项区间，置信度 1 − alpha。和棋算半盘：下界按向下取整、上界按向上取整，偏保守。 */
+export function exactInterval(score: number, games: number, alpha: number): [number, number] {
+  const k = score * games;
+  const kLo = Math.floor(k + 1e-9), kHi = Math.ceil(k - 1e-9);
+  const solve = (f: (p: number) => number) => {
+    let a = 0, b = 1;
+    for (let i = 0; i < 60; i++) { const m = (a + b) / 2; if (f(m) < 0) a = m; else b = m; }
+    return (a + b) / 2;
+  };
+  const lo = kLo <= 0 ? 0 : solve((p) => 1 - binomCdf(kLo - 1, games, p) - alpha / 2);
+  const hi = kHi >= games ? 1 : solve((p) => alpha / 2 - binomCdf(kHi, games, p));
+  return [lo, hi];
+}
+
+/** 判明显偏离用的置信度：99.8%，约三个标准差。 */
+export const FOREST_ALPHA = 0.002;
+
+/** 对得分率 score 的对手 opp 下了 games 盘：表现分及范围（默认 95%）。 */
+export function performance(opp: number, score: number, games: number, alpha = 0.05): { perf: number | null; lo: number | null; hi: number | null } {
+  const [a, b] = exactInterval(score, games, alpha);
   const at = (s: number) => {
     const e = eloOf(s);
     return Number.isFinite(e) ? opp + e : null;
@@ -297,7 +334,8 @@ export function forestRows(board: PublicBoard, me: RatedPlayer): ForestRow[] {
     .map(({ p, t }): ForestRow => {
       const score = scoreOf(t);
       const { perf, lo, hi } = performance(p.elo, score, t.games);
-      const side = lo !== null && lo > ref ? 1 : hi !== null && hi < ref ? -1 : 0;
+      const strict = performance(p.elo, score, t.games, FOREST_ALPHA);
+      const side = strict.lo !== null && strict.lo > ref ? 1 : strict.hi !== null && strict.hi < ref ? -1 : 0;
       const minus = (v: number | null) => (v === null ? null : v - ref);
       return {
         p, id: p.id, name: `${p.name} ${p.tag}`, t, score, expected: expected(ref - p.elo),

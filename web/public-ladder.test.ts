@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { gameRecord } from "./game-record";
 import {
-  buildPublicBoard, expected, type ForestRow, forestRows, forestSummary, flatRows, generations, limitText, outsidePoints, performance, rankText, RECENT_GENERATIONS,
+  buildPublicBoard, exactInterval, expected, FOREST_ALPHA, type ForestRow, forestRows, forestSummary, flatRows, generations, limitText, outsidePoints, performance, rankText, RECENT_GENERATIONS,
   thinkTime,
 } from "./public-ladder";
 import type { LadderPlayer, PublicLadder } from "./types";
@@ -201,13 +201,15 @@ describe("performance against each opponent", () => {
     const even = performance(500, 0.5, 2);
     expect(even.perf).toBeCloseTo(500, 9);
     expect(even.hi! - 500).toBeCloseTo(500 - even.lo!, 6);
-    expect(even.hi! - 500).toBeGreaterThan(390);
-    expect(even.hi! - 500).toBeLessThan(405);
+    // exact 95% interval of 1 out of 2 is about 1.3%–98.7%, so two games say almost nothing
+    expect(even.hi! - 500).toBeGreaterThan(740);
+    expect(even.hi! - 500).toBeLessThan(775);
     // 64% is about +100 over the opponent
     expect(performance(0, 0.64, 1000).perf).toBeCloseTo(100, -1);
     const lost = performance(500, 0, 20);
     expect([lost.perf, lost.lo]).toEqual([null, null]);
-    expect(lost.hi! - 500).toBeCloseTo(400 * Math.log10(1 / 5), 6); // Wilson upper end is 1/6 at 0 of 20
+    const top = 1 - 0.025 ** (1 / 20); // exact upper end at 0 of 20
+    expect(lost.hi! - 500).toBeCloseTo(400 * Math.log10(top / (1 - top)), 4);
     const won = performance(500, 1, 20);
     expect([won.perf, won.hi]).toEqual([null, null]);
     expect(won.lo! - 500).toBeCloseTo(-(lost.hi! - 500), 6);
@@ -249,6 +251,18 @@ describe("performance against each opponent", () => {
     expect(theirs).toContain("net32");
     expect(theirs).not.toContain("net8");
     expect(theirs).not.toContain("b@n1");
+  });
+
+  it("does not flag a split pair of games against a far stronger or weaker opponent", () => {
+    const data = ladder([[player("a@n1"), 0], [player("b@n1"), 300], [player("strong@n1"), 1000], [player("weak@n1"), -400],
+      [player("net@e64", { engine: "run_a", name: "A", run_id: "run_a", milestone: 8, search_limit: "evals 64" }), 300]], 400);
+    const pairs = data.pairs.filter((x) => !["strong@n1", "weak@n1"].some((o) => [x.first, x.second].includes(o) && [x.first, x.second].includes("net@e64")));
+    pairs.push({ first: "net@e64", second: "strong@n1", wins: 1, draws: 0, losses: 1, first_ms: 1, second_ms: 1 },
+      { first: "net@e64", second: "weak@n1", wins: 1, draws: 0, losses: 1, first_ms: 1, second_ms: 1 });
+    const board = buildPublicBoard({ ...data, pairs })!;
+    const rows = forestRows(board, board.players.get("net@e64")!);
+    expect(rows.filter((r) => ["strong@n1", "weak@n1"].includes(r.id)).map((r) => r.significant)).toEqual([false, false]);
+    expect(exactInterval(0.5, 2, FOREST_ALPHA)[0]).toBeLessThan(0.001);
   });
 
   it("sums up in one sentence, naming at most the two largest deviations", () => {
