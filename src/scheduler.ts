@@ -639,8 +639,8 @@ export async function leaseNextTask(
               p.role AS user_role, p.can_learn, p.can_evaluate
        FROM node_presence n
        JOIN user_profiles p ON p.user_id = n.user_id
-       WHERE n.status <> 'quarantined' AND n.last_seen_at >= ?1
-         AND (n.id = ?2 OR n.dispatch_json IS NOT NULL)
+       WHERE n.status <> 'quarantined'
+         AND (n.id = ?2 OR (n.last_seen_at >= ?1 AND n.dispatch_json IS NOT NULL))
          AND p.approval_status = 'approved' AND p.verification_reason IS NULL`,
     )
       .bind(onlineSince(now.getTime()), node.id)
@@ -1330,21 +1330,20 @@ export async function leaseNextTask(
       if (handoverPending && hasLocal) {
         continue;
       }
-      if (holding && wantedRoles.has("learner")) {
+      const holdsAnySession = holding || locals.some((l) => !discardSessions.includes(l.run_id));
+      if (holdsAnySession && wantedRoles.has("learner")) {
         // Protect <= 18 GiB GPUs (e.g. 4070 Ti SUPER 16 GiB) from co-running native self-play
         // while holding a ~12.5 GiB resident CUDAGraph learner session whenever other actors exist
-        // (including between active actor leases).
+        // (including between active actor leases or while holding a paused run's session).
         if (!canCoRunActorWithSession(nodeVramMb, true)) {
           const hasOtherActors = sustainedRowsPerSec > 0 || (await hasOtherOnlineActor(run));
           if (!canCoRunActorWithSession(nodeVramMb, hasOtherActors)) {
-            waitingEta = Math.min(waitingEta, ownerEta);
+            if (holding) waitingEta = Math.min(waitingEta, ownerEta);
             continue;
           }
         }
-      } else if (
-        wantedRoles.has("learner") &&
-        supply.pending_rows + supply.in_flight_rows >= supply.needed_rows
-      ) {
+      }
+      if (!holding && wantedRoles.has("learner") && supply.pending_rows + supply.in_flight_rows >= supply.needed_rows) {
         // If this node is the incoming preferred learner waiting for a handover (including while
         // the current holder finishes its final learn_round) or cold takeover, and external actors
         // already cover the next round, stay free to claim learning quickly.
