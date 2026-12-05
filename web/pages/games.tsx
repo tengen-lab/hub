@@ -89,7 +89,7 @@ function Library({ games }: { games: string[] }) {
     counts.win += x.wins; counts.draw += x.draws; counts.loss += x.losses;
     counts.all += x.wins + x.draws + x.losses;
   }
-  const total = counts[filter.result];
+  const total = data?.available_games ?? counts[filter.result];
   const size = data?.page_size ?? 1;
   const from = (filter.page - 1) * size;
   const option = (key: LibraryFilter["result"], text: string) => [key, <>{text} <span className="num">{int(counts[key])}</span></>] as const;

@@ -230,9 +230,10 @@ it("archives old games as immutable R2 chunks, preserves library tallies, accoun
     [0, "mate"], [4, "rules"], [5, "rules"], [6, "mate"], [7, "resign"], [9, "resign"],
   ]);
 
-  // Public library tally must still reflect full 4W / 3D / 2L from ladder_pairs, NOT 2W/2D/2L!
+  // Public library tally must still reflect full 4W / 3D / 2L from ladder_pairs, while available_games matches the 6 browsable hot rows!
   const lib = await (await ctx.request("/api/v1/ladder/library/xiangqi/rivals/all/all/all/1")).json<any>();
   expect(lib.tally).toEqual([{ opponent: "象眼", wins: 4, draws: 3, losses: 2 }]);
+  expect(lib.available_games).toBe(6);
   expect(lib.games).toHaveLength(6);
 
   // Public archives API lists immutable chunks and signed download serves all 13 games.
@@ -262,6 +263,13 @@ it("archives old games as immutable R2 chunks, preserves library tallies, accoun
     body: "{bad-json",
   } as any);
   expect(badJsonRes.status).toBe(400);
+
+  // retention_days=0 is rejected to avoid wiping the entire hot table by mistake.
+  const zeroRetRes = await ctx.request("/api/v1/admin/ladder/archive", {
+    cookie: admin.cookie,
+    body: { game: "xiangqi", retention_days: 0 },
+  });
+  expect(zeroRetRes.status).toBe(400);
 
   const adminRes = await ctx.request("/api/v1/admin/ladder/archive", {
     cookie: admin.cookie,
@@ -369,13 +377,22 @@ it("dispatches disjoint distributed leases with valid checkpoints, BT orientatio
     ["b@n10", "a@n10", 0],
   ]);
 
-  // Renew Node 1's lease extends expires_at.
+  // Renew Node 1's lease extends expires_at and returns renewed_ids; shorter TTL never shrinks existing expiry.
   const renewRes = await ctx.request("/api/v1/ladder-runner/lease/renew", {
     key,
     body: { node_id: "cpu-node-1", lease_ids: lease1.leases.map((l: any) => l.lease_id), lease_ttl_sec: 3600 },
   });
   expect(renewRes.status).toBe(200);
-  expect(await renewRes.json()).toMatchObject({ ok: true, renewed: 2 });
+  const renewBody = await renewRes.json<any>();
+  expect(renewBody).toMatchObject({ ok: true, renewed: 2 });
+  expect(renewBody.renewed_ids.sort()).toEqual(lease1.leases.map((l: any) => l.lease_id).sort());
+  const beforeShortExp = await db.prepare("SELECT expires_at FROM ladder_leases WHERE id = ?1").bind(lease1.leases[0].lease_id).first<string>("expires_at");
+  await ctx.request("/api/v1/ladder-runner/lease/renew", {
+    key,
+    body: { node_id: "cpu-node-1", lease_ids: [lease1.leases[0].lease_id], lease_ttl_sec: 60 },
+  });
+  const afterShortExp = await db.prepare("SELECT expires_at FROM ladder_leases WHERE id = ?1").bind(lease1.leases[0].lease_id).first<string>("expires_at");
+  expect(afterShortExp).toBe(beforeShortExp);
 
   // Node 2 gets opening=1 (disjoint from Node 1).
   const lease2 = await (await ctx.request("/api/v1/ladder-runner/lease", {

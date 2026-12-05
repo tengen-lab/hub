@@ -206,6 +206,8 @@ export interface LibraryGame {
 
 export interface GameLibrary {
   page_size: number;
+  /** 当前筛选条件下热表中实际可翻页浏览的棋谱总数（历史总战绩见 tally） */
+  available_games?: number;
   /** 按对手汇总，只受结束方式的筛选影响，不受结果和对手影响 */
   tally: { opponent: string; wins: number; draws: number; losses: number }[];
   games: LibraryGame[];

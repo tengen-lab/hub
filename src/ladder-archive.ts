@@ -193,7 +193,7 @@ export async function archiveLadderGames(
 ): Promise<ArchiveRunSummary> {
   const now = opts.now ?? Date.now();
   const retentionDays = opts.retentionDays ?? LADDER_HOT_DAYS;
-  const maxGames = Math.min(2000, Math.max(1, opts.maxGames ?? LADDER_ARCHIVE_BATCH_LIMIT));
+  const maxGames = Math.min(LADDER_ARCHIVE_BATCH_LIMIT, Math.max(1, opts.maxGames ?? LADDER_ARCHIVE_BATCH_LIMIT));
   const cutoffMs = now - retentionDays * DAY_MS;
   const cutoffIso = new Date(cutoffMs).toISOString();
 
@@ -354,46 +354,57 @@ export async function archiveLadderGames(
           else pruneTuples.push([r.first, r.second, r.opening]);
         }
 
-        // 所有 D1 变更通过 json_each 打包为极少语句并在同一个 batch 内原子提交，避免半提交留下多条旧精选。
+        // 所有 D1 变更通过 json_each 打包为极少语句并在同一个 batch 内原子提交，并校验归档锁仍由本任务持有。
         const stmts: D1PreparedStatement[] = [
           env.DB.prepare(
             `INSERT INTO ladder_archives (object_key, game, month, sha256, size_bytes, game_count, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-          ).bind(objectKey, game, month, digest, gz.byteLength, records.length, nowIso),
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE EXISTS (SELECT 1 FROM ladder_archive_locks WHERE game = ?2 AND owner = ?8)`,
+          ).bind(objectKey, game, month, digest, gz.byteLength, records.length, nowIso, owner),
         ];
 
         for (const slice of chunkArray(pinTuples, JSON_CHUNK)) {
           stmts.push(
             env.DB.prepare(
               `UPDATE ladder_games SET archived_month = ?1, pinned = 1
-               WHERE (first, second, opening) IN (
-                 SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?2) j
-               )`,
-            ).bind(month, JSON.stringify(slice)),
+               WHERE archived_month IS NULL
+                 AND EXISTS (SELECT 1 FROM ladder_archive_locks WHERE game = ?2 AND owner = ?3)
+                 AND (first, second, opening) IN (
+                   SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?4) j
+                 )`,
+            ).bind(month, game, owner, JSON.stringify(slice)),
           );
         }
         for (const slice of chunkArray(pruneTuples, JSON_CHUNK)) {
           stmts.push(
             env.DB.prepare(
               `DELETE FROM ladder_games
-               WHERE (first, second, opening) IN (
-                 SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?1) j
-               )`,
-            ).bind(JSON.stringify(slice)),
+               WHERE archived_month IS NULL
+                 AND EXISTS (SELECT 1 FROM ladder_archive_locks WHERE game = ?1 AND owner = ?2)
+                 AND (first, second, opening) IN (
+                   SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?3) j
+                 )`,
+            ).bind(game, owner, JSON.stringify(slice)),
           );
         }
         for (const slice of chunkArray(unpinDeletes, JSON_CHUNK)) {
           stmts.push(
             env.DB.prepare(
               `DELETE FROM ladder_games
-               WHERE archived_month IS NOT NULL AND (first, second, opening) IN (
-                 SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?1) j
-               )`,
-            ).bind(JSON.stringify(slice)),
+               WHERE archived_month IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM ladder_archive_locks WHERE game = ?1 AND owner = ?2)
+                 AND (first, second, opening) IN (
+                   SELECT j.value->>'$[0]', j.value->>'$[1]', CAST(j.value->>'$[2]' AS INTEGER) FROM json_each(?3) j
+                 )`,
+            ).bind(game, owner, JSON.stringify(slice)),
           );
         }
 
-        await env.DB.batch(stmts);
+        const batchRes = await env.DB.batch(stmts);
+        if ((batchRes[0].meta.changes ?? 0) === 0) {
+          summary.skipped_locked = true;
+          break;
+        }
 
         summary.archived_games += records.length;
         summary.pinned_games += pinTuples.length;
@@ -417,7 +428,7 @@ export async function archiveLadderGames(
 export async function listLadderArchives(env: Env, origin: string, game: string): Promise<LadderArchive[]> {
   const { results } = await env.DB.prepare(
     `SELECT game, month, object_key, sha256, size_bytes, game_count, created_at
-     FROM ladder_archives WHERE game = ?1 ORDER BY month DESC, created_at DESC`,
+     FROM ladder_archives WHERE game = ?1 ORDER BY month DESC, created_at DESC LIMIT 500`,
   )
     .bind(game)
     .all<LadderArchive>();

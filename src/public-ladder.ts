@@ -260,14 +260,16 @@ export async function renewLadderLeases(
   }
   const nowIso = new Date(now).toISOString();
   const expiresIso = new Date(now + (lease_ttl_sec as number) * 1000).toISOString();
-  const res = await env.DB.prepare(
-    `UPDATE ladder_leases SET expires_at = ?1
+  const { results } = await env.DB.prepare(
+    `UPDATE ladder_leases SET expires_at = CASE WHEN expires_at > ?1 THEN expires_at ELSE ?1 END
      WHERE node_id = ?2 AND user_id = ?3 AND expires_at > ?4
-       AND id IN (SELECT value FROM json_each(?5))`,
+       AND id IN (SELECT value FROM json_each(?5))
+     RETURNING id`,
   )
     .bind(expiresIso, node_id, identity.id, nowIso, JSON.stringify(lease_ids))
-    .run();
-  return Response.json({ ok: true, renewed: res.meta.changes ?? 0, expires_at: expiresIso });
+    .all<{ id: string }>();
+  const renewedIds = results.map((r) => r.id);
+  return Response.json({ ok: true, renewed: renewedIds.length, renewed_ids: renewedIds, expires_at: expiresIso });
 }
 
 interface PairRowWithMask extends LadderPair {

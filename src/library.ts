@@ -58,14 +58,18 @@ export async function getLibrary(env: Env, p: { game: string; kind: string; resu
     ? RIVALS_ALL_TALLY
     : `SELECT opponent, SUM(score=1) AS wins, SUM(score=0.5) AS draws, SUM(score=0) AS losses
       FROM (${source}) GROUP BY opponent ORDER BY COUNT(*) DESC, opponent`;
-  const [tally, games] = await env.DB.batch<Record<string, unknown>>([
+  const [tally, games, available] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(tallySql).bind(p.game),
     env.DB.prepare(`SELECT g.*, r.arm FROM (${source}) g LEFT JOIN training_runs r ON r.id=g.run_id
       WHERE (?2 IS NULL OR g.score=?2) AND (?3='all' OR g.opponent=?3) ORDER BY g.at DESC, g.id LIMIT ${LIBRARY_PAGE} OFFSET ?4`)
       .bind(p.game, SCORE[p.result] ?? null, p.opponent, (page - 1) * LIBRARY_PAGE),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM (${source}) g
+      WHERE (?2 IS NULL OR g.score=?2) AND (?3='all' OR g.opponent=?3)`)
+      .bind(p.game, SCORE[p.result] ?? null, p.opponent),
   ]);
   return {
     page_size: LIBRARY_PAGE,
+    available_games: Number(available.results[0]?.n ?? 0),
     tally: tally.results as unknown as GameLibrary["tally"],
     games: games.results.map((g) => ({ ...g, first: Boolean(g.first), moves: JSON.parse(String(g.moves)) })) as unknown as LibraryGame[],
   };

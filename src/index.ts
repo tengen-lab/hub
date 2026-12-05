@@ -486,10 +486,10 @@ app.post("/api/v1/admin/ladder/archive", async (c) => {
   if (body.game !== undefined && (typeof body.game !== "string" || !GAME_CATALOG.some((g) => g.game_id === body.game))) {
     return c.json({ error: "unknown_game" }, 400);
   }
-  if (body.retention_days !== undefined && (!Number.isInteger(body.retention_days) || (body.retention_days as number) < 0 || (body.retention_days as number) > 3650)) {
+  if (body.retention_days !== undefined && (!Number.isInteger(body.retention_days) || (body.retention_days as number) < 1 || (body.retention_days as number) > 3650)) {
     return c.json({ error: "invalid_retention_days" }, 400);
   }
-  if (body.max_games !== undefined && (!Number.isInteger(body.max_games) || (body.max_games as number) < 1 || (body.max_games as number) > 2000)) {
+  if (body.max_games !== undefined && (!Number.isInteger(body.max_games) || (body.max_games as number) < 1 || (body.max_games as number) > 500)) {
     return c.json({ error: "invalid_max_games" }, 400);
   }
   const summary = await archiveLadderGames(c.env, {
@@ -583,10 +583,13 @@ export default {
     ]);
     const [deleted, archived] = await Promise.all([
       sweepArtifacts(env, now),
-      archiveLadderGames(env, { now }).catch((err) => {
-        console.error("ladder archive failed:", err);
-        return null;
-      }),
+      // 每天 UTC 01:00 归档一次（与 UTC 00:00 的存储盘点错峰），避免每小时生成过多碎块。
+      new Date(now).getUTCHours() === 1
+        ? archiveLadderGames(env, { now }).catch((err) => {
+            console.error("ladder archive failed:", err);
+            return null;
+          })
+        : Promise.resolve(null),
       compareNodes(env.DB),
     ]);
     await pruneTrainingHistory(env.DB, now);
