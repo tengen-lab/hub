@@ -117,6 +117,27 @@ export interface LadderConditions {
   threads: number;
   hash_mb: number;
   openings: number;
+  precision?: string;
+  symmetry_cache?: boolean;
+}
+
+export interface LadderArchive {
+  game: string;
+  month: string;
+  object_key: string;
+  sha256: string;
+  size_bytes: number;
+  game_count: number;
+  updated_at: string;
+  download?: string;
+}
+
+export interface LadderLeaseItem {
+  lease_id: string;
+  first: string;
+  second: string;
+  opening: number;
+  expires_at: string;
 }
 
 export interface LadderPlayer {

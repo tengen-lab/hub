@@ -36,7 +36,8 @@ import {
 } from "./auth";
 import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
-import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
+import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
+import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -145,6 +146,13 @@ app.get("/api/v1/runs/:id{.*}", async (c) => {
   if (!runId || runId.includes("/")) return c.json({ error: "Invalid run id" }, 400);
   const detail = await getRunDetail(c.env, runId);
   return detail ? c.json(detail) : c.json({ error: "Run not found" }, 404);
+});
+
+app.get("/api/v1/ladder/archives/:game", async (c) => {
+  const game = c.req.param("game");
+  if (!GAME_CATALOG.some((g) => g.game_id === game)) return c.json({ error: "unknown_game" }, 404);
+  const archives = await listLadderArchives(c.env, new URL(c.env.BETTER_AUTH_URL).origin, game);
+  return c.json({ game, archives });
 });
 
 app.get("/api/v1/ladder/:game", async (c) => {
@@ -436,6 +444,10 @@ app.get("/api/v1/ladder-runner/checkpoints/:game", async (c) =>
   c.json(await ladderCheckpoints(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.req.param("game"))),
 );
 
+app.post("/api/v1/ladder-runner/lease", async (c) =>
+  leaseLadderPairs(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.get("identity"), (await readJson(c.req.raw)) ?? {}),
+);
+
 app.post("/api/v1/ladder-runner/results", async (c) => saveLadderResults(c.env, (await readJson(c.req.raw)) ?? {}));
 
 // ---------------------------------------------------------------- 管理：管理员的网页登录或管理密钥；领任务的密钥不行。用法见 docs/admin-api.md
@@ -452,6 +464,25 @@ app.get("/api/v1/admin/telemetry/tasks",c=>exportTasks(c.env.DB,new URL(c.req.ur
 
 app.get("/api/v1/admin/storage", async (c) => c.json(await getStorage(c.env)));
 app.post("/api/v1/admin/storage/cleanup", async (c) => cleanupStorage(c.env,c.get("identity"),(await readJson(c.req.raw))??{}));
+
+app.post("/api/v1/admin/ladder/archive", async (c) => {
+  const body = (await readJson<{ game?: unknown; hot_days?: unknown; max_games?: unknown }>(c.req.raw)) ?? {};
+  if (body.game !== undefined && (typeof body.game !== "string" || !GAME_CATALOG.some((g) => g.game_id === body.game))) {
+    return c.json({ error: "unknown_game" }, 400);
+  }
+  if (body.hot_days !== undefined && (!Number.isInteger(body.hot_days) || (body.hot_days as number) < 0 || (body.hot_days as number) > 3650)) {
+    return c.json({ error: "invalid_hot_days" }, 400);
+  }
+  if (body.max_games !== undefined && (!Number.isInteger(body.max_games) || (body.max_games as number) < 1 || (body.max_games as number) > 2000)) {
+    return c.json({ error: "invalid_max_games" }, 400);
+  }
+  const summary = await archiveLadderGames(c.env, {
+    game: body.game as string | undefined,
+    hotDays: body.hot_days as number | undefined,
+    maxGames: body.max_games as number | undefined,
+  });
+  return c.json({ ok: true, ...summary });
+});
 
 app.get("/api/v1/admin/state", async (c) => c.json(await getAdminState(c.env)));
 
@@ -519,9 +550,14 @@ export default {
   async scheduled(_event, env) {
     const now=_event.scheduledTime || Date.now();
     await reconcileStorage(env,now,new Date(now).getUTCHours()===0);
-    await sweepExpiredLeases(env.DB);
-    const [deleted] = await Promise.all([sweepArtifacts(env, now), compareNodes(env.DB)]);
+    await Promise.all([sweepExpiredLeases(env.DB), sweepExpiredLadderLeases(env.DB, now)]);
+    const [deleted, archived] = await Promise.all([
+      sweepArtifacts(env, now),
+      archiveLadderGames(env, { now }),
+      compareNodes(env.DB),
+    ]);
     await pruneTrainingHistory(env.DB, now);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
+    if (archived.archived_games) console.log(`ladder archive: archived ${archived.archived_games}, pruned ${archived.pruned_games}, pinned ${archived.pinned_games}`);
   },
 } satisfies ExportedHandler<Env>;

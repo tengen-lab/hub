@@ -49,6 +49,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 解除普通账号校验限制 | `POST /api/v1/admin/users/:id/verification/release` | 空对象。清零账号与名下所有节点的证据，适用于触发节点已删除的情况 |
 | 建邀请码 | `POST /api/v1/admin/invites` | `note`、`max_uses`（默认 5）、`grants_learn`（默认否）、`code`（不填则自动生成） |
 | 隔离、解除隔离节点 | `POST /api/v1/admin/nodes/:id/quarantine` | `quarantined`：`true` 或 `false` |
+| 触发天梯棋谱归档 | `POST /api/v1/admin/ladder/archive` | `game`、`max_games`（默认 500）、`retention_days`（默认 14）均可选。把尚未归档的 `ladder_games` 合并写入 R2 按月 `.jsonl.gz`，刷新各配对精选保留局，并清理超过保留期的非精选明细 |
 
 `self_check_failure` 显示最近一次设备自查或校验方对照失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
 

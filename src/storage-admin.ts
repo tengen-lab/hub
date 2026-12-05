@@ -84,6 +84,7 @@ function claimOrphans(db: D1Database, observed: {key:string;bytes:number}[], now
       size_bytes=(SELECT j.value->>'$.bytes' FROM json_each(?2) j WHERE j.value->>'$.key'=o.object_key)
     WHERE o.object_key IN (SELECT value->>'$.key' FROM json_each(?2)) AND (o.deleting=0 OR o.claimed_at<=?3)
       AND o.uploaded_at<=?3 AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted')
+      AND NOT EXISTS(SELECT 1 FROM ladder_archives a WHERE a.object_key=o.object_key)
     RETURNING '@orphan/'||object_key AS id,object_key,size_bytes AS bytes`)
     .bind(operation,JSON.stringify(observed),new Date(now-DAY).toISOString(),new Date(now).toISOString());
 }
@@ -139,7 +140,8 @@ export async function cleanupStorage(
     `WITH wanted AS (SELECT value AS id FROM json_each(?))
     SELECT w.id,f.run_id,COALESCE(f.stored_bytes,o.size_bytes,0) AS bytes,COALESCE(f.breaks_resume,0) AS breaks_resume,
       CASE WHEN f.id IS NOT NULL THEN f.protection WHEN o.object_key IS NULL THEN 'unknown_file' WHEN o.deleting AND o.claimed_at>?2 THEN 'deleting'
-       WHEN o.uploaded_at>?2 THEN 'orphan_too_new' WHEN EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted') THEN 'registered' END AS protection
+       WHEN o.uploaded_at>?2 THEN 'orphan_too_new' WHEN EXISTS(SELECT 1 FROM uploads u WHERE u.id=o.object_key AND u.status<>'deleted')
+       OR EXISTS(SELECT 1 FROM ladder_archives a WHERE a.object_key=o.object_key) THEN 'registered' END AS protection
     FROM wanted w LEFT JOIN storage_files f ON f.id=w.id LEFT JOIN storage_orphans o ON w.id LIKE '@orphan/%' AND o.object_key=substr(w.id,9)`,
   ).bind(selected, new Date(now - DAY).toISOString());
   let rows: FilePlan[];
@@ -264,6 +266,7 @@ export async function reconcileStorage(
         `INSERT INTO storage_orphans(object_key,size_bytes,uploaded_at)
         SELECT j.value->>'$.key',j.value->>'$.bytes',j.value->>'$.uploaded' FROM json_each(?1) j
         WHERE NOT EXISTS(SELECT 1 FROM uploads u WHERE u.id=j.value->>'$.key' AND u.status<>'deleted')
+          AND NOT EXISTS(SELECT 1 FROM ladder_archives a WHERE a.object_key=j.value->>'$.key')
         ON CONFLICT(object_key) DO UPDATE SET size_bytes=excluded.size_bytes,uploaded_at=excluded.uploaded_at,
           deleting=0,cleanup_id=NULL,claimed_at=NULL
         WHERE (storage_orphans.deleting=0 AND (size_bytes<>excluded.size_bytes OR uploaded_at<>excluded.uploaded_at))
@@ -272,7 +275,8 @@ export async function reconcileStorage(
       env.DB.prepare(
         `DELETE FROM storage_orphans WHERE object_key>?1 AND (?2 IS NULL OR object_key<=?2) AND (deleting=0 OR claimed_at<=?4)
         AND (object_key NOT IN (SELECT value->>'$.key' FROM json_each(?3)) OR EXISTS
-          (SELECT 1 FROM uploads u WHERE u.id=storage_orphans.object_key AND u.status<>'deleted'))`,
+          (SELECT 1 FROM uploads u WHERE u.id=storage_orphans.object_key AND u.status<>'deleted')
+          OR EXISTS(SELECT 1 FROM ladder_archives a WHERE a.object_key=storage_orphans.object_key))`,
       ).bind(previous ?? "", high, json, new Date(now - DAY).toISOString()),
     ]);
     previous = high;
