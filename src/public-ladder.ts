@@ -601,7 +601,7 @@ export async function leaseLadderPairs(
 
   await sweepExpiredLadderLeases(db, now);
 
-  const [playersRes, pairsRes, activeLeasesRes] = await Promise.all([
+  const [playersRes, pairsRes, activeLeasesRes, nodeRow] = await Promise.all([
     db.prepare(
       `SELECT id, engine, name, version, search_limit, run_id, milestone, details_json, created_at
        FROM ladder_players
@@ -616,7 +616,25 @@ export async function leaseLadderPairs(
     db.prepare(
       `SELECT first, second, opening FROM ladder_leases WHERE game = ?1 AND expires_at > ?2`,
     ).bind(game, nowIso).all<ActiveLeaseRow>(),
+    db.prepare(
+      `SELECT status, admin_roles_json FROM worker_nodes WHERE id = ?1`,
+    ).bind(node_id).first<{ status: string; admin_roles_json: string | null }>(),
   ]);
+
+  if (nodeRow?.status === "quarantined") {
+    return Response.json({ game, leases: [], checkpoints: [], archived: [] });
+  }
+  if (idle_fill && nodeRow?.admin_roles_json !== null && nodeRow?.admin_roles_json !== undefined) {
+    let adminRoles: unknown = null;
+    try {
+      adminRoles = JSON.parse(nodeRow.admin_roles_json);
+    } catch {
+      adminRoles = null;
+    }
+    if (Array.isArray(adminRoles) && !adminRoles.includes("evaluator")) {
+      return Response.json({ game, leases: [], checkpoints: [], archived: [] });
+    }
+  }
 
   const allPlayers: LadderPlayer[] = playersRes.results.map(({ details_json, ...p }) => ({
     ...p,

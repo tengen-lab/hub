@@ -805,3 +805,38 @@ it("does not penalize idle_fill ladder nodes in milestone evaluation yield plann
   })).json<any>();
   expect(lease.lease?.payload?.kind).toBe("eval_milestone");
 });
+
+it("respects quarantined node status and admin_roles_json during ladder leasing", async () => {
+  const { ctx, admin, mint } = await setup();
+  const db = ctx.env.DB;
+  const nowIso = new Date().toISOString();
+  const key = await mint(admin.cookie);
+  await db.batch([
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, gpu_name, roles_json, admin_roles_json, capabilities_json, status, last_seen_at, created_at)
+      VALUES ('q-node', ?1, 'q-node', 'fp_q', 'NVIDIA L4', '["actor","evaluator"]', NULL, '{}', 'quarantined', ?2, ?2),
+             ('actor-only-admin', ?1, 'actor-only-admin', 'fp_a', 'NVIDIA L4', '["actor","evaluator"]', '["actor"]', '{}', 'idle', ?2, ?2)`).bind(admin.user.id, nowIso),
+    db.prepare("INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at) VALUES ('a@n20','xiangqi','a','a','1','nodes 10',NULL,NULL,'{}',?1),('b@n20','xiangqi','b','b','1','nodes 10',NULL,NULL,'{}',?1)").bind(nowIso),
+  ]);
+
+  // Quarantined nodes receive no ladder leases regardless of idle_fill.
+  for (const idle_fill of [false, true]) {
+    const res = await (await ctx.request("/api/v1/ladder-runner/lease", {
+      key,
+      body: { game: "xiangqi", node_id: "q-node", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill },
+    })).json<any>();
+    expect(res.leases).toEqual([]);
+  }
+
+  // Nodes whose admin_roles_json excludes 'evaluator' get no idle-fill leases, while explicit dedicated ladder still works.
+  const idleBlocked = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "actor-only-admin", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: true },
+  })).json<any>();
+  expect(idleBlocked.leases).toEqual([]);
+
+  const explicitOk = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "actor-only-admin", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: false },
+  })).json<any>();
+  expect(explicitOk.leases.length).toBe(2);
+});
