@@ -4364,8 +4364,8 @@ input[type="radio"] {
     opacity: 0;
     transform: scale(1.35);
   }
-  22%,
-  75% {
+  14%,
+  82% {
     opacity: 1;
     transform: none;
   }
@@ -4493,28 +4493,51 @@ html:active-view-transition-type(scrolled)::view-transition-old(page) {
   animation: ink-wash 200ms ease-out 140ms backwards;
 }
 
-/* 数据一秒还没到：一枚黑子反复落在天元 */
+/* 数据一秒还没到：一枚黑子反复落在天元。放在正文空白处的中间，
+   整页在等时落在首屏约 35% 的高度；只有正文在等时上下留白少一些。 */
 .page-pending {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 14px;
-  padding: 60px 0;
+  gap: 16px;
+  padding: max(48px, calc(35dvh - 108px)) 0 96px;
+  min-height: 60dvh;
   animation: ink-wash 300ms ease-out 150ms backwards;
 }
+.page-pending.inline {
+  min-height: 0;
+  padding: 72px 0 120px;
+}
 .page-pending svg {
-  width: 40px;
-  height: 40px;
+  width: 96px;
+  height: 96px;
+  overflow: visible;
+}
+.page-pending .quiet {
+  font-size: 13px;
+  letter-spacing: 0.08em;
 }
 .pp-grid {
   fill: none;
-  stroke: var(--rule-2);
+  stroke: var(--ink-3);
+  stroke-opacity: 0.55;
   stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.pp-star {
+  fill: var(--ink-3);
+  opacity: 0.7;
+}
+.pp-shadow {
+  fill: rgb(40 25 5 / 0.22);
+}
+.pp-disc {
+  fill: var(--ink);
 }
 .pp-stone {
-  fill: var(--ink);
   transform-box: fill-box;
   transform-origin: center;
-  animation: stone-loop 1.6s var(--ease-drop) infinite;
+  animation: stone-loop 1.8s var(--ease-drop) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

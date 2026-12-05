@@ -495,7 +495,7 @@ export function RunPage() {
     return (
       <div key={id}>
         <ArchiveHead r={head} demo={demo} />
-        {d ? <ArchiveBody d={d} demo={demo} /> : <PagePending />}
+        {d ? <ArchiveBody d={d} demo={demo} /> : <PagePending inline />}
       </div>
     );
   if (!demo && q.isPending) return <PagePending />;

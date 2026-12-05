@@ -1,4 +1,4 @@
-import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useLayoutEffect, useRef, useState } from "react";
+import { type InputHTMLAttributes, type ReactNode, type SubmitEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { agoText, cn, stampText, STATUS, utcText } from "./format";
 import { toast, useNow } from "./store";
@@ -27,16 +27,35 @@ export function Ago({ t }: { t: string | null | undefined }) {
 
 // ---------------------------------------------------------------- 小件
 
-/** 数据一秒还没到时的占位：一枚黑子反复落在天元。 */
-export const PagePending = () => (
-  <div className="page-pending" role="status">
-    <svg viewBox="0 0 48 48" aria-hidden="true">
-      <path className="pp-grid" d="M4 12h40M4 24h40M4 36h40M12 4v40M24 4v40M36 4v40" />
-      <circle className="pp-stone" cx="24" cy="24" r="8.5" />
-    </svg>
-    <span className="quiet">正在加载…</span>
-  </div>
-);
+/**
+ * 数据一秒还没到时的占位：一枚黑子反复落在天元，放在正文空白处的中间。
+ * inline 用在档案头已经出来、只有正文在等的地方，上下留白少一些。
+ */
+export function PagePending({ inline = false }: { inline?: boolean }) {
+  const id = useId();
+  return (
+    <div className={inline ? "page-pending inline" : "page-pending"} role="status">
+      <svg viewBox="0 0 100 100" aria-hidden="true">
+        <defs>
+          <radialGradient id={`${id}f`}>
+            <stop offset="0.55" stopColor="#fff" />
+            <stop offset="1" stopColor="#fff" stopOpacity="0" />
+          </radialGradient>
+          <mask id={`${id}m`}>
+            <rect width="100" height="100" fill={`url(#${id}f)`} />
+          </mask>
+        </defs>
+        <path className="pp-grid" mask={`url(#${id}m)`} d="M0 10h100M0 30h100M0 50h100M0 70h100M0 90h100M10 0v100M30 0v100M50 0v100M70 0v100M90 0v100" />
+        <circle className="pp-star" cx="50" cy="50" r="2.6" />
+        <g className="pp-stone">
+          <circle className="pp-shadow" cx="51.2" cy="52.4" r="13" />
+          <circle className="pp-disc" cx="50" cy="50" r="13" />
+        </g>
+      </svg>
+      <span className="quiet">正在加载…</span>
+    </div>
+  );
+}
 
 
 export function Measure({ value, unit = "" }: { value: ReactNode; unit?: string }) {
