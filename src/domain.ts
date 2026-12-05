@@ -186,6 +186,9 @@ export interface LadderGame {
   played_at: string;
 }
 
+/** 公开天梯上一名选手下满这么多盘才算定级。网页据此标“定级中”，Hub 据此决定天元何时换下一代上榜。 */
+export const LADDER_MIN_GAMES = 100;
+
 /** 棋谱库里的一盘，从天元（历代内战从较新的权重）一侧记录。 */
 export interface LibraryGame {
   id: string;

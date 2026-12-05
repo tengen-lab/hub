@@ -2,13 +2,14 @@
 import type { LadderPlayer, PublicLadder } from "./types";
 import { int } from "./format";
 import { ELO, fit, type Obs } from "../src/bradley-terry";
+import { LADDER_MIN_GAMES } from "../src/domain";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
 /** 相差超过 1.65 倍标准差（单侧约 95% 把握）才算分得出高下。 */
 const SURE = 1.65;
-/** 新选手先和每名对手各下一组，再补下实力接近的；不到这么多盘还在定级。 */
-const MIN_GAMES = 100;
+/** 新选手先和每名对手各下一组，再补下实力接近的；不到这么多盘还在定级。Hub 也按它决定天元何时换代。 */
+const MIN_GAMES = LADDER_MIN_GAMES;
 
 export interface Tally {
   games: number;

@@ -1,7 +1,7 @@
 // 公开天梯：可信评测机通过租约领单并上传对局，页面读取汇总战绩、热表棋谱与 R2 不可变按月归档。
 import type { Identity } from "./auth";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
-import type { LadderConditions, LadderGame, LadderLeaseItem, LadderPair, LadderPlayer, PublicLadder } from "./domain";
+import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import type { Env } from "./types";
@@ -62,20 +62,50 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
   return results.map(({ moves_json, ...g }) => ({ ...g, moves: JSON.parse(moves_json) }));
 }
 
-/** 每条在练的线最近一个评测完成、文件还在的权重，供天梯机下载参赛；archived 是已归档、不再安排对局的线。 */
-export async function ladderCheckpoints(env: Env, origin: string, game: string) {
-  const archived = await env.DB.prepare("SELECT id FROM training_runs WHERE game=? AND status='archived'").bind(game).all<{ id: string }>();
-  const { results } = await env.DB.prepare(
-    `SELECT r.id AS run_id, COALESCE(NULLIF(substr(trim(r.title),1,80),''),r.arm) AS title, r.arm, r.seed, e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256
-     FROM training_runs r JOIN eval_results e ON e.id=(
-       SELECT x.id FROM eval_results x JOIN uploads u ON u.id=x.checkpoint_key
-       WHERE x.run_id=r.id AND x.status='completed' AND u.status='committed' AND u.deleting=0 AND u.invalidated=0
-       ORDER BY x.milestone DESC LIMIT 1)
-     WHERE r.game=? AND r.status='active'`,
-  ).bind(game).all<{ run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string }>();
+/** 天梯上的一代还没定级时，某一档一直没人下，最多等这么久就换下一代。正常两档各下满盘数约一个半小时。 */
+const LADDER_HOLD_MS = 6 * 3600_000;
+
+type LadderCheckpointRow = { run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string };
+
+/**
+ * 每条在练的线给天梯机一份权重：已经上榜的最新一代还有哪一档没下满 LADDER_MIN_GAMES 盘，就继续给它；
+ * 下满了，或文件已失效，或上榜超过 LADDER_HOLD_MS，才换成最近一个评测完成、文件还在的权重。
+ * 里程碑每 16 轮评测一次，来一个换一个的话每一代都定不了级。archived 是已归档、不再安排对局的线。
+ */
+export async function ladderCheckpoints(env: Env, origin: string, game: string, now = Date.now()) {
+  const columns = `r.id AS run_id, COALESCE(NULLIF(substr(trim(r.title),1,80),''),r.arm) AS title, r.arm, r.seed,
+    e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256`;
+  const usable = `SELECT x.id FROM eval_results x JOIN uploads u ON u.id=x.checkpoint_key
+    WHERE x.run_id=r.id AND x.status='completed' AND u.status='committed' AND u.deleting=0 AND u.invalidated=0`;
+  const db = env.DB;
+  const [archived, newest, onLadder] = await db.batch([
+    db.prepare("SELECT id FROM training_runs WHERE game=?1 AND status='archived'").bind(game),
+    db.prepare(`SELECT ${columns} FROM training_runs r JOIN eval_results e ON e.id=(${usable} ORDER BY x.milestone DESC LIMIT 1)
+      WHERE r.game=?1 AND r.status='active'`).bind(game),
+    // 每条线已上榜的最高一代，各档里盘数最少的一档下了几盘，以及最早一档的上榜时间。
+    db.prepare(`WITH top AS (
+        SELECT run_id, MAX(milestone) AS milestone FROM ladder_players
+        WHERE game=?1 AND run_id IS NOT NULL AND milestone IS NOT NULL GROUP BY run_id),
+      tiers AS (
+        SELECT p.run_id, MIN(p.created_at) AS entered_at,
+          MIN((SELECT COALESCE(SUM(q.wins+q.draws+q.losses),0) FROM ladder_pairs q WHERE q.game=?1 AND (q.first=p.id OR q.second=p.id))) AS fewest
+        FROM ladder_players p JOIN top t ON t.run_id=p.run_id AND t.milestone=p.milestone
+        WHERE p.game=?1 GROUP BY p.run_id)
+      SELECT ${columns}, s.entered_at, s.fewest
+      FROM top t JOIN tiers s ON s.run_id=t.run_id
+      JOIN training_runs r ON r.id=t.run_id AND r.game=?1 AND r.status='active'
+      JOIN eval_results e ON e.id=(${usable} AND x.milestone=t.milestone ORDER BY x.id DESC LIMIT 1)`).bind(game),
+  ]);
+  const held = new Map((onLadder.results as (LadderCheckpointRow & { entered_at: string; fewest: number })[]).map((h) => [h.run_id, h]));
+  const offers = (newest.results as LadderCheckpointRow[]).map((latest) => {
+    const h = held.get(latest.run_id);
+    if (!h || h.milestone >= latest.milestone || h.fewest >= LADDER_MIN_GAMES || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) return latest;
+    const { entered_at: _entered, fewest: _fewest, ...row } = h;
+    return row;
+  });
   return {
-    archived: archived.results.map((r) => r.id),
-    checkpoints: await Promise.all(results.map(async ({ checkpoint_key, ...c }) => ({
+    archived: (archived.results as { id: string }[]).map((r) => r.id),
+    checkpoints: await Promise.all(offers.map(async ({ checkpoint_key, ...c }) => ({
       ...c, download: await issueBlobDownloadUrl(env, origin, checkpoint_key),
     }))),
   };
@@ -380,7 +410,7 @@ export async function leaseLadderPairs(
     db.prepare(
       `SELECT first, second, opening FROM ladder_leases WHERE game = ?1 AND expires_at > ?2`,
     ).bind(game, nowIso).all<ActiveLeaseRow>(),
-    ladderCheckpoints(env, origin, game),
+    ladderCheckpoints(env, origin, game, now),
   ]);
 
   const allPlayers: LadderPlayer[] = playersRes.results.map(({ details_json, ...p }) => ({
