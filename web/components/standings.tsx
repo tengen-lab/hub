@@ -81,13 +81,12 @@ function Standing({ lines, us, unit }: { lines: Line[]; us: RatedPlayer | undefi
 
 function Track({ f, x }: { f: Family; x(elo: number): string }) {
   const [best] = f.players;
-  // 训练线的旧代只画最近几代，和点开后的列表一致
+  // 主表只画这一家当前的几档；天元的历代分数在点开后的列表和训练页的天梯分图里
   const elos = f.players.map((p) => p.elo);
   return (
     <span className="track" aria-hidden="true">
       <i className="track-err" style={{ left: x(best.elo - best.pm), right: `calc(100% - ${x(best.elo + best.pm)})` }} />
       {f.players.length > 1 && <i className="track-span" style={{ left: x(Math.min(...elos)), right: `calc(100% - ${x(Math.max(...elos))})` }} />}
-      {f.past.map((p) => <i key={p.id} className="track-past" style={{ left: x(p.elo) }} title={`${p.tag} · ${signed(p.elo)} 分`} />)}
       {f.players.toReversed().map((p) => (
         <i key={p.id} className={p === best ? "track-stone best" : "track-stone"} style={{ left: x(p.elo) }}
           title={`${limitText(p.search_limit)} · ${signed(p.elo)} 分`} />

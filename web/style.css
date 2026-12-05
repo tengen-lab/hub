@@ -2775,8 +2775,7 @@ input[type="radio"] {
   margin-top: -7px;
   background: color-mix(in srgb, var(--ink) 13%, transparent);
 }
-.track-stone,
-.track-past {
+.track-stone {
   width: 11px;
   height: 11px;
   translate: -50% -50%;
@@ -2797,10 +2796,6 @@ input[type="radio"] {
 .ours .track-stone.best {
   background: radial-gradient(circle at 34% 28%, #6a655c, #24211b 46%, #0d0c0a);
   box-shadow: 0 0 0 1px var(--rim), 0 1px 3px rgb(40 25 5 / 0.5);
-}
-.ours .track-past {
-  background: none;
-  box-shadow: inset 0 0 0 1.5px var(--ink-3);
 }
 .sd-elo {
   display: grid;
