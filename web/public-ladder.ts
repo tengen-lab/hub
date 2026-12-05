@@ -4,6 +4,7 @@ import { int } from "./format";
 import { ELO, fit } from "../src/bradley-terry";
 import { LADDER_MIN_GAMES } from "../src/domain";
 import { halfWidth, ladderErrors, ladderObservations, preciseEnough, ratedPairs } from "../src/ladder-rating";
+import { eloOf, wilson } from "./strength";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
@@ -243,4 +244,89 @@ export function outsidePoints(board: PublicBoard | null, runId: string, inside: 
     out.push(...rated.map((p) => ({ milestone: p.milestone!, elo: p.elo + shift, pm: p.pm })));
   }
   return out.sort((a, b) => a.milestone - b.milestone);
+}
+
+
+// ---------------------------------------------------------------- 表现分：逐个对手看发挥
+
+/**
+ * 一名选手对一个对手的表现分：只看这一组对局，按得分率反推它该有多少分。和它的总分比，
+ * 看对这个对手是正常发挥，还是明显偏强、偏弱。误差范围用得分率的 Wilson 区间（z = 2）换算。
+ */
+export interface ForestRow {
+  /** 对手 */
+  p: RatedPlayer;
+  id: string;
+  /** “象眼 每步 1 万节点” */
+  name: string;
+  t: Tally;
+  score: number;
+  /** 按双方总分预计的得分率 */
+  expected: number;
+  /** 表现分；全胜或全负时没有，为 null */
+  perf: number | null;
+  /** 约 95% 的范围；全负时没有下限，全胜时没有上限 */
+  lo: number | null;
+  hi: number | null;
+  /** 表现分减总分，以及它的范围 */
+  deviation: number | null;
+  devLo: number | null;
+  devHi: number | null;
+  /** 范围整个落在总分的一侧：1 明显偏强，-1 明显偏弱，0 和总分一致 */
+  side: -1 | 0 | 1;
+  significant: boolean;
+}
+
+/** 对得分率 score 的对手 opp 下了 games 盘：表现分及范围。 */
+export function performance(opp: number, score: number, games: number): { perf: number | null; lo: number | null; hi: number | null } {
+  const [a, b] = wilson(score, games);
+  const at = (s: number) => {
+    const e = eloOf(s);
+    return Number.isFinite(e) ? opp + e : null;
+  };
+  return { perf: at(score), lo: at(a), hi: at(b) };
+}
+
+/** me 的每个对手（不含自家各档、不含换下的旧权重），从强到弱。 */
+export function forestRows(board: PublicBoard, me: RatedPlayer): ForestRow[] {
+  const ref = me.elo;
+  return [...me.records]
+    .map(([id, t]) => ({ p: board.players.get(id), t }))
+    .filter((r): r is { p: RatedPlayer; t: Tally } => !!r.p && r.p.engine !== me.engine && !r.p.retired && r.t.games > 0)
+    .sort((a, b) => b.p.elo - a.p.elo)
+    .map(({ p, t }): ForestRow => {
+      const score = scoreOf(t);
+      const { perf, lo, hi } = performance(p.elo, score, t.games);
+      const side = lo !== null && lo > ref ? 1 : hi !== null && hi < ref ? -1 : 0;
+      const minus = (v: number | null) => (v === null ? null : v - ref);
+      return {
+        p, id: p.id, name: `${p.name} ${p.tag}`, t, score, expected: expected(ref - p.elo),
+        perf, lo, hi, deviation: minus(perf), devLo: minus(lo), devHi: minus(hi), side, significant: side !== 0,
+      };
+    });
+}
+
+/** 偏离总分多少：有表现分时是它减总分；全胜、全负时是能确定的那一端。 */
+export const forestGap = (r: ForestRow) => r.deviation ?? (r.side > 0 ? r.devLo : r.devHi) ?? 0;
+/** 误差半宽；全胜、全负时为 null */
+export const forestPm = (r: ForestRow) => (r.devLo !== null && r.devHi !== null ? (r.devHi - r.devLo) / 2 : null);
+
+/** 写进结论的分数取整到十位，不显得比误差还精确。 */
+const roughly = (v: number) => Math.max(10, Math.round(Math.abs(v) / 10) * 10);
+
+/** 一句话结论：有几个对手和总分一致，偏离最大的两个是谁、差多少。 */
+export function forestSummary(rows: ForestRow[]): string {
+  if (!rows.length) return "";
+  const off = rows.filter((r) => r.significant).sort((a, b) => Math.abs(forestGap(b)) - Math.abs(forestGap(a)));
+  if (!off.length) return rows.length === 1 ? "对这个对手的表现和总分一致。" : "对每个对手的表现都和总分一致。";
+  const one = (r: ForestRow) => {
+    const word = r.side > 0 ? "强" : "弱";
+    const pm = forestPm(r);
+    if (pm === null) return `对${r.name}${r.side > 0 ? "全胜" : "全负"}，至少${word} ${roughly(forestGap(r))} 分`;
+    return `对${r.name}明显偏${word}，约${word} ${roughly(forestGap(r))} 分（±${roughly(pm)}）`;
+  };
+  const ok = rows.length - off.length;
+  const head = ok ? `对 ${rows.length} 个对手，${ok} 个和总分一致；` : "";
+  const rest = off.length > 2 ? `；另有 ${off.length - 2} 个也明显偏离` : "";
+  return `${head}${off.slice(0, 2).map(one).join("；")}${rest}。`;
 }

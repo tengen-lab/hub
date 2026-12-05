@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { gameRecord } from "./game-record";
-import { buildPublicBoard, flatRows, generations, limitText, outsidePoints, rankText, RECENT_GENERATIONS, thinkTime } from "./public-ladder";
+import {
+  buildPublicBoard, expected, type ForestRow, forestRows, forestSummary, flatRows, generations, limitText, outsidePoints, performance, rankText, RECENT_GENERATIONS,
+  thinkTime,
+} from "./public-ladder";
 import type { LadderPlayer, PublicLadder } from "./types";
 
 const player = (id: string, over: Partial<LadderPlayer> = {}): LadderPlayer => ({
@@ -190,5 +193,72 @@ describe("public ladder", () => {
     // 129 那一段从它自己最早的一代对齐，不接在 64 那一段的公开分数后面
     expect(points[2].elo).toBeCloseTo(2000, 6);
     expect(points[3].elo - points[2].elo).toBeCloseTo(board.players.get("net96@evals 129")!.elo - board.players.get("net80@evals 129")!.elo, 6);
+  });
+});
+
+describe("performance against each opponent", () => {
+  it("turns a score into a rating with the score's error, one-sided on a clean sweep", () => {
+    const even = performance(500, 0.5, 2);
+    expect(even.perf).toBeCloseTo(500, 9);
+    expect(even.hi! - 500).toBeCloseTo(500 - even.lo!, 6);
+    expect(even.hi! - 500).toBeGreaterThan(390);
+    expect(even.hi! - 500).toBeLessThan(405);
+    // 64% is about +100 over the opponent
+    expect(performance(0, 0.64, 1000).perf).toBeCloseTo(100, -1);
+    const lost = performance(500, 0, 20);
+    expect([lost.perf, lost.lo]).toEqual([null, null]);
+    expect(lost.hi! - 500).toBeCloseTo(400 * Math.log10(1 / 5), 6); // Wilson upper end is 1/6 at 0 of 20
+    const won = performance(500, 1, 20);
+    expect([won.perf, won.hi]).toEqual([null, null]);
+    expect(won.lo! - 500).toBeCloseTo(-(lost.hi! - 500), 6);
+  });
+
+  it("lists a player's outside opponents strongest first and flags only results outside their error", () => {
+    const tier = (m: number): [LadderPlayer, number] => [player(`net${m}`, { engine: "run_a", name: "A", run_id: "run_a", milestone: m, search_limit: "evals 64" }), 300];
+    const data = ladder([[player("a@n1"), -600], [player("b@n1"), 0], [player("c@n1"), 900], [player("d@n1"), 300], tier(8), tier(16), tier(32)], 400);
+    const hit = (x: { first: string; second: string }, a: string, b: string) => (x.first === a && x.second === b) || (x.first === b && x.second === a);
+    const pairs = data.pairs
+      // 第8轮只下了几盘就换代
+      .map((x) => (x.first === "net8" || x.second === "net8" ? { ...x, wins: x.wins / 200, losses: x.losses / 200 } : x))
+      .filter((x) => !hit(x, "net32", "a@n1") && !hit(x, "net32", "c@n1"));
+    pairs.push(
+      // 输光了一个弱得多的对手：上限都在总分下面，明显偏弱
+      { first: "net32", second: "a@n1", wins: 0, draws: 0, losses: 20, first_ms: 1, second_ms: 1 },
+      // 输给强得多的对手两盘：上限在总分上面，和总分一致
+      { first: "net32", second: "c@n1", wins: 0, draws: 0, losses: 2, first_ms: 1, second_ms: 1 },
+    );
+    const board = buildPublicBoard({ ...data, pairs })!;
+    expect(board.players.get("net8")!.retired).toBe(true);
+    const me = board.players.get("net32")!;
+    const rows = forestRows(board, me);
+    expect(rows.map((r) => r.id)).toEqual(["c@n1", "d@n1", "b@n1", "a@n1"]);
+    const [c, d, , a] = rows;
+    expect(a).toMatchObject({ name: "a 每步 1,000 节点", perf: null, lo: null, deviation: null, side: -1, significant: true, score: 0 });
+    expect(a.hi!).toBeLessThan(me.elo);
+    expect(a.devHi).toBeCloseTo(a.hi! - me.elo, 9);
+    expect(c).toMatchObject({ perf: null, lo: null, side: 0, significant: false });
+    expect(c.hi!).toBeGreaterThan(me.elo);
+    expect(d.significant).toBe(false);
+    expect(d.lo!).toBeLessThan(me.elo);
+    expect(d.hi!).toBeGreaterThan(me.elo);
+    expect(d.deviation).toBeCloseTo(d.perf! - me.elo, 9);
+    expect(d.expected).toBeCloseTo(expected(me.elo - d.p.elo), 9);
+    expect(forestSummary(rows)).toMatch(/^对 4 个对手，3 个和总分一致；对a 每步 1,000 节点全负，至少弱 \d+0 分。$/);
+    // 外部引擎的对手里有天元各档，但没有换下的旧权重，也没有自家的其他档
+    const theirs = forestRows(board, board.players.get("b@n1")!).map((r) => r.id);
+    expect(theirs).toContain("net32");
+    expect(theirs).not.toContain("net8");
+    expect(theirs).not.toContain("b@n1");
+  });
+
+  it("sums up in one sentence, naming at most the two largest deviations", () => {
+    const row = (name: string, deviation: number, pm: number, side: -1 | 0 | 1): ForestRow => ({
+      p: {} as ForestRow["p"], id: name, name, t: { games: 100, wins: 50, draws: 0, losses: 50 }, score: 0.5, expected: 0.5,
+      perf: 1000 + deviation, lo: 1000 + deviation - pm, hi: 1000 + deviation + pm, deviation, devLo: deviation - pm, devHi: deviation + pm, side, significant: side !== 0,
+    });
+    expect(forestSummary([row("甲", 10, 50, 0), row("乙", -20, 60, 0)])).toBe("对每个对手的表现都和总分一致。");
+    expect(forestSummary([])).toBe("");
+    const mixed = [row("甲", 10, 50, 0), row("乙", -118, 61, -1), row("丙", 300, 120, 1), row("丁", 90, 70, 1)];
+    expect(forestSummary(mixed)).toBe("对 4 个对手，1 个和总分一致；对丙明显偏强，约强 300 分（±120）；对乙明显偏弱，约弱 120 分（±60）；另有 1 个也明显偏离。");
   });
 });

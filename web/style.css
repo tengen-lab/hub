@@ -3082,6 +3082,208 @@ input[type="radio"] {
   color: var(--ink);
 }
 
+/* ---------- 表现分图：每个对手一行，表现分和误差对照总分的竖线 ---------- */
+.fp {
+  --fp-cols: minmax(150px, 0.9fr) minmax(0, 2.6fr) 92px;
+  font-size: 14px;
+}
+.fp-lead {
+  font: 600 17px/1.55 var(--serif);
+  max-width: 46em;
+  margin-bottom: 14px;
+}
+.fp-pick {
+  margin-bottom: 14px;
+}
+.fp-head,
+.fp-row > * {
+  display: grid;
+  grid-template-columns: var(--fp-cols);
+  gap: 14px;
+  align-items: center;
+  padding: 0 6px;
+}
+.fp-head {
+  color: var(--ink-3);
+  font-size: 12.5px;
+  min-height: 32px;
+  border-bottom: 1px solid var(--rule-2);
+}
+.fp-head .r,
+.fp-gap {
+  text-align: right;
+}
+.fp-head b {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.fp-axis {
+  position: relative;
+  align-self: stretch;
+}
+.fp-axis span {
+  position: absolute;
+  top: 50%;
+  translate: -50% -50%;
+  font: 11.5px var(--mono);
+}
+.fp-row {
+  border-bottom: 1px solid var(--rule);
+}
+.fp-row > * {
+  width: 100%;
+  min-height: 34px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+}
+.fp-row > button {
+  cursor: pointer;
+}
+.fp-row > button:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.fp-name {
+  min-width: 0;
+  padding-block: 5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.fp-name b {
+  font-weight: 700;
+}
+.fp-name small {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.fp-gap {
+  white-space: nowrap;
+  font-weight: 600;
+}
+.fp-row.up {
+  --tone: var(--s1);
+}
+.fp-row.down {
+  --tone: var(--s2);
+}
+.fp-row.up .fp-name b,
+.fp-row.down .fp-name b,
+.fp-row .fp-gap {
+  color: var(--tone);
+}
+.fp-track {
+  position: relative;
+  align-self: stretch;
+  min-height: 34px;
+}
+.fp-track i,
+.fp-head .fp-ref {
+  position: absolute;
+  top: 50%;
+}
+.fp-track .fp-band {
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.fp-track .fp-ref,
+.fp-track .fp-tick {
+  top: 0;
+  bottom: 0;
+}
+.fp-tick {
+  border-left: 1px solid var(--rule);
+}
+.fp-ref {
+  width: 0;
+  border-left: 1.5px solid var(--ink-2);
+}
+.fp-ci {
+  height: 4px;
+  margin-top: -2px;
+  background: var(--rule-2);
+}
+.fp-row.up .fp-ci,
+.fp-row.down .fp-ci {
+  height: 6px;
+  margin-top: -3px;
+  background: color-mix(in srgb, var(--tone) 55%, transparent);
+}
+.fp-ci.cut-lo {
+  border-left: 2px dotted var(--paper);
+}
+.fp-ci.cut-hi {
+  border-right: 2px dotted var(--paper);
+}
+.fp-dot {
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  border-radius: 50%;
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+.fp-dot.few {
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1.5px var(--ink-2), 0 0 0 2px var(--paper);
+}
+.fp-row.up .fp-dot,
+.fp-row.down .fp-dot {
+  background: var(--tone);
+}
+.fp-row.up .fp-dot.few,
+.fp-row.down .fp-dot.few {
+  background: var(--paper);
+  box-shadow: inset 0 0 0 2px var(--tone), 0 0 0 2px var(--paper);
+}
+/* 全胜、全负：只有一端，朝没有界限的那边淡出，箭头指向表现分所在的方向 */
+.fp-open {
+  height: 4px;
+  margin-top: -2px;
+}
+.fp-open.lo {
+  background: linear-gradient(to left, var(--rule-2), transparent);
+}
+.fp-open.hi {
+  background: linear-gradient(to right, var(--rule-2), transparent);
+}
+.fp-row.up .fp-open.hi {
+  background: linear-gradient(to right, var(--tone), transparent);
+}
+.fp-row.down .fp-open.lo {
+  background: linear-gradient(to left, var(--tone), transparent);
+}
+.fp-arrow {
+  width: 0;
+  height: 0;
+  margin-top: -6px;
+  border-block: 6px solid transparent;
+}
+.fp-arrow.lo {
+  translate: -100% 0;
+  border-right: 9px solid var(--tone, var(--ink-3));
+}
+.fp-arrow.hi {
+  border-left: 9px solid var(--tone, var(--ink-3));
+}
+.fp-head .vs-key .fp-ref {
+  position: static;
+  display: inline-block;
+  height: 14px;
+}
+.fp-head .vs-key .fp-dot {
+  margin: 0;
+}
+.fp-more ul {
+  border-top: 1px solid var(--rule);
+}
+.fp-more .fp-row:last-child {
+  border-bottom: 0;
+}
+
 /* ---------- 训练线的棋力：结论、走势、逐代战绩 ---------- */
 .gens-head {
   display: flex;
@@ -3962,6 +4164,33 @@ input[type="radio"] {
 @media (max-width: 560px) {
   .vs {
     --vs-cols: 92px minmax(0, 1fr) 40px;
+  }
+  /* 表现分图：名字和偏离在上，图在下 */
+  .fp {
+    --fp-cols: minmax(0, 1fr) auto;
+  }
+  .fp-head {
+    padding-block: 6px 0;
+    gap: 4px 14px;
+  }
+  .fp-head .r {
+    display: none;
+  }
+  .fp-axis {
+    grid-column: 1 / -1;
+    min-height: 22px;
+  }
+  .fp-row > * {
+    gap: 0 12px;
+    padding-top: 6px;
+  }
+  .fp-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-height: 22px;
+  }
+  .fp-lead {
+    font-size: 16px;
   }
   .vs-head .r:last-child,
   .vs-tally {

@@ -7,14 +7,14 @@ import { sideName } from "../boards";
 import { int, parseJson, pct } from "../format";
 import { endingText } from "../game-record";
 import {
-  buildPublicBoard, expected, type Family, flatRows, generations, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, sum, type Tally,
+  buildPublicBoard, type Family, flatRows, forestRows, generations, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, type Tally,
   tallyText, thinkTime, threadsText, versionText,
 } from "../public-ladder";
 import { replay } from "../store";
 import type { PublicLadder } from "../types";
 import { Ago, Measure, Section, Seg } from "../ui";
 import { niceTicks } from "./chart";
-import { CrossTable, type Versus, VersusList } from "./versus";
+import { Forest } from "./forest";
 
 const signed = (v: number) => (v <= -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const Limit = ({ p }: { p: RatedPlayer }) => {
@@ -105,18 +105,6 @@ function Stone({ p, x }: { p: RatedPlayer; x(elo: number): string }) {
   );
 }
 
-/** 一边倒的对手收成一行，需要时再展开。 */
-function Swept({ title, rows }: { title: string; rows: Versus[] }) {
-  if (!rows.length) return null;
-  if (rows.length === 1) return <VersusList action="看棋谱：" head={false} rows={rows} />;
-  return (
-    <details className="vs-more">
-      <summary><span>{title}的 {rows.length} 个对手</span><span className="num">{tallyText(sum(rows.map((r) => r.t)))}</span></summary>
-      <VersusList action="看棋谱：" head={false} rows={rows} />
-    </details>
-  );
-}
-
 function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; start?: string; onGames(a: string, b: string): void }) {
   const { recent, older, olderCount } = generations(f);
   const [picked, setPicked] = useState(start ?? f.best.id);
@@ -124,14 +112,7 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
   const list = early ? [...recent, ...older] : recent;
   const player = list.find((p) => p.id === picked) ?? f.best;
   // 没定完级就换下的天元旧权重不列；上面的盘数仍是全部对局
-  const rivals = [...player.records].map(([id, t]) => ({ p: board.players.get(id)!, t })).filter(({ p }) => p.engine !== f.id && !p.retired)
-    .sort((a, b) => b.p.elo - a.p.elo)
-    .map(({ p, t }): Versus => ({
-      id: p.id, t, expected: expected(player.elo - p.elo), onPick: () => onGames(player.id, p.id),
-      label: `${p.name} ${p.tag}`,
-      name: <>{p.name} <small>{p.run_id ? p.tag : <Limit p={p} />}</small></>,
-    }));
-  const score = (r: Versus) => scoreOf(r.t);
+  const rivals = forestRows(board, player);
   const { author, source, license, method } = f.best.details;
   return (
     <div className="sd-detail">
@@ -163,9 +144,7 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
       </div>
       <div>
         <h3>{player.tag}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
-        <Swept title="全负" rows={rivals.filter((r) => score(r) === 0)} />
-        <VersusList action="看棋谱：" rows={rivals.filter((r) => score(r) > 0 && score(r) < 1)} />
-        <Swept title="全胜" rows={rivals.filter((r) => score(r) === 1)} />
+        <Forest rows={rivals} elo={player.elo} pm={player.pm} who={`${player.name} ${player.tag}`} onPick={(r) => onGames(player.id, r.id)} />
       </div>
     </div>
   );
@@ -270,6 +249,30 @@ function Ranking({ board, entries, flat, older, onOlder, onGames }: {
   );
 }
 
+// ---------------------------------------------------------------- 天元对各家
+
+const budget = (p: RatedPlayer) => Number(p.search_limit.split(" ")[1]) || 0;
+
+/** 天元代表的那一代，选一档，看它对每个外部对手的表现分是否和总分一致。 */
+function Versus({ board, onGames }: { board: PublicBoard; onGames(a: string, b: string): void }) {
+  const f = board.families.find((x) => x.ours);
+  const [picked, setPicked] = useState<string | null>(null);
+  if (!f) return null;
+  const me = f.players.find((p) => p.id === picked) ?? f.best;
+  const tiers = f.players.toSorted((a, b) => budget(a) - budget(b));
+  return (
+    <Section id="versus" title="天元对各家">
+      <Forest rows={forestRows(board, me)} elo={me.elo} pm={me.pm} who={`天元 ${limitText(me.search_limit)}`}
+        onPick={(r) => onGames(me.id, r.id)}
+        controls={tiers.length > 1 && (
+          <div className="controls fp-pick">
+            <Seg label={`天元${versionText(me)}`} value={me.id} options={tiers.map((p) => [p.id, limitText(p.search_limit)] as const)} onChange={setPicked} />
+          </div>
+        )} />
+    </Section>
+  );
+}
+
 // ---------------------------------------------------------------- 两家之间的棋谱
 
 function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: RatedPlayer; onClose(): void }) {
@@ -352,13 +355,7 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
         <br />
         {c.openings} 个开局 · 固定计算量 · 引擎{threadsText(c.threads)}，哈希 {c.hash_mb} MB
       </p>
-      <Section id="cross" title="对阵">
-        <CrossTable
-          items={board.families.map((f, i) => ({ id: f.best.id, name: f.name, short: String(i + 1), ours: f.ours }))}
-          tally={(a, b) => board.players.get(a.id)!.records.get(b.id)}
-          onPick={(a, b) => onGames(a.id, b.id)}
-        />
-      </Section>
+      <Versus board={board} onGames={onGames} />
       {a && b && <Games key={a.id + b.id} game={data.game} a={a} b={b} onClose={() => setPair(null)} />}
     </>
   );
