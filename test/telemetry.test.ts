@@ -366,7 +366,7 @@ it("keeps evaluator and verifier observations for the same milestone without pub
         e,
         task.lease_id,
         { kind: "eval_done", milestone: 1, wall_sec: 4 },
-        { run: 3, total: 4, gpu_model: "private-evaluator" },
+        { run: 3, games: 6, total: 4, gpu_model: "private-evaluator" },
       )
     ).status,
   ).toBe(200);
@@ -393,6 +393,8 @@ it("keeps evaluator and verifier observations for the same milestone without pub
     ).status,
   ).toBe(200);
   const detail = (await Promise.all(["", "/timing", "/games"].map(async (p) => (await ctx.request(`/api/v1/runs/${run.id}${p}`)).text()))).join("\n");
+  // 评测机的速度在 /timing 里：盘数 ÷ 下棋用时
+  expect(JSON.parse(detail.split("\n")[1]).rates).toContainEqual({ node_id: e.nodeId, role: "evaluator", rate: 2 });
   expect(detail).not.toMatch(
     /private-(evaluator|verifier)|verify_telemetry|eval_telemetry/,
   );

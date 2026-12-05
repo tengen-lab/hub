@@ -205,7 +205,9 @@ export const roundGamesQuery = (id: string, milestone: number) =>
     queryFn: () => api<RunGames>(`/api/v1/runs/${encodeURIComponent(id)}/games/${milestone}`),
     initialData: () => {
       const all = queryClient.getQueryData<RunGames>(["run", id, "games"]);
-      return all && { rounds: all.rounds.filter((r) => r.milestone === milestone) };
+      const rounds = all?.rounds.filter((r) => r.milestone === milestone);
+      // 整条线的列表取得早、还没有这一轮时不当作空，照常去取
+      return rounds?.length ? { rounds } : undefined;
     },
     initialDataUpdatedAt: () => queryClient.getQueryState(["run", id, "games"])?.dataUpdatedAt,
   });

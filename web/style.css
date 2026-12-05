@@ -1964,6 +1964,10 @@ input[type="radio"] {
   margin-top: 0;
   border-top: 0;
 }
+/* 每轮用时取不到时的一行说明，下面的四格照常接上 */
+.res > .quiet {
+  margin: 16px 0 12px;
+}
 .res-sec {
   margin: 0 0 var(--section-gap);
   min-width: 0;
