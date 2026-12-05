@@ -233,6 +233,31 @@ it("never pairs two of our weights, not even ones that have not met", async () =
   expect(["a@n10-live:r64@e64", "a@n10-live:r64@e800", "b@n10-live:r64@e64", "b@n10-live:r64@e800"].every((p) => pairs.has(p))).toBe(true);
 });
 
+it("holds back new games from a machine while it is evaluating a milestone", async () => {
+  const { ctx, admin, key } = await setup();
+  const db = ctx.env.DB;
+  const now = new Date().toISOString(), expires = new Date(Date.now() + 600_000).toISOString();
+  await db.batch([
+    db.prepare("INSERT INTO training_runs (id, title, game, arm, seed, status, created_at, updated_at) VALUES ('live','Live','xiangqi','XQ_b6c512',17,'active',?1,?1)").bind(now),
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json, status, last_seen_at, created_at, current_lease_id)
+      VALUES ('gpu', ?1, 'gpu', 'fp_gpu', '["evaluator"]', '{"client_version":3}', 'online', ?2, ?2, 'job_eval')`).bind(admin.user.id, now),
+    db.prepare(`INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, milestone, payload_json, leased_at, heartbeat_at, expires_at, task_kind)
+      VALUES ('job_eval', 'live', 'gpu', ?1, 'evaluator', 'leased', 16, '{"kind":"eval_milestone"}', ?2, ?2, ?3, 'eval_milestone')`).bind(admin.user.id, now, expires),
+  ]);
+  const lease = async (node: string) => (await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key, body: { game: "xiangqi", node_id: node, count: 4, max_openings: 4, players: ["a@n10", "b@n10"].map((id) => player(id, { engine: id[0] })) },
+  })).json<any>());
+  // The evaluating machine gets nothing new; another machine keeps playing.
+  const busy = await lease("gpu");
+  expect(busy.leases).toEqual([]);
+  expect(Array.isArray(busy.checkpoints)).toBe(true);
+  expect((await lease("cpu")).leases.length).toBeGreaterThan(0);
+  await db.prepare("DELETE FROM ladder_leases").run();
+  // Once the evaluation lease is gone, it plays again.
+  await db.prepare("UPDATE task_leases SET expires_at=?1 WHERE id='job_eval'").bind(new Date(Date.now() - 1000).toISOString()).run();
+  expect((await lease("gpu")).leases.length).toBeGreaterThan(0);
+});
+
 it("lists our games against other engines, filtered in the path and scored from our side", async () => {
   const { ctx, post } = await setup();
   const db = ctx.env.DB;
