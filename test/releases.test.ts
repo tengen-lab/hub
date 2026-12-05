@@ -122,3 +122,30 @@ it("serves SemVer releases alongside legacy numeric versions", async () => {
   await cache.delete(pointer);
   expect(await (await request("/install.sh")).text()).toBe("installer 1.0.0");
 });
+
+it("serves immutable third-party engine packs from the releases bucket with path validation", async () => {
+  const { env, request } = createTestEnv();
+  await env.RELEASES.put("engines/xiangqi-v1/pikafish-20260906-linux-x86_64.tar.gz", "tar-bytes");
+  await env.RELEASES.put("engines/xiangqi-v1/manifest.json", '{"ok":true}');
+
+  const tar = await request("/releases/engines/xiangqi-v1/pikafish-20260906-linux-x86_64.tar.gz");
+  expect(tar.status).toBe(200);
+  expect(tar.headers.get("Cache-Control")).toBe(immutable);
+  expect(tar.headers.get("Content-Type")).toBe("application/octet-stream");
+  expect(await content(tar)).toBe("tar-bytes");
+
+  const manifest = await request("/releases/engines/xiangqi-v1/manifest.json");
+  expect(manifest.status).toBe(200);
+  expect(manifest.headers.get("Cache-Control")).toBe(latest);
+  expect(manifest.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
+  expect(await manifest.text()).toBe('{"ok":true}');
+
+  for (const badPath of [
+    "/releases/engines/..%2Fv1/file",
+    "/releases/engines/BadUpper/file",
+    "/releases/engines/xiangqi-v1/a%2Fb",
+    "/releases/engines/xiangqi-v1/missing.tar.gz",
+  ]) {
+    expect((await request(badPath)).status, badPath).toBe(404);
+  }
+});

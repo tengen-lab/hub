@@ -36,26 +36,46 @@ function byteRange(header: string, size: number) {
   return start <= end ? { offset: start, length: end - start + 1 } : null;
 }
 
+const enginePackRe = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
 export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: Pick<ExecutionContext, "waitUntil">) {
   if (request.method !== "HEAD" && request.method !== "GET") {
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
   }
   const url = new URL(request.url);
   const path = url.pathname === "/install.sh" ? "/releases/latest/download/install.sh" : url.pathname;
-  const match = /^\/releases\/(?:download\/v([^/]+)|latest\/download)\/([^/]+)$/.exec(path);
-  if (!match) return notFound();
-  const fixedVersion = match[1] === undefined ? null : parseReleaseVersion(match[1]);
-  if (match[1] !== undefined && !fixedVersion) return notFound();
-  let filename: string;
-  try { filename = decodeURIComponent(match[2]); } catch { return notFound(); }
-  if (/[^A-Za-z0-9._+-]/.test(filename) || filename === "." || filename === "..") return notFound();
   const cache = await caches.open("hub-releases");
-  const version = fixedVersion ?? await latestVersion(bucket, cache, url.origin);
-  if (!version) return notFound();
 
-  const objectKey = `v${version}/${filename}`;
-  if (objectKey.length > 1024) return notFound();
-  const cacheKey = new URL(`/releases/download/${objectKey}`, url.origin).href;
+  let objectKey: string;
+  let cacheKey: string;
+  let filename: string;
+  let isImmutable: boolean;
+
+  const engineMatch = /^\/releases\/engines\/([^/]+)\/([^/]+)$/.exec(path);
+  if (engineMatch) {
+    const pack = engineMatch[1];
+    if (!enginePackRe.test(pack)) return notFound();
+    try { filename = decodeURIComponent(engineMatch[2]); } catch { return notFound(); }
+    if (/[^A-Za-z0-9._+-]/.test(filename) || filename === "." || filename === "..") return notFound();
+    objectKey = `engines/${pack}/${filename}`;
+    if (objectKey.length > 1024) return notFound();
+    cacheKey = new URL(`/releases/${objectKey}`, url.origin).href;
+    isImmutable = filename !== "manifest.json" && filename !== "SHA256SUMS";
+  } else {
+    const match = /^\/releases\/(?:download\/v([^/]+)|latest\/download)\/([^/]+)$/.exec(path);
+    if (!match) return notFound();
+    const fixedVersion = match[1] === undefined ? null : parseReleaseVersion(match[1]);
+    if (match[1] !== undefined && !fixedVersion) return notFound();
+    try { filename = decodeURIComponent(match[2]); } catch { return notFound(); }
+    if (/[^A-Za-z0-9._+-]/.test(filename) || filename === "." || filename === "..") return notFound();
+    const version = fixedVersion ?? await latestVersion(bucket, cache, url.origin);
+    if (!version) return notFound();
+    objectKey = `v${version}/${filename}`;
+    if (objectKey.length > 1024) return notFound();
+    cacheKey = new URL(`/releases/download/${objectKey}`, url.origin).href;
+    isImmutable = fixedVersion !== null;
+  }
+
   const cached = await cache.match(cacheKey);
   const range = request.method === "GET" && request.headers.get("Range");
   const condition = request.headers.get("If-None-Match");
@@ -65,10 +85,17 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   if (!cached && !object) return notFound();
   const size = cached ? Number(cached.headers.get("Content-Length")) : object!.size;
   const etag = cached ? cached.headers.get("ETag")! : object!.httpEtag;
+  const contentType = filename === "install.sh"
+    ? "text/plain; charset=utf-8"
+    : filename.endsWith(".json")
+      ? "application/json; charset=utf-8"
+      : filename === "SHA256SUMS"
+        ? "text/plain; charset=utf-8"
+        : "application/octet-stream";
   const headers = new Headers({
-    "Cache-Control": fixedVersion ? versionTtl : latestTtl,
+    "Cache-Control": isImmutable ? versionTtl : latestTtl,
     "Accept-Ranges": "bytes",
-    "Content-Type": filename === "install.sh" ? "text/plain; charset=utf-8" : "application/octet-stream",
+    "Content-Type": contentType,
     "ETag": etag,
   });
   if (condition?.split(",").some(tag => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag)) {
@@ -104,7 +131,7 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   if (size <= maxCacheBytes) {
     // Independent streams keep a slow client from buffering a large cache fill in Worker memory.
     const cacheHeaders = new Headers(headers);
-    cacheHeaders.set("Cache-Control", versionTtl);
+    cacheHeaders.set("Cache-Control", isImmutable ? versionTtl : latestTtl);
     ctx.waitUntil(bucket.get(objectKey).then(copy => {
       if (copy) return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
     }));
