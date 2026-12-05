@@ -133,13 +133,18 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   if (cached) return new Response(cached.body, { headers });
   const file = full ?? await bucket.get(objectKey);
   if (!file) return notFound();
-  if (size <= maxCacheBytes) {
+  // 条件 GET 走 head -> get 时若期间对象被更新，以实际流出的 file 元数据为准，防止新正文配旧 ETag/长度。
+  headers.set("ETag", file.httpEtag);
+  headers.set("Content-Length", String(file.size));
+  if (file.size <= maxCacheBytes) {
     // Independent streams keep a slow client from buffering a large cache fill in Worker memory.
     // Guard with etagMatches so a concurrent update to a mutable manifest never caches new bytes under an old ETag.
     const cacheHeaders = new Headers(headers);
     cacheHeaders.set("Cache-Control", edgeCacheTtl);
     ctx.waitUntil(bucket.get(objectKey, { onlyIf: { etagMatches: file.etag } }).then(copy => {
-      if (copy && "body" in copy) return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
+      if (copy && "body" in copy && copy.etag === file.etag) {
+        return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
+      }
     }));
   }
   return new Response(file.body, { headers });
