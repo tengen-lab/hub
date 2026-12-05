@@ -70,7 +70,7 @@ function Kpis({ d, ms }: { d: RunDetail; ms: RoundMetric[] }) {
 // ---------------------------------------------------------------- 图
 
 const ABOUT: Record<string, string> = {
-  "t-ladder": "和历代权重混战排出的分数，只和自己的旧版本比，涨幅会偏大，用来看有没有在进步。另一种颜色的点是同一代在公开天梯上对外部引擎的分数，最早一个点对齐到这条线；两者拉开多少，就是内部分数多涨了多少。浅色带和竖线是误差。",
+  "t-ladder": "和历代权重混战排出的分数，只和自己的旧版本比，涨幅会偏大，用来看有没有在进步。另一种颜色的点是同一代在公开天梯上对外部引擎的分数，最早一个点对齐到这条线；两者拉开多少，就是内部分数多涨了多少。换过评测计算量时会在换档处断开，新一段承接换档前与内部分数的差距继续比。浅色带和竖线是误差。",
   "t-loss": "猜着法和猜胜负的总误差。损失走平而天梯分还在涨，不用担心；两个都走平才要查。红点是一步都没更新的轮次。",
   "t-policy": "猜下一手的误差，越低越好。棋谱变难时会暂时回升。",
   "t-value": "猜胜负的误差，越低越好。棋风突然变化时会鼓起来，再学回去。",
@@ -233,7 +233,11 @@ export function RunTraining({ d, history, outside = [] }: { d: RunDetail; histor
           spec: {
             ...base, yFmt: int, series: [
               { cls: "ink", dots: true, band: true, points: ladder.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm, open: !p.confident })) },
-              ...(versus.length ? [{ cls: "s2", dots: true, points: versus.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm })) }] : []),
+              ...[...new Set(versus.map((p) => p.budget))].map((b) => ({
+                cls: "s2",
+                dots: true,
+                points: versus.filter((p) => p.budget === b).map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm })),
+              })),
             ],
             tipTitle: (x: number) => `第${(ladder.find((p) => p.x === x) ?? versus.find((p) => p.x === x))?.milestone ?? ""}轮`,
           },

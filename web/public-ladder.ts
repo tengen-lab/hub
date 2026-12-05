@@ -213,35 +213,54 @@ export const versionText = (p: LadderPlayer) => (p.milestone === null ? p.versio
 /** 按分差预期的得分率。 */
 export const expected = (gap: number) => 1 / (1 + 10 ** (-gap / 400));
 
-/** 公开天梯上一条训练线已定级的一代，分数平移到内部天梯的刻度上。 */
+/** 公开天梯上一条训练线已定级的一代，按内部评测算力分段平移到内部天梯刻度上。 */
 export interface OutsidePoint {
   milestone: number;
+  budget: number;
   elo: number;
   pm: number;
 }
 
 /**
- * 训练页的天梯分图上叠加的公开天梯分数：这条线定级了的各代，只取和内部评测同样计算量（evals budget）的那档。
- * 两种分数的零点不同，把最早一代平移到内部分数上（那一代内部没有分数时用最近的一代），之后两条线拉开多少，
- * 就是内部分数（只和自己的旧版本比）比对外部引擎的实际进步多涨了多少。内部评测换过计算量时，每档的公开分数各取对应的那几代、各自平移。
+ * 训练页天梯图叠加的对外部引擎曲线：各代按当时内部评测同一计算量（evals budget）从公开榜取值。
+ * 第一段最早一点对齐内部分数；内部评测中途提高计算量时，若公开榜有同一轮同时测过新旧两档，
+ * 直接按同轮精确桥接，否则新段起点承接上一段末尾与内部分数的差距（避免把之前拉开的虚胖差清零）。
  */
 export function outsidePoints(board: PublicBoard | null, runId: string, inside: { milestone: number; elo: number; budget: number | null }[]): OutsidePoint[] {
   if (!board || !inside.length) return [];
+  const ordered = [...inside].sort((a, b) => a.milestone - b.milestone);
+  const nearest = (m: number) => ordered.reduce((a, b) => (Math.abs(b.milestone - m) < Math.abs(a.milestone - m) ? b : a));
+  const budgets = [...new Set(ordered.map((p) => p.budget))].filter((b): b is number => b !== null);
   const out: OutsidePoint[] = [];
-  const budgets = [...new Set(inside.map((p) => p.budget))].filter((b): b is number => b !== null);
+  let prevSeg: OutsidePoint[] | null = null;
+
   for (const budget of budgets) {
-    const own = inside.filter((p) => p.budget === budget);
-    const from = Math.min(...own.map((p) => p.milestone));
-    const later = budgets.filter((b) => b !== budget).map((b) => Math.min(...inside.filter((p) => p.budget === b).map((p) => p.milestone))).filter((m) => m > from);
-    const until = later.length ? Math.min(...later) : Infinity;
     const rated = [...board.players.values()]
       .filter((p) => p.run_id === runId && p.milestone !== null && p.search_limit === `evals ${budget}` && !p.provisional)
       .sort((a, b) => a.milestone! - b.milestone!);
     if (!rated.length) continue;
-    const first = rated[0].milestone!;
-    const near = (first >= from && first < until ? own : inside).reduce((a, b) => (Math.abs(b.milestone - first) < Math.abs(a.milestone - first) ? b : a));
-    const shift = near.elo - rated[0].elo;
-    out.push(...rated.map((p) => ({ milestone: p.milestone!, elo: p.elo + shift, pm: p.pm })));
+
+    let shift: number;
+    if (!prevSeg) {
+      shift = nearest(rated[0].milestone!).elo - rated[0].elo;
+    } else {
+      const prevByMilestone = new Map(prevSeg.map((p) => [p.milestone, p]));
+      const shared = rated.filter((p) => prevByMilestone.has(p.milestone!));
+      if (shared.length) {
+        shift = shared.reduce((s, p) => s + prevByMilestone.get(p.milestone!)!.elo - p.elo, 0) / shared.length;
+      } else {
+        const lastPrev = prevSeg[prevSeg.length - 1];
+        const prevGap = nearest(lastPrev.milestone).elo - lastPrev.elo;
+        shift = nearest(rated[0].milestone!).elo - prevGap - rated[0].elo;
+      }
+    }
+
+    const after = prevSeg ? prevSeg[prevSeg.length - 1].milestone : -Infinity;
+    const emit = rated.filter((p) => p.milestone! > after);
+    if (!emit.length) continue;
+    const seg: OutsidePoint[] = emit.map((p) => ({ milestone: p.milestone!, budget, elo: p.elo + shift, pm: p.pm }));
+    out.push(...seg);
+    prevSeg = seg;
   }
   return out.sort((a, b) => a.milestone - b.milestone);
 }
