@@ -111,6 +111,15 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
   const [early, setEarly] = useState(() => older.some((p) => p.id === start));
   const list = early ? [...recent, ...older] : recent;
   const player = list.find((p) => p.id === picked) ?? f.best;
+  // 定级中：盘数还不够，或这一代还没定完级（主表写“正在定级”的那些）
+  const placing = (p: RatedPlayer) => p.provisional || f.entering.includes(p);
+  const next = f.entering.length ? recent[0] : undefined;
+  const current = (p: RatedPlayer) => f.ours && p === f.best;
+  // 标题下一行：看代表时指向正在定级的新一代，看定级中的档时提醒误差、指回代表。两种情况同一个按钮，键盘来回切焦点不丢
+  const note = placing(player)
+    ? { text: player.provisional ? "定级中，盘数还少、误差大" : "定级中，误差还大", caveat: true, go: f.ours ? (["回到当前代表", f.best.id] as const) : null }
+    : current(player) && next ? { text: `${versionText(next)}正在定级`, caveat: false, go: ["看它的战绩", next.id] as const } : null;
+  const go = note?.go;
   // 没定完级就换下的天元旧权重不列；上面的盘数仍是全部对局
   const rivals = forestRows(board, player);
   const { author, source, license, method } = f.best.details;
@@ -122,7 +131,7 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
           {list.map((p) => (
             <li key={p.id}>
               <button type="button" aria-pressed={p === player} onClick={() => setPicked(p.id)}>
-                <span>{f.ours ? versionText(p) : <Limit p={p} />}{p.provisional && <small> 定级中</small>}{p.tiered && <small className="sd-limit"><Limit p={p} /></small>}</span>
+                <span>{f.ours ? versionText(p) : <Limit p={p} />}{placing(p) && <small> 定级中</small>}{current(p) && <small> 当前代表</small>}{p.tiered && <small className="sd-limit"><Limit p={p} /></small>}</span>
                 <span className="num">{signed(p.elo)} <small>± {Math.round(p.pm)}</small></span>
                 <span className="num sd-think"><Think p={p} /></span>
               </button>
@@ -143,7 +152,16 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
         </p>
       </div>
       <div>
-        <h3>{player.tag}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
+        <h3>{player.tag}{current(player) && " · 当前代表"}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
+        {/* 这一家有定级中的档时这一行始终占位，换档时图不上下跳 */}
+        {(next || list.some(placing)) && (
+          <p className="sd-note">
+            {note && <>
+              <span className={note.caveat ? "sd-caveat" : undefined}>{note.text}</span>
+              {go && <> · <button type="button" className="link" onClick={() => setPicked(go[1])}>{go[0]}</button></>}
+            </>}
+          </p>
+        )}
         <Forest rows={rivals} elo={player.elo} pm={player.pm} who={`${player.name} ${player.tag}`} onPick={(r) => onGames(player.id, r.id)} />
       </div>
     </div>

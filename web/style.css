@@ -2847,12 +2847,20 @@ input[type="radio"] {
   padding: 7px 8px;
   font-size: 14px;
 }
+/* 可点的一档：悬停浅墨，选中和分段按钮一样墨底反白 */
 .sd-tiers button:hover {
-  background: var(--raise);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
 }
 .sd-tiers button[aria-pressed="true"] {
-  background: var(--raise);
-  box-shadow: inset 3px 0 0 var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+.sd-tiers button[aria-pressed="true"] :is(small, .sd-think) {
+  color: inherit;
+  opacity: 0.78;
+}
+.sd-tiers button:focus-visible {
+  outline-offset: -2px;
 }
 .sd-think {
   text-align: right;
@@ -2887,6 +2895,25 @@ input[type="radio"] {
 .sd-older-all:hover {
   color: var(--ink);
   background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.sd-note {
+  min-height: 1.6em;
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+.sd-note .sd-caveat {
+  color: var(--ochre);
+}
+.sd-note button {
+  width: auto;
+  text-decoration: underline;
+  text-decoration-color: var(--rule-2);
+}
+.sd-note button:hover {
+  color: var(--ink);
+  text-decoration-color: var(--cinnabar);
 }
 .sd-about {
   margin-top: 14px;
@@ -4462,12 +4489,14 @@ html:active-view-transition-type(scrolled)::view-transition-old(page) {
 .btn:active:not(:disabled),
 .seg button:active,
 .tabs a:active,
-.tabs button:active {
+.tabs button:active,
+.sd-tiers button:active {
   transform: translateY(1px);
 }
 .tabs a,
 .tabs button,
-.seg button {
+.seg button,
+.sd-tiers button {
   transition:
     color 120ms,
     border-color 160ms var(--ease-ink),
