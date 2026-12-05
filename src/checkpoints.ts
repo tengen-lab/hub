@@ -9,9 +9,8 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
     `UPDATE training_runs AS r SET epoch = epoch + 1, current_round = latest_resume_round,
        session_node = NULL, session_id = NULL, learned_at = NULL, resume_requested_at = NULL, updated_at = ?1,
        (latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size,
-        latest_actor_is_delta, latest_actor_anchor_key, latest_actor_anchor_sha256, latest_actor_anchor_size, latest_actor_anchor_round) =
+        latest_actor_anchor_key, latest_actor_anchor_sha256, latest_actor_anchor_size, latest_actor_anchor_round) =
          (SELECT u.object_key, u.sha256, u.size_bytes,
-                 CASE WHEN u.delta_base_key IS NOT NULL THEN 1 ELSE 0 END,
                  COALESCE(b.object_key, u.object_key),
                  COALESCE(b.sha256, u.sha256),
                  COALESCE(b.size_bytes, u.size_bytes),
@@ -20,6 +19,13 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
           LEFT JOIN uploads b ON b.id = u.delta_base_key
           WHERE u.run_id = r.id AND u.round = r.latest_resume_round
             AND u.kind = 'actor_model' AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0),
+       latest_actor_is_delta = COALESCE(
+         (SELECT CASE WHEN u.delta_base_key IS NOT NULL THEN 1 ELSE 0 END
+          FROM uploads u
+          WHERE u.run_id = r.id AND u.round = r.latest_resume_round
+            AND u.kind = 'actor_model' AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0),
+         0
+       ),
        sample_credit = COALESCE((SELECT sample_credit FROM round_metrics WHERE run_id=r.id AND round=r.latest_resume_round),0),
        (total_evals, total_games, total_rows, total_flops, total_samples_trained) =
          (SELECT COALESCE(b.total_evals,0)+COALESCE(SUM(m.evals_added),0),COALESCE(b.total_games,0)+COALESCE(SUM(m.games_added),0),

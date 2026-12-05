@@ -124,7 +124,8 @@ export async function requestUpload(
     if (!/^[0-9a-f]{64}$/.test(baseSha)) return fail(400, "invalid_delta_base_sha256");
     const anchor = await env.DB.prepare(
       `SELECT r.latest_actor_anchor_key, r.latest_actor_anchor_sha256, r.latest_actor_anchor_round,
-              u.status AS base_status, u.invalidated AS base_invalidated, u.deleting AS base_deleting, u.delta_base_key AS base_delta
+              u.status AS base_status, u.invalidated AS base_invalidated, u.deleting AS base_deleting, u.delta_base_key AS base_delta,
+              (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum
        FROM training_runs r
        LEFT JOIN uploads u ON u.id = r.latest_actor_anchor_key
        WHERE r.id = ?`,
@@ -138,7 +139,11 @@ export async function requestUpload(
         base_invalidated: number | null;
         base_deleting: number | null;
         base_delta: string | null;
+        minimum: number | null;
       }>();
+    if ((anchor?.minimum ?? 0) < 10) {
+      return fail(400, "delta_not_allowed");
+    }
     if (
       !anchor?.latest_actor_anchor_key ||
       anchor.latest_actor_anchor_sha256 !== baseSha ||

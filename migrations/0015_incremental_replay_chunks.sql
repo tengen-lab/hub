@@ -82,6 +82,7 @@ CREATE INDEX deleted_uploads ON uploads(last_grant_at) WHERE status='deleted';
 CREATE INDEX pending_deletions ON uploads(deleting) WHERE deleting=1;
 CREATE INDEX actor_versions ON uploads(run_id,round) WHERE status='committed' AND kind='actor_model';
 CREATE INDEX resume_versions ON uploads(run_id,round) WHERE status='committed' AND kind='resume';
+CREATE INDEX replay_chunk_versions ON uploads(run_id,round) WHERE status='committed' AND kind='replay_chunk';
 CREATE INDEX replay_chunk_sha ON uploads(run_id,sha256) WHERE kind='replay_chunk' AND status IN ('issued','committed');
 CREATE INDEX active_replay_chunks ON uploads(run_id) WHERE kind='replay_chunk' AND status='committed' AND retired_at IS NULL;
 CREATE INDEX actor_delta_base ON uploads(delta_base_key) WHERE delta_base_key IS NOT NULL AND status='committed';
@@ -94,6 +95,15 @@ CREATE TABLE resume_replay_chunks (
   PRIMARY KEY (resume_key, seq)
 ) WITHOUT ROWID;
 CREATE INDEX resume_replay_chunks_by_chunk ON resume_replay_chunks(chunk_key);
+
+CREATE TRIGGER check_resume_replay_chunk BEFORE INSERT ON resume_replay_chunks
+BEGIN
+  SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM uploads u
+    WHERE u.id = NEW.chunk_key AND u.kind = 'replay_chunk'
+      AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
+  ) THEN RAISE(ABORT, 'artifact_registration_changed') END;
+END;
 
 CREATE TRIGGER grant_active_upload BEFORE INSERT ON uploads
 BEGIN
@@ -209,7 +219,10 @@ SELECT u.id,u.run_id,u.kind,u.round,u.created_at,u.status,u.deleting,u.size_byte
     WHEN u.id IS r.latest_resume_key
       OR (u.kind='actor_model' AND u.status='committed' AND u.invalidated=0 AND r.latest_resume_round=u.round)
       OR (u.kind='replay_chunk' AND u.status='committed' AND u.invalidated=0 AND EXISTS (
-        SELECT 1 FROM resume_replay_chunks c WHERE c.resume_key=r.latest_resume_key AND c.chunk_key=u.id
+        SELECT 1 FROM resume_replay_chunks c
+        JOIN uploads rs ON rs.id = c.resume_key
+        WHERE c.chunk_key = u.id
+          AND (c.resume_key = r.latest_resume_key OR (rs.status = 'committed' AND rs.invalidated = 0 AND rs.deleting = 0 AND rs.retired_at IS NULL))
       ))
       THEN 'resume_required'
     WHEN u.id IS r.latest_actor_model_key THEN 'current_model'
@@ -270,16 +283,19 @@ BEGIN
   DELETE FROM eval_results WHERE run_id = NEW.id AND milestone > NEW.current_round;
   UPDATE training_runs SET retention_dirty = 1 WHERE id = NEW.id AND retention_dirty = 0;
   UPDATE uploads SET invalidated = 1, retired_at = NEW.updated_at
-    WHERE run_id = NEW.id AND kind IN ('actor_model', 'replay_chunk') AND round > NEW.current_round AND status = 'committed' AND invalidated = 0;
-  UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0
+    WHERE run_id = NEW.id AND kind = 'actor_model' AND round > NEW.current_round AND status = 'committed' AND invalidated = 0;
+  UPDATE uploads SET invalidated = 1, retired_at = NEW.updated_at
+    WHERE run_id = NEW.id AND kind = 'replay_chunk' AND round > NEW.current_round AND status = 'committed' AND invalidated = 0;
+  UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'actor_model' AND status = 'committed' AND invalidated = 0
     AND round > NEW.current_round - NEW.max_model_lag_rounds - 2;
-  UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0
-    AND id IN (
-      SELECT delta_base_key FROM uploads
-      WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0 AND retired_at IS NULL AND delta_base_key IS NOT NULL
-    );
-  UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'replay_chunk' AND invalidated = 0
-    AND id IN (SELECT chunk_key FROM resume_replay_chunks WHERE resume_key = NEW.latest_resume_key);
+  UPDATE uploads SET retired_at = NULL WHERE id IN (
+    SELECT delta_base_key FROM uploads
+    WHERE run_id = NEW.id AND kind = 'actor_model' AND status = 'committed' AND invalidated = 0
+      AND round > NEW.current_round - NEW.max_model_lag_rounds - 2 AND delta_base_key IS NOT NULL
+  ) AND status = 'committed' AND invalidated = 0;
+  UPDATE uploads SET retired_at = NULL WHERE id IN (
+    SELECT chunk_key FROM resume_replay_chunks WHERE resume_key = NEW.latest_resume_key
+  ) AND status = 'committed' AND invalidated = 0;
   DELETE FROM round_metrics WHERE run_id = NEW.id AND round > NEW.current_round;
   DELETE FROM node_outcomes WHERE run_id = NEW.id AND model_round > NEW.current_round;
   UPDATE selfplay_shards SET status = 'pending', consumed_in_round = NULL

@@ -371,6 +371,23 @@ it("bounds D1 reads/writes for actor prefetch, account peers, replay chunks, and
   expect(peersPlan).toMatch(/USING INDEX worker_nodes_/);
   expect(peersPlan).not.toMatch(/SCAN worker_nodes/);
 
+  const rollbackActorPlan = await plan(
+    `UPDATE uploads SET invalidated = 1, retired_at = ? WHERE run_id = ? AND kind = 'actor_model' AND round > ? AND status = 'committed' AND invalidated = 0`,
+    now, run.id, 1,
+  );
+  const rollbackChunkPlan = await plan(
+    `UPDATE uploads SET invalidated = 1, retired_at = ? WHERE run_id = ? AND kind = 'replay_chunk' AND round > ? AND status = 'committed' AND invalidated = 0`,
+    now, run.id, 1,
+  );
+  const adminChunkPlan = await plan(
+    `SELECT id FROM uploads WHERE kind = 'replay_chunk' AND status = 'committed'`,
+  );
+  expect(rollbackActorPlan).toMatch(/actor_versions/);
+  expect(rollbackActorPlan).not.toMatch(/SCAN uploads/);
+  expect(rollbackChunkPlan).toMatch(/replay_chunk_versions/);
+  expect(rollbackChunkPlan).not.toMatch(/SCAN uploads/);
+  expect(adminChunkPlan).toMatch(/USING COVERING INDEX replay_chunk_versions/);
+
   const deltaBasePlan = await plan(
     `SELECT 1 FROM uploads d WHERE d.delta_base_key = ? AND d.status = 'committed' AND d.retired_at IS NULL`,
     "nonexistent",
@@ -395,22 +412,26 @@ it("bounds D1 reads/writes for actor prefetch, account peers, replay chunks, and
   })).status).toBe(200);
   learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-d1b" }];
 
+  const chunkBody = "chunk_blob_1";
+  const chunkSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chunkBody))))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
   const chunkGrant = await m.measure("replay_chunk POST /uploads", () =>
-    requestUpload(ctx, learner, r1.lease_id, "replay_chunk", "chunk_blob_1"),
+    requestUpload(ctx, learner, r1.lease_id, "replay_chunk", chunkBody),
   );
   expect(chunkGrant.result.status).toBe(201);
   expect(chunkGrant.read).toBeLessThanOrEqual(35);
-  await putBlob(ctx, (await chunkGrant.result.json()) as any, "chunk_blob_1");
+  await putBlob(ctx, (await chunkGrant.result.json()) as any, chunkBody);
 
   await upload(ctx, learner, r1.lease_id, "resume", "state_resume_1");
   const chunkCommit = await m.measure("chunked POST /tasks/:id/resume", () =>
     ctx.request(`/api/v1/tasks/${r1.lease_id}/resume`, {
       key: learner.key,
-      body: { node_id: learner.nodeId },
+      body: { node_id: learner.nodeId, replay_chunks: [chunkSha] },
     }),
   );
   expect(chunkCommit.result.status).toBe(200);
-  expect(chunkCommit.read).toBeLessThanOrEqual(45);
+  expect(chunkCommit.read).toBeLessThanOrEqual(55);
 
   const peersReq = await m.measure("GET /api/v1/nodes/peers", () =>
     ctx.request(`/api/v1/nodes/peers?node_id=${encodeURIComponent(actor.nodeId)}`, {

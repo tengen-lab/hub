@@ -281,6 +281,7 @@ type DispatchPayload = {
   delta_base?: { round: number; sha256: string; size_bytes: number } | null;
   resume_download?: { url: string } | null;
   resume_replay_chunks?: { url: string; sha256: string; size_bytes: number; filename: string }[];
+  chunked_resume?: boolean;
   checkpoint_download?: { url: string };
   opponents?: { milestone: number; pairs?: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
   report_download?: { url: string; sha256: string; size_bytes: number };
@@ -765,8 +766,14 @@ export async function leaseNextTask(
                 filename: `chunk_${ch.seq}_${ch.sha256.slice(0, 12)}.rc`,
               }))
             : [];
+          const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+          if (resumeReplayChunks.length > 0 && clientVersion < DELTA_MIN_CLIENT_VERSION) {
+            continue;
+          }
+          const canChunkResume = node.minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION;
           const canDelta =
             node.minimum >= DELTA_MIN_CLIENT_VERSION &&
+            clientVersion >= DELTA_MIN_CLIENT_VERSION &&
             targetRound > 1 &&
             !isMilestone &&
             !uploadResume &&
@@ -808,6 +815,7 @@ export async function leaseNextTask(
               : {}),
             session_id: hasLocal ? run.session_id : null,
             upload_resume: uploadResume,
+            ...(canChunkResume ? { chunked_resume: true } : {}),
             resume_download: !hasLocal && run.latest_resume_key
               ? {
                   url: reference(run.latest_resume_key),
@@ -840,7 +848,7 @@ export async function leaseNextTask(
       if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
         const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
         if (run.latest_actor_is_delta === 1 && clientVersion < DELTA_MIN_CLIENT_VERSION) {
-          return { status: 426, body: { error: "client_outdated", min_client_version: DELTA_MIN_CLIENT_VERSION } };
+          continue;
         }
         const playRows = playEvals === targetEvals ? estimatedRows : Math.max(1, Math.round(playEvals / evalsPerRow));
         const deltaBase =
@@ -1621,11 +1629,10 @@ export async function completeLease(
         ).bind(nowIso, run.id, retireCut, nextAnchorKey ?? ""),
         db.prepare(
           `UPDATE uploads SET retired_at = ?1
-           WHERE id = (
+           WHERE id IN (
              SELECT delta_base_key FROM uploads
              WHERE run_id = ?2 AND status = 'committed' AND kind = 'actor_model' AND round = ?3
-               AND delta_base_key IS NOT NULL
-             LIMIT 1
+               AND invalidated = 0 AND delta_base_key IS NOT NULL
            )
              AND retired_at IS NULL
              AND round <= ?3

@@ -20,6 +20,9 @@ function learned(l: Lease, extra: Record<string, unknown> = {}) {
 describe("incremental replay chunks, actor prefetch, and same-account P2P peers", () => {
   it("commits multi-chunk async resumes, reuses committed chunks, serves cold-start downloads, and sweeps unreferenced chunks", async () => {
     const { ctx, run, learner, actor } = await setup({ milestone_interval: 1 });
+    await ctx.env.DB.prepare(
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id = ?`,
+    ).bind(learner.nodeId).run();
 
     // Round 1: async learn_done without resume, then delayed upload of 2 replay_chunks + state resume.
     const r1 = (await lease(ctx, learner, "learner"))!;
@@ -398,5 +401,76 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
     ).bind(run.id).first<{ latest_actor_is_delta: number; latest_actor_anchor_round: number }>();
     expect(runRow).toEqual({ latest_actor_is_delta: 0, latest_actor_anchor_round: 6 });
     expect(anchor3Sha).toHaveLength(64);
+  });
+
+  it("rolls back cleanly to round 0 when learner goes offline before first async resume commits", async () => {
+    const { ctx, run, learner } = await setup({ milestone_interval: 100 });
+    const r1 = (await lease(ctx, learner, "learner"))!;
+    r1.sessionId = "sess-r0-rb";
+    await upload(ctx, learner, r1.lease_id, "actor_model", "actor_r1_only");
+    expect((await complete(ctx, learner, r1.lease_id, learned(r1))).status).toBe(200);
+
+    // Learner disappears before committing round 1's async resume (current_round=1, latest_resume_round=0).
+    await ctx.env.DB.prepare(`UPDATE worker_nodes SET last_seen_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`)
+      .bind(learner.nodeId).run();
+    learner.sessions = [];
+
+    // Next lease request triggers rollbackIfUnavailable to round 0 (no NOT NULL error on latest_actor_is_delta!).
+    const retry = await lease(ctx, learner, "learner");
+    expect(retry?.payload.kind).toBe("learn_round");
+    expect(retry?.payload.from_round).toBe(0);
+    expect(retry?.payload.target_round).toBe(1);
+    const runState = await ctx.env.DB.prepare(
+      `SELECT epoch, current_round, latest_actor_is_delta, latest_actor_anchor_key FROM training_runs WHERE id = ?`,
+    ).bind(run.id).first<{ epoch: number; current_round: number; latest_actor_is_delta: number; latest_actor_anchor_key: string | null }>();
+    expect(runState).toEqual({ epoch: 1, current_round: 0, latest_actor_is_delta: 0, latest_actor_anchor_key: null });
+  });
+
+  it("gates chunked_resume on min_client_version>=10 and blocks cold-start chunked leases to legacy v9 learners", async () => {
+    const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 1 });
+    await ctx.env.DB.prepare(
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id IN (?, ?)`,
+    ).bind(learner.nodeId, actor.nodeId).run();
+
+    // With min_client_version=3 (default), chunked_resume is NOT advertised to prevent v9 silent replay loss.
+    const r1Pre = (await lease(ctx, learner, "learner"))!;
+    expect(r1Pre.payload.chunked_resume).toBeUndefined();
+    r1Pre.sessionId = "sess-cr1";
+    await upload(ctx, learner, r1Pre.lease_id, "actor_model", "actor_cr1");
+    expect((await complete(ctx, learner, r1Pre.lease_id, learned(r1Pre))).status).toBe(200);
+    learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-cr1" }];
+
+    // Bump min_client_version to 10 -> chunked_resume becomes true.
+    expect((await ctx.request("/api/v1/admin/settings", {
+      method: "PATCH",
+      cookie: admin.cookie,
+      body: { min_client_version: 10 },
+    })).status).toBe(200);
+    await playShard(ctx, actor);
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    expect(r2.payload.chunked_resume).toBe(true);
+    r2.sessionId = "sess-cr1";
+    await upload(ctx, learner, r2.lease_id, "actor_model", "actor_cr2");
+    expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
+    const cSha = await sha256("chunk-v10-only");
+    await upload(ctx, learner, r2.lease_id, "replay_chunk", "chunk-v10-only");
+    await upload(ctx, learner, r2.lease_id, "resume", "resume-v10-only");
+    expect((await ctx.request(`/api/v1/tasks/${r2.lease_id}/resume`, {
+      key: learner.key,
+      body: { node_id: learner.nodeId, replay_chunks: [cSha] },
+    })).status).toBe(200);
+
+    // If admin temporarily lowers min_client_version back to 9, a v9 cold-start learner must NOT receive the chunked run.
+    expect((await ctx.request("/api/v1/admin/settings", {
+      method: "PATCH",
+      cookie: admin.cookie,
+      body: { min_client_version: 9 },
+    })).status).toBe(200);
+    await ctx.env.DB.prepare(
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 9) WHERE id = ?`,
+    ).bind(learner.nodeId).run();
+    learner.sessions = [];
+    await playShard(ctx, actor);
+    expect(await lease(ctx, learner, "learner")).toBeNull();
   });
 });
