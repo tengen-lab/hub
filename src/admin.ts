@@ -8,12 +8,13 @@ import { validateGpuRates } from "./cost";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
+import { activeLadderNodes, applyLadderPresence, compareNodePresence } from "./public-ladder";
 import { NOTICE_KINDS } from "./types";
 import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } from "./types";
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
-  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, { results: comparisons }, { results: disputes }, gate, { results: blockedEvals }] =
+  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, ladderNodes, { results: comparisons }, { results: disputes }, gate, { results: blockedEvals }] =
     await Promise.all([
       env.DB.prepare(
         `SELECT u.id, u.email, u.name, p.display_name, p.role, p.approval_status,
@@ -34,7 +35,8 @@ export async function getAdminState(env: Env) {
          FROM node_presence n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,
-      ).bind(onlineSince()).all(),
+      ).bind(onlineSince()).all<Record<string, unknown> & { id: string; user_id: string; effective_status: string; current_role: string | null; current_run_id: string | null; wait_reason: string | null; last_seen_at: string }>(),
+      activeLadderNodes(env.DB),
       env.DB.prepare("SELECT f.*, r.title FROM node_comparison_flags f JOIN training_runs r ON r.id = f.run_id").all(),
       env.DB.prepare(
         `SELECT a.id, r.title, a.milestone, a.repeat_p, a.matches_json AS first_matches, b.matches_json AS second_matches,
@@ -54,7 +56,12 @@ export async function getAdminState(env: Env) {
     users,
     invites,
     runs: await Promise.all(runs.map(async (r) => ({ ...r, supply: (await runSupply(env.DB, r, Date.now())).supply }))),
-    nodes: nodes.map(({effective_status,...n})=>({...n, actor_backend: actorBackend(n.actor_backend), status:effective_status})), comparisons, disputes, gate, blocked_evaluations: blockedEvals,
+    nodes: nodes
+      .map(({ effective_status, ...n }) =>
+        applyLadderPresence({ ...n, actor_backend: actorBackend(n.actor_backend), status: effective_status }, ladderNodes),
+      )
+      .sort(compareNodePresence),
+    comparisons, disputes, gate, blocked_evaluations: blockedEvals,
   };
 }
 

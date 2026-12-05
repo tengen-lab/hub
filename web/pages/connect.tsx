@@ -449,7 +449,10 @@ const MyNodes = ({ me }: { me: Me }) => (
           </td>
           <td className="num">{nodeHardware(n)}</td>
           <td>
-            <Status s={n.status} /> {n.current_role && ROLE[n.current_role]}
+            <Status s={n.status} />{" "}
+            {n.status === "online" && n.ladder_game && !n.current_run_id && n.current_role === "evaluator"
+              ? "天梯评测"
+              : n.current_role && ROLE[n.current_role]}
           </td>
           <td className="num r">{n.last_sps ? int(n.last_sps) : "—"}</td>
           <td className="num r">{cnText(n.evals_contributed)}</td>

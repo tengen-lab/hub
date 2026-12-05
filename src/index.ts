@@ -37,7 +37,7 @@ import {
 import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
-import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
+import { activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -186,10 +186,11 @@ app.use("/api/v1/*", async (c, next) => {
 app.get("/api/v1/me", async (c) => {
   const identity = c.get("identity");
   const { profile } = identity;
-  const [nodes, keys, settings] = await Promise.all([
+  const [nodes, ladderNodes, keys, settings] = await Promise.all([
     c.env.DB.prepare(`SELECT *, capabilities_json->>'$.actor_backend' AS actor_backend, CASE WHEN last_seen_at<?2 AND status<>'quarantined' THEN 'offline' ELSE status END AS effective_status FROM node_presence WHERE user_id = ?1 ORDER BY last_seen_at DESC`)
       .bind(identity.id,onlineSince())
-      .all(),
+      .all<Record<string, unknown> & { id: string; user_id: string; effective_status: string; current_role: string | null; current_run_id: string | null; wait_reason: string | null; last_seen_at: string }>(),
+    activeLadderNodes(c.env.DB),
     c.env.DB.prepare(
       `SELECT id, name, start, permissions, "expiresAt", "createdAt", "lastRequest"
        FROM apikey WHERE "referenceId" = ? ORDER BY "createdAt" DESC`,
@@ -215,7 +216,11 @@ app.get("/api/v1/me", async (c) => {
       gpu_seconds: profile.gpu_seconds,
     },
     registration_mode: settings.registration_mode,
-    nodes: nodes.results.map(({effective_status,...n})=>({...n, actor_backend: actorBackend(n.actor_backend), status:effective_status})),
+    nodes: nodes.results
+      .map(({ effective_status, ...n }) =>
+        applyLadderPresence({ ...n, actor_backend: actorBackend(n.actor_backend), status: effective_status }, ladderNodes, identity.id),
+      )
+      .sort(compareNodePresence),
     keys: keys.results ?? [],
   });
 });

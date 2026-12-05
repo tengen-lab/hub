@@ -97,6 +97,8 @@ export interface ClusterNode {
   evals_contributed: number;
   games_contributed: number;
   last_seen_at: string;
+  ladder_game?: string | null;
+  ladder_active_games?: number;
 }
 
 export interface Contributor {

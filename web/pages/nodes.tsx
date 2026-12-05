@@ -44,19 +44,27 @@ function NodeTable({ ov }: { ov: Overview }) {
         numeric("最近心跳"),
       ]}
     >
-      {ov.nodes.map((n) => (
+      {ov.nodes.map((n) => {
+        const ladderOnly = n.status === "online" && Boolean(n.ladder_game) && !n.current_run_id && n.current_role === "evaluator";
+        return (
         <tr key={n.id} className={n.status === "offline" ? "dim" : undefined}>
           <td>
             <b>{n.node_name}</b>
           </td>
           <td>
             <Status s={n.status} label={
-              n.status === "online" && n.current_role ? ROLE[n.current_role] :
-                n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined
+              ladderOnly ? "天梯评测" :
+                n.status === "online" && n.current_role ? ROLE[n.current_role] :
+                  n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined
             } />
             {n.status === "online" && n.current_run_id && titles.has(n.current_run_id) && (
               <Link className="node-run" to="/runs/$id" params={{ id: n.current_run_id }}>
                 {titles.get(n.current_run_id)}
+              </Link>
+            )}
+            {n.status === "online" && n.ladder_game && (
+              <Link className="node-run" to="/ladder">
+                公开天梯
               </Link>
             )}
           </td>
@@ -72,7 +80,8 @@ function NodeTable({ ov }: { ov: Overview }) {
             <Ago t={n.last_seen_at} />
           </td>
         </tr>
-      ))}
+        );
+      })}
     </Table>
   );
 }

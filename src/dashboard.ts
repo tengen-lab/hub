@@ -8,6 +8,7 @@ import { sampledMetrics } from "./metrics";
 import { estimateCostFromGpus } from "./cost";
 import { getServiceSettings } from "./settings";
 import { IDLE_OPPONENT, matchesForRow, samplesForRow } from "./strength";
+import { activeLadderNodes, applyLadderPresence, compareNodePresence } from "./public-ladder";
 import type { Env } from "./types";
 
 const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
@@ -17,8 +18,9 @@ const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
   ELSE e.status END`;
 
 export async function getDashboardOverview(env: Env) {
+  const nowIso = new Date().toISOString();
   const since = onlineSince();
-  const [settings, runsRes, runTotals, nodesRes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow, gpuUsageRes] =
+  const [settings, runsRes, runTotals, nodesRes, ladderNodes, leaderboardRes, latestMetricsRes, evalsRes, noticesRes, sampleRow, gpuUsageRes] =
     await Promise.all([
       getServiceSettings(env.DB),
       env.DB.prepare(
@@ -38,7 +40,7 @@ export async function getDashboardOverview(env: Env) {
          FROM training_runs`,
       ).first<{ total_runs: number; total_evals: number; total_games: number; total_flops: number; streaming_since: string | null }>(),
       env.DB.prepare(
-        `SELECT n.id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
+        `SELECT n.id, n.user_id, n.node_name, p.display_name AS owner_name, n.gpu_name, n.capabilities_json->>'$.actor_backend' AS actor_backend,
               n.roles_json, CASE WHEN n.status <> 'quarantined' AND n.last_seen_at<?1 THEN 'offline' ELSE n.status END AS status, n.wait_reason, n.current_run_id, n.current_role,
               n.last_sps, n.evals_contributed, n.games_contributed, n.last_seen_at,
               CASE WHEN n.status='online' AND n.last_seen_at>=?1 AND n.current_role='actor'
@@ -49,16 +51,16 @@ export async function getDashboardOverview(env: Env) {
        JOIN user_profiles p ON p.user_id = n.user_id
        LEFT JOIN node_run_speeds speed ON speed.run_id = n.current_run_id AND speed.node_id = n.id
        ORDER BY CASE WHEN n.status = 'online' THEN 0 WHEN n.status = 'idle' THEN 1 ELSE 2 END, n.last_seen_at DESC`,
-      ).bind(since).all(),
+      ).bind(since).all<Record<string, unknown> & { id: string; user_id: string; status: string; current_role: string | null; current_run_id: string | null; wait_reason: string | null; last_seen_at: string }>(),
+      activeLadderNodes(env.DB, nowIso),
       env.DB.prepare(
         `SELECT p.user_id, p.display_name, p.role, p.evals_contributed,
-              p.games_contributed, p.eval_matches_contributed, p.gpu_seconds,
-              (SELECT COUNT(*) FROM node_presence n WHERE n.user_id = p.user_id AND n.status <> 'quarantined' AND n.last_seen_at>=?) AS active_nodes
+              p.games_contributed, p.eval_matches_contributed, p.gpu_seconds
        FROM user_profiles p
        WHERE p.approval_status = 'approved'
        ORDER BY p.evals_contributed DESC, p.eval_matches_contributed DESC
        LIMIT 30`,
-      ).bind(since).all(),
+      ).all<Record<string, unknown> & { user_id: string }>(),
       env.DB.prepare(
         `SELECT COUNT(CASE WHEN approval_status = 'approved' THEN 1 END) AS total_users,
               COALESCE(SUM(gpu_seconds), 0) AS total_gpu_seconds
@@ -120,7 +122,16 @@ export async function getDashboardOverview(env: Env) {
     ratings: ratingsByRun.get(String(r.id)) ?? [],
   }));
   const gpuSeconds = latestMetricsRes?.total_gpu_seconds ?? 0;
-  const nodes: Record<string, unknown>[] = nodesRes.results.map(n => ({ ...n, actor_backend: actorBackend(n.actor_backend) }));
+  const mergedNodes = nodesRes.results
+    .map((n) => applyLadderPresence({ ...n, actor_backend: actorBackend(n.actor_backend) }, ladderNodes))
+    .sort(compareNodePresence);
+  const activeNodesByUser = new Map<string, number>();
+  for (const n of mergedNodes) {
+    if (n.status === "online" || n.status === "idle") {
+      activeNodesByUser.set(n.user_id, (activeNodesByUser.get(n.user_id) ?? 0) + 1);
+    }
+  }
+  const nodes: Record<string, unknown>[] = mergedNodes.map(({ user_id: _uid, ...rest }) => rest);
   const onlineNodes = nodes.filter(
     (n: Record<string, unknown>) => n.status === "online" || n.status === "idle",
   );
@@ -128,6 +139,10 @@ export async function getDashboardOverview(env: Env) {
     (acc, n) => acc + Number(n.actor_sps ?? 0),
     0,
   );
+  const leaderboard = (leaderboardRes.results ?? []).map((u) => ({
+    ...u,
+    active_nodes: activeNodesByUser.get(u.user_id) ?? 0,
+  }));
   return {
     summary: {
       ...runTotals!,
@@ -140,11 +155,11 @@ export async function getDashboardOverview(env: Env) {
       board_url: env.BOARD_URL || null,
       total_gpu_seconds: gpuSeconds,
       cost: estimateCostFromGpus(settings, gpuUsageRes.results ?? [], gpuSeconds).cost,
-      server_time: new Date().toISOString(),
+      server_time: nowIso,
     },
     runs,
     nodes,
-    leaderboard: leaderboardRes.results ?? [],
+    leaderboard,
     games: GAME_CATALOG,
     notices: noticesRes.results ?? [],
     latest_sample: sampleRow

@@ -33,6 +33,88 @@ const hasOpeningBit = (lo: bigint, hi: bigint, opening: number) => {
 export const canRunLadder = ({ keyId, profile, allowedRoles }: Identity) =>
   Boolean(keyId) && !profile.verification_reason && allowedRoles.includes("evaluator");
 
+export interface ActiveLadderNode {
+  node_id: string;
+  user_id: string;
+  game: string;
+  active_games: number;
+  last_leased_at: string;
+}
+
+const ladderPresenceKey = (userId: string, nodeId: string) => `${userId}\0${nodeId}`;
+
+/** 当前持有未过期公开天梯租约的节点摘要，走 ladder_leases_expires 索引，只读不碰 worker_nodes。 */
+export async function activeLadderNodes(
+  db: D1Database,
+  nowIso = new Date().toISOString(),
+): Promise<Map<string, ActiveLadderNode>> {
+  const { results } = await db.prepare(
+    `SELECT node_id, user_id, MAX(game) AS game, MAX(leased_at) AS last_leased_at, COUNT(*) AS active_games
+     FROM ladder_leases
+     WHERE expires_at > ?1
+     GROUP BY user_id, node_id`,
+  ).bind(nowIso).all<ActiveLadderNode>();
+  return new Map(
+    (results ?? []).map((r) => [
+      ladderPresenceKey(r.user_id, r.node_id),
+      { ...r, active_games: Number(r.active_games ?? 0) },
+    ]),
+  );
+}
+
+/** 仅用于展示层合并公开天梯在线状态；不影响调度器读取的 worker_nodes 表。 */
+export function applyLadderPresence<
+  T extends {
+    id: string;
+    user_id?: string;
+    status: string;
+    current_role: string | null;
+    current_run_id?: string | null;
+    wait_reason?: string | null;
+    last_seen_at: string;
+  },
+>(node: T, ladderByKey: Map<string, ActiveLadderNode>, userId = node.user_id ?? ""): T & {
+  ladder_game: string | null;
+  ladder_active_games: number;
+} {
+  const ladder = userId ? ladderByKey.get(ladderPresenceKey(userId, node.id)) : undefined;
+  if (!ladder || node.status === "quarantined") {
+    return { ...node, ladder_game: null, ladder_active_games: 0 };
+  }
+  const last_seen_at = ladder.last_leased_at > String(node.last_seen_at ?? "")
+    ? ladder.last_leased_at
+    : node.last_seen_at;
+  if (node.status === "online") {
+    return {
+      ...node,
+      last_seen_at,
+      ladder_game: ladder.game,
+      ladder_active_games: ladder.active_games,
+    };
+  }
+  return {
+    ...node,
+    status: "online",
+    current_role: "evaluator",
+    ...(Object.prototype.hasOwnProperty.call(node, "current_run_id") ? { current_run_id: null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(node, "wait_reason") ? { wait_reason: null } : {}),
+    last_seen_at,
+    ladder_game: ladder.game,
+    ladder_active_games: ladder.active_games,
+  };
+}
+
+const presenceRank = (status: string) => (status === "online" ? 0 : status === "idle" ? 1 : 2);
+
+export function compareNodePresence(
+  a: { status: string; last_seen_at: string },
+  b: { status: string; last_seen_at: string },
+): number {
+  const rankDiff = presenceRank(a.status) - presenceRank(b.status);
+  if (rankDiff !== 0) return rankDiff;
+  return String(b.last_seen_at ?? "").localeCompare(String(a.last_seen_at ?? ""));
+}
+
 export async function getPublicLadder(env: Env, game: string): Promise<PublicLadder | null> {
   const [pool, players, pairs] = await Promise.all([
     env.DB.prepare("SELECT conditions_json, updated_at FROM ladder_pools WHERE game=?").bind(game)

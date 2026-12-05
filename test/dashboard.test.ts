@@ -99,3 +99,87 @@ it("sums measured self-play rates only for online actors on the run they are pla
     .toEqual({ a: 6000, b: 10000, new: null, learner: null, judge: null, offline: null, idle: null });
   expect(nodes.find((n: { id: string }) => n.id === "learner").learner_round_seconds).toBe(61.2);
 });
+
+it("shows nodes holding active public ladder leases as online without mutating worker_nodes", async () => {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local");
+  const other = await ctx.signupAndLogin("other@tengen.local");
+  const db = ctx.env.DB;
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 600_000).toISOString();
+  const expired = new Date(Date.now() - 60_000).toISOString();
+  const old = "2020-01-01T00:00:00.000Z";
+
+  await db.batch([
+    db.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at)
+      VALUES ('run1','Xiangqi','xiangqi','XQ_b6c512',?1,?1)`).bind(now),
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json,
+      status, last_seen_at, created_at, current_lease_id)
+      VALUES ('n-ladder',?1,'1080ti','fp-1','["evaluator"]','{}','online',?2,?2,NULL),
+             ('n-both',?1,'pve-dl-2080ti','fp-2','["actor","evaluator"]','{}','online',?3,?3,'lease-actor'),
+             ('n-expired',?1,'old-eval','fp-3','["evaluator"]','{}','online',?2,?2,NULL),
+             ('n-quarantined',?1,'bad-eval','fp-4','["evaluator"]','{}','quarantined',?2,?2,NULL),
+             ('n-spoofed',?1,'other-eval','fp-5','["evaluator"]','{}','online',?2,?2,NULL)`)
+      .bind(admin.user.id, old, now),
+    db.prepare(`INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, payload_json, leased_at, heartbeat_at, expires_at, last_sps)
+      VALUES ('lease-actor','run1','n-both',?1,'actor','leased','{}',?2,?2,?3,3500)`)
+      .bind(admin.user.id, now, future),
+    db.prepare(`INSERT INTO node_run_speeds (run_id, node_id, actor_evals, actor_seconds, learner_seconds)
+      VALUES ('run1','n-both',36000,10,NULL)`),
+    db.prepare(`INSERT INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at)
+      VALUES ('ll-1','xiangqi','p1','p2',0,'n-ladder',?1,?2,?3),
+             ('ll-2','xiangqi','p1','p2',1,'n-ladder',?1,?2,?3),
+             ('ll-3','xiangqi','p1','p2',2,'n-both',?1,?2,?3),
+             ('ll-4','xiangqi','p1','p2',3,'n-expired',?1,?2,?4),
+             ('ll-5','xiangqi','p1','p2',4,'n-quarantined',?1,?2,?3),
+             ('ll-6','xiangqi','p1','p2',5,'n-spoofed',?5,?2,?3)`)
+      .bind(admin.user.id, now, future, expired, other.user.id),
+  ]);
+
+  const overview = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  expect(overview.summary.online_nodes).toBe(2);
+  expect(overview.summary.live_sps).toBe(3600);
+  expect(overview.leaderboard.find((u: any) => u.user_id === admin.user.id).active_nodes).toBe(2);
+  const byId = Object.fromEntries(overview.nodes.map((n: any) => [n.id, n]));
+  expect(byId["n-ladder"]).toMatchObject({
+    status: "online",
+    current_role: "evaluator",
+    current_run_id: null,
+    ladder_game: "xiangqi",
+    ladder_active_games: 2,
+    last_seen_at: now,
+  });
+  expect(byId["n-both"]).toMatchObject({
+    status: "online",
+    current_role: "actor",
+    current_run_id: "run1",
+    actor_sps: 3600,
+    ladder_game: "xiangqi",
+    ladder_active_games: 1,
+  });
+  expect(byId["n-expired"]).toMatchObject({ status: "offline", ladder_game: null, ladder_active_games: 0 });
+  expect(byId["n-quarantined"]).toMatchObject({ status: "quarantined", ladder_game: null, ladder_active_games: 0 });
+  expect(byId["n-spoofed"]).toMatchObject({ status: "offline", ladder_game: null, ladder_active_games: 0 });
+  // Online ladder node is sorted ahead of offline nodes.
+  expect(overview.nodes.slice(0, 2).map((n: any) => n.id).sort()).toEqual(["n-both", "n-ladder"]);
+
+  // Admin state and /api/v1/me reflect the same active ladder status.
+  const adminState = await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json<any>();
+  expect(adminState.nodes.find((n: any) => n.id === "n-ladder")).toMatchObject({
+    status: "online",
+    current_role: "evaluator",
+    ladder_game: "xiangqi",
+    ladder_active_games: 2,
+  });
+  const me = await (await ctx.request("/api/v1/me", { cookie: admin.cookie })).json<any>();
+  expect(me.nodes.find((n: any) => n.id === "n-ladder")).toMatchObject({
+    status: "online",
+    current_role: "evaluator",
+    ladder_game: "xiangqi",
+    ladder_active_games: 2,
+  });
+
+  // worker_nodes itself was never mutated (scheduler isolation).
+  const rawRow = await db.prepare("SELECT last_seen_at, current_role FROM worker_nodes WHERE id = 'n-ladder'").first<{ last_seen_at: string; current_role: string | null }>();
+  expect(rawRow).toEqual({ last_seen_at: old, current_role: null });
+});
