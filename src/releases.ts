@@ -49,7 +49,8 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   let objectKey: string;
   let cacheKey: string;
   let filename: string;
-  let isImmutable: boolean;
+  let responseTtl: string;
+  let edgeCacheTtl: string;
 
   const engineMatch = /^\/releases\/engines\/([^/]+)\/([^/]+)$/.exec(path);
   if (engineMatch) {
@@ -60,7 +61,9 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
     objectKey = `engines/${pack}/${filename}`;
     if (objectKey.length > 1024) return notFound();
     cacheKey = new URL(`/releases/${objectKey}`, url.origin).href;
-    isImmutable = filename !== "manifest.json" && filename !== "SHA256SUMS";
+    const mutableMeta = filename === "manifest.json" || filename === "SHA256SUMS";
+    responseTtl = mutableMeta ? latestTtl : versionTtl;
+    edgeCacheTtl = responseTtl;
   } else {
     const match = /^\/releases\/(?:download\/v([^/]+)|latest\/download)\/([^/]+)$/.exec(path);
     if (!match) return notFound();
@@ -73,7 +76,9 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
     objectKey = `v${version}/${filename}`;
     if (objectKey.length > 1024) return notFound();
     cacheKey = new URL(`/releases/download/${objectKey}`, url.origin).href;
-    isImmutable = fixedVersion !== null;
+    responseTtl = fixedVersion !== null ? versionTtl : latestTtl;
+    // cacheKey 始终包含具体版本，因此边缘缓存本身可保留 immutable TTL 供固定版本请求复用。
+    edgeCacheTtl = versionTtl;
   }
 
   const cached = await cache.match(cacheKey);
@@ -93,7 +98,7 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
         ? "text/plain; charset=utf-8"
         : "application/octet-stream";
   const headers = new Headers({
-    "Cache-Control": isImmutable ? versionTtl : latestTtl,
+    "Cache-Control": responseTtl,
     "Accept-Ranges": "bytes",
     "Content-Type": contentType,
     "ETag": etag,
@@ -130,10 +135,11 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   if (!file) return notFound();
   if (size <= maxCacheBytes) {
     // Independent streams keep a slow client from buffering a large cache fill in Worker memory.
+    // Guard with etagMatches so a concurrent update to a mutable manifest never caches new bytes under an old ETag.
     const cacheHeaders = new Headers(headers);
-    cacheHeaders.set("Cache-Control", isImmutable ? versionTtl : latestTtl);
-    ctx.waitUntil(bucket.get(objectKey).then(copy => {
-      if (copy) return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
+    cacheHeaders.set("Cache-Control", edgeCacheTtl);
+    ctx.waitUntil(bucket.get(objectKey, { onlyIf: { etagMatches: file.etag } }).then(copy => {
+      if (copy && "body" in copy) return cache.put(cacheKey, new Response(copy.body, { headers: cacheHeaders }));
     }));
   }
   return new Response(file.body, { headers });
