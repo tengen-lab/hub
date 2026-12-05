@@ -138,8 +138,9 @@ export function estimateGpuModelPrior(
   const key = normalizeGpuKey(gpuName);
   if (!key) return null;
   if (/\b(b200|b100|h200|h100)\b/.test(key)) return { learnerSec: 20, actorRps: 420 };
+  if (/\brtx\s*pro\s*6000\b/.test(key)) return { learnerSec: 24, actorRps: 360 };
   if (/\ba100\b/.test(key)) return { learnerSec: 33, actorRps: 300 };
-  if (/\b(rtx\s*5090|rtx\s*4090|l40s?)\b/.test(key)) return { learnerSec: 36, actorRps: 280 };
+  if (/\b(rtx\s*5090|rtx\s*4090|rtx\s*6000\s*ada|l40s?)\b/.test(key)) return { learnerSec: 36, actorRps: 280 };
   if (/\b(rtx\s*5080|rtx\s*4080|rtx\s*4070\s*ti\s*super|a6000|a40)\b/.test(key)) {
     return { learnerSec: 52, actorRps: 160 };
   }

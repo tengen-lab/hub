@@ -3,6 +3,8 @@ import { learnerCanPlay, learnerGapEvals } from "../src/dispatch";
 import {
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
+  estimateGpuModelPrior,
+  estimateLearnerSpeed,
   planEvaluation,
   planLearner,
   type ClusterNode,
@@ -164,6 +166,74 @@ describe("dynamic cluster planner (unit)", () => {
     expect(equalL4.bestNodeId).toBe("l4-1");
     expect(equalL4.shouldHandover).toBe(false);
     expect(equalL4.canPreemptNow).toBe(false);
+  });
+
+  it("recognizes Colab G4 (RTX PRO 6000 Blackwell) with model_relative evidence for learner handover", () => {
+    const priorsEmpty = computeGpuSpeedPriors([]);
+    expect(estimateGpuModelPrior("NVIDIA RTX PRO 6000 Blackwell Server Edition")).toEqual({
+      learnerSec: 24,
+      actorRps: 360,
+    });
+    expect(estimateGpuModelPrior("NVIDIA RTX 6000 Ada Generation")).toEqual({
+      learnerSec: 36,
+      actorRps: 280,
+    });
+
+    const rtx4070 = makeNode({
+      id: "4070tis",
+      gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER",
+      gpu_vram_mb: 16375,
+      roles: ["learner", "actor"],
+      learner_seconds: 79,
+      actor_rows_per_sec: 150,
+    });
+    const peers = [
+      rtx4070,
+      makeNode({ id: "2080-0", gpu_name: "NVIDIA GeForce RTX 2080 Ti", gpu_vram_mb: 22563, roles: ["actor"], actor_rows_per_sec: 85 }),
+      makeNode({ id: "2080-1", gpu_name: "NVIDIA GeForce RTX 2080 Ti", gpu_vram_mb: 22563, roles: ["actor"], actor_rows_per_sec: 85 }),
+    ];
+
+    const unknownBig = makeNode({
+      id: "unknown-big",
+      gpu_name: "Custom Accelerator X",
+      gpu_vram_mb: 97887,
+      roles: ["learner"],
+      learner_seconds: null,
+    });
+    expect(estimateLearnerSpeed(unknownBig, priorsEmpty, rtx4070).evidence).toBe("cold_prior");
+    const blockedCold = planLearner({
+      nodes: [...peers, unknownBig],
+      sessionNodeId: "4070tis",
+      resumeSynced: true,
+      rowsPerRound: 16384,
+      priors: priorsEmpty,
+      hasPendingEval: false,
+    });
+    expect(blockedCold.shouldHandover).toBe(false);
+    expect(blockedCold.bestNodeId).toBe("4070tis");
+
+    const colabG4 = makeNode({
+      id: "colab-g4",
+      gpu_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      gpu_vram_mb: 97887,
+      roles: ["learner"],
+      learner_seconds: null,
+    });
+    const estG4 = estimateLearnerSpeed(colabG4, priorsEmpty, rtx4070);
+    expect(estG4.evidence).toBe("model_relative");
+    expect(estG4.seconds).toBeCloseTo(79 * (24 / 52), 4);
+
+    const handoverG4 = planLearner({
+      nodes: [...peers, colabG4],
+      sessionNodeId: "4070tis",
+      resumeSynced: true,
+      rowsPerRound: 16384,
+      priors: priorsEmpty,
+      hasPendingEval: false,
+    });
+    expect(handoverG4.shouldHandover).toBe(true);
+    expect(handoverG4.canPreemptNow).toBe(true);
+    expect(handoverG4.bestNodeId).toBe("colab-g4");
   });
 
   it("guards 16 GiB GPUs from co-running actor with a resident CUDAGraph learner session unless solo", () => {
