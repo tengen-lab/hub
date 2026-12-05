@@ -495,6 +495,9 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       ["PATCH", "/api/v1/admin/runs/run_nope", { status: "paused" }, 404],
       ["PATCH", `/api/v1/admin/runs/${runId}`, { priority: "high" }, 400],
       ["PATCH", `/api/v1/admin/runs/${runId}`, { milestone_interval: 0 }, 400],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { config_overrides: { root_buf_cap: "big" } }, 400],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { config_overrides: { root_buffer_cap: 1000 } }, 400],
+      ["PATCH", `/api/v1/admin/runs/${runId}`, { config_overrides: [1] }, 400],
       ["POST", "/api/v1/admin/users/nope/approve", {}, 404],
       ["POST", "/api/v1/admin/nodes/nope/quarantine", {}, 404],
       ["POST", "/api/v1/admin/runs", { game: "chess", arm: "mini" }, 400],
@@ -507,6 +510,15 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect(await ctx.env.DB.prepare("SELECT milestone_interval FROM training_runs WHERE id=?").bind(runId).first("milestone_interval")).toBe(8);
     const patch = await ctx.env.DB.prepare("SELECT detail_json FROM audit_log WHERE action='admin.run.patch' AND target_id=?").bind(runId).first<string>("detail_json");
     expect(JSON.parse(patch!)).toEqual({ status: "paused", milestone_interval: 8 });
+
+    // Overrides merge into what the run already has; null drops one
+    const overrides = async (body: object) => {
+      expect((await ctx.request(`/api/v1/admin/runs/${runId}`, { key, method: "PATCH", body: { config_overrides: body } })).status).toBe(200);
+      return JSON.parse((await ctx.env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id=?").bind(runId).first<string>("config_overrides_json"))!);
+    };
+    expect(await overrides({ root_buf_cap: 1_500_000, compile_eval: "off" })).toEqual({ root_buf_cap: 1_500_000, compile_eval: "off" });
+    expect(await overrides({ compile_eval: null, n_evals_full: 64 })).toEqual({ root_buf_cap: 1_500_000, n_evals_full: 64 });
+    expect(await ctx.env.DB.prepare("SELECT milestone_interval FROM training_runs WHERE id=?").bind(runId).first("milestone_interval")).toBe(8);
 
     // An admin key cannot act as a worker, nor create or revoke keys
     expect((await ctx.request("/api/v1/nodes/register", { key, body: node })).status).toBe(403);

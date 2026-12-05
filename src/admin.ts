@@ -274,11 +274,28 @@ export async function handleAdminCreateRun(
   return Response.json({ run: created }, { status: 201 });
 }
 
+/** 训练线运行中可改的配置，和客户端认得的覆盖项一致；写错一个字，所有机器都会拒绝这条线。 */
+const OVERRIDE_NUMBERS = ["n_parallel_sp", "n_evals_full", "root_buf_cap", "lr_decay_rounds", "eval_mcts_evals", "eval_pairs"];
+const OVERRIDE_WORDS = ["compile_eval", "compile_train", "grad_checkpoint"];
+
+/** 合并进现有覆盖项的 JSON（null 表示删掉该项），不合法时返回错误说明。 */
+function overridePatch(value: unknown): { json: string } | { error: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "config_overrides must be an object" };
+  for (const [key, v] of Object.entries(value)) {
+    if (v === null) continue;
+    if (OVERRIDE_NUMBERS.includes(key) ? !(typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+      : !OVERRIDE_WORDS.includes(key) || typeof v !== "string" || !v) {
+      return { error: OVERRIDE_NUMBERS.includes(key) || OVERRIDE_WORDS.includes(key) ? `config_overrides.${key} is invalid` : `Unknown config override: ${key}` };
+    }
+  }
+  return { json: JSON.stringify(value) };
+}
+
 export async function handleAdminPatchRun(
   env: Env,
   admin: Identity,
   runId: string,
-  body: { status?: unknown; priority?: unknown; milestone_interval?: unknown },
+  body: { status?: unknown; priority?: unknown; milestone_interval?: unknown; config_overrides?: unknown },
 ) {
   const status =
     body.status === undefined
@@ -298,16 +315,19 @@ export async function handleAdminPatchRun(
   if (interval !== undefined && (typeof interval !== "number" || !Number.isSafeInteger(interval) || interval < 1)) {
     return Response.json({ error: "milestone_interval must be a positive integer" }, { status: 400 });
   }
+  const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
+  if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
         AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
-       priority = COALESCE(?2, priority), milestone_interval = COALESCE(?5, milestone_interval), updated_at = ?3
+       priority = COALESCE(?2, priority), milestone_interval = COALESCE(?5, milestone_interval), updated_at = ?3,
+       config_overrides_json = CASE WHEN ?6 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?6) END
      WHERE id = ?4 AND (?1 IS NULL OR ?1 IN ('paused','archived') OR latest_resume_round>0 OR
        NOT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?4)) AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
        (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
        (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
-  ).bind(status, priority, new Date().toISOString(), runId, interval ?? null),
+  ).bind(status, priority, new Date().toISOString(), runId, interval ?? null, overrides?.json ?? null),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
     const exists = await env.DB.prepare("SELECT id,status,restore_blocked,(latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id=training_runs.id)) AS import_pending FROM training_runs WHERE id=?").bind(runId)
