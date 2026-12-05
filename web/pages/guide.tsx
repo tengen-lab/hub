@@ -47,7 +47,7 @@ const TERMS: [string, string][] = [
   ["PFLOPs", "累计计算量的单位，1 PFLOP 等于一千万亿次浮点运算。"],
 ];
 
-/** 公开天梯的比赛条件；机器和开局数取自正在对局的设置，没取到时只写规则。 */
+/** 公开天梯的比赛条件；开局数、线程和哈希取自正在对局的设置，没取到时只写规则。不写机器：每步计算量固定，结果和硬件无关，而且对局分在几台机器上下。 */
 function Conditions() {
   const { data } = useQuery({ ...ladderQuery(PUBLIC_LADDER_GAME), staleTime: 60_000 });
   const c = data?.conditions;
@@ -55,7 +55,7 @@ function Conditions() {
     ["开局", `${c ? `${c.openings} 个` : "一组"}均势局面，红黑各一盘。`],
     [
       "算力",
-      `固定计算量，不限时间。${c ? `引擎${threadsText(c.threads)}，哈希 ${c.hash_mb} MB，${c.cpu}。${c.gpu ? `天元用 ${c.gpu}。` : ""}` : ""}`,
+      `固定计算量，不限时间，结果和机器快慢无关。${c ? `引擎${threadsText(c.threads)}，哈希 ${c.hash_mb} MB。` : ""}`,
     ],
     ["裁判", "同一套规则判定长将、长捉和自然限着。认输和违规着法判负。"],
     ["配对", "先两两各下一组，再优先安排最能缩小误差的。"],

@@ -350,7 +350,7 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
       <p className="lad-base">
         <Measure value="0" unit="分" /> = {board.zero.name} <Limit p={board.zero} /> · 共<Measure value={board.games} unit="盘" /> · <Ago t={data.updated_at} />更新 · <Link to="/guide" hash="terms">怎么算的</Link>
         <br />
-        {c.openings} 个开局 · 固定计算量 · 引擎{threadsText(c.threads)}，哈希 {c.hash_mb} MB · {c.cpu}{c.gpu && <> · 天元用 {c.gpu}</>}
+        {c.openings} 个开局 · 固定计算量 · 引擎{threadsText(c.threads)}，哈希 {c.hash_mb} MB
       </p>
       <Section id="cross" title="对阵">
         <CrossTable
