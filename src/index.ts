@@ -1,6 +1,6 @@
 import { routePath } from "hono/route";
 import { requestLog, newUsage, measuredDatabase, identify, safeError } from "./request-log";
-import {exportTasks,exportRounds} from "./telemetry-export";
+import {exportTasks,exportRounds,exportEvaluations} from "./telemetry-export";
 import { actorBackend } from "./telemetry";
 import { cleanupStorage, getStorage, reconcileStorage } from "./storage-admin";
 import { cachedPublic, invalidateRatings } from "./public-cache";
@@ -59,6 +59,15 @@ async function readJson<T = Record<string, unknown>>(request: Request): Promise<
 }
 
 const app = new Hono<HubEnv>();
+
+/** 这次部署的构建号（构建时的毫秒时间）。网页拿它和自己的比，发现服务器更新了就在下次换页时整页重载。 */
+const HUB_BUILD = typeof __HUB_BUILD__ === "string" ? __HUB_BUILD__ : "0";
+app.use("/api/*", async (c, next) => {
+  await next();
+  // 边缘缓存命中的响应头不能改，复制一份再加；构建号按当前在跑的这一版写，不跟缓存走
+  c.res = new Response(c.res.body, c.res);
+  c.res.headers.set("x-hub-build", HUB_BUILD);
+});
 
 app.onError((err, c) => {
   return c.json({ error: "internal_error" }, 500);
@@ -146,10 +155,11 @@ app.get("/api/v1/runs/:id/timing", async (c) => {
   return timing ? c.json(timing) : c.json({ error: "Run not found" }, 404);
 });
 
-for (const path of ["/api/v1/runs/:id/games", "/api/v1/runs/:id/games/:milestone{\\d{1,9}}"]) {
+// 分页起点写在路径里（/games/before/48）：边缘缓存不看查询参数，放在 ? 后面会让每一页都读到第一页
+for (const path of ["/api/v1/runs/:id/games", "/api/v1/runs/:id/games/:milestone{\\d{1,9}}", "/api/v1/runs/:id/games/before/:before{\\d{1,9}}"]) {
   app.get(path, async (c) => {
-    const { id, milestone } = c.req.param() as { id: string; milestone?: string };
-    const games = await getRunGames(c.env, id, milestone === undefined ? undefined : Number(milestone));
+    const { id, milestone, before } = c.req.param() as { id: string; milestone?: string; before?: string };
+    const games = await getRunGames(c.env, id, milestone !== undefined ? { milestone: Number(milestone) } : { before: before === undefined ? undefined : Number(before) });
     return games ? c.json(games) : c.json({ error: "Run not found" }, 404);
   });
 }
@@ -491,6 +501,7 @@ const adminOnly = createMiddleware<HubEnv>(async (c, next) => {
 app.use("/api/v1/admin/*", adminOnly);
 
 app.get("/api/v1/admin/runs/:id/telemetry",c=>exportRounds(c.env.DB,c.req.param("id"),new URL(c.req.url).searchParams));
+app.get("/api/v1/admin/runs/:id/evaluations",c=>exportEvaluations(c.env.DB,c.req.param("id"),new URL(c.req.url).searchParams));
 app.get("/api/v1/admin/telemetry/tasks",c=>exportTasks(c.env.DB,new URL(c.req.url).searchParams));
 
 app.get("/api/v1/admin/storage", async (c) => c.json(await getStorage(c.env)));

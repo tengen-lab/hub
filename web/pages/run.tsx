@@ -1,7 +1,7 @@
 // 训练线档案，分四个标签：棋力、训练、棋谱、资源。
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, ladderQuery, runQuery } from "../api";
 import { gameSpec } from "../boards";
 import { Chart, type ChartSpec } from "../components/chart";
@@ -404,25 +404,49 @@ function Train({ d, demo }: { d: RunDetail; demo: boolean }) {
   return <RunTraining d={d} history={history} outside={useOutside(d, history)} />;
 }
 
-/** 样局不在档案里，打开这一页才取。 */
+/** 样局不在档案里，打开这一页才取；从新到旧先取 8 轮，滚到底部附近再取更早的。 */
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
   const done = d.evals.filter((e) => e.status === "completed").map((e) => e.milestone).join(",");
-  const { data, error, isPending } = useRunGames(d.run.id, done);
+  const { rounds: data, error, isPending, hasMore, loadMore, loadingMore } = useRunGames(d.run.id, done);
   const rounds = useMemo(() => {
     const by = new Map<number, Kifu[]>();
-    for (const it of collectKifu(data ? [{ run: d.run, games: data }] : [])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
-    return by;
+    for (const it of collectKifu(data ? [{ run: d.run, games: { rounds: data } }] : [])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
+    return [...by].sort((a, b) => b[0] - a[0]);
   }, [d.run, data]);
+  const sentinel = useRef<HTMLDivElement>(null);
+  const more = useRef(loadMore);
+  more.current = loadMore;
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el || !hasMore) return;
+    // 离底部还有一屏多就开始取，滚到时多半已经到了
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && more.current(), { rootMargin: "1200px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, rounds.length]);
   if (!data) return isPending ? <PagePending inline /> : <p className="quiet loading">棋谱加载失败：{error?.message}</p>;
-  if (!rounds.size) return <p className="quiet">还没有棋谱。</p>;
-  return [...rounds].map(([milestone, items]) => (
-    <section className="round-games" key={milestone}>
-      <h3><span className="num">第{int(milestone)}轮</span><Stamp t={items[0].at} /></h3>
-      <ul className="kifus">
-        {items.map((it) => <KifuCard key={it.record.game_id} it={it} demo={demo} />)}
-      </ul>
-    </section>
-  ));
+  if (!rounds.length) return <p className="quiet">还没有棋谱。</p>;
+  return (
+    <>
+      {rounds.map(([milestone, items]) => (
+        <section className="round-games" key={milestone}>
+          <h3><span className="num">第{int(milestone)}轮</span><Stamp t={items[0].at} /></h3>
+          <ul className="kifus">
+            {items.map((it) => <KifuCard key={it.record.game_id} it={it} demo={demo} />)}
+          </ul>
+        </section>
+      ))}
+      {hasMore && (
+        <div ref={sentinel} className="more-games">
+          {error ? (
+            <button type="button" className="btn small" onClick={loadMore}>更早的棋谱加载失败，点此重试</button>
+          ) : (
+            <span className="quiet">{loadingMore ? "正在加载更早的轮次…" : "往下滚动加载更早的轮次"}</span>
+          )}
+        </div>
+      )}
+    </>
+  );
 }
 
 /** 档案头：标题、状态和标签。首页已有这条线时先画出来，不等档案数据。 */

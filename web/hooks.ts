@@ -1,4 +1,4 @@
-import { type QueryKey, useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { type QueryKey, useInfiniteQuery, useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { meQuery, overviewQuery, POLL_MS, queryClient, roundGamesQuery, roundsQuery, runGamesQuery, runTimingQuery } from "./api";
@@ -69,18 +69,30 @@ function useRunPart<T, K extends QueryKey>(options: UseQueryOptions<T, Error, T,
 export const useRunTiming = (id: string) =>
   useRunPart(runTimingQuery(id), import.meta.env.DEV && isDemoId(id) ? { data: demoData().timing[id] } : null, true);
 /**
- * 整条线的样局只在评测完成时才会变，不按 30 秒轮询：
+ * 整条线的样局，从新到旧分页，滚到底再取下一页。样局只在评测完成时才会变，不按 30 秒轮询：
  * done 是档案里已完成评测的标记（档案本身照常轮询），它变了才重取。
  */
 export function useRunGames(id: string, done: string) {
-  const part = useRunPart(runGamesQuery(id), import.meta.env.DEV && isDemoId(id) ? { data: demoData().games[id] } : null, false);
+  const demo = import.meta.env.DEV && isDemoId(id);
+  const q = useInfiniteQuery({ ...runGamesQuery(id), enabled: !demo });
   const seen = useRef(done);
   useEffect(() => {
     if (seen.current === done) return;
     seen.current = done;
     void queryClient.invalidateQueries({ queryKey: runGamesQuery(id).queryKey, exact: true });
   }, [id, done]);
-  return part;
+  if (import.meta.env.DEV && demo) {
+    const rounds = [...(demoData().games[id]?.rounds ?? [])].sort((a, b) => b.milestone - a.milestone);
+    return { rounds, error: null, isPending: false, hasMore: false, loadMore: () => {}, loadingMore: false };
+  }
+  return {
+    rounds: q.data?.pages.flatMap((p) => p.rounds),
+    error: q.error,
+    isPending: q.isPending,
+    hasMore: q.hasNextPage,
+    loadMore: () => void (q.hasNextPage && !q.isFetchingNextPage && q.fetchNextPage()),
+    loadingMore: q.isFetchingNextPage,
+  };
 }
 /** 一轮评测完成后样局不再变，不轮询。 */
 export const useRoundGames = (id: string, milestone: number) =>

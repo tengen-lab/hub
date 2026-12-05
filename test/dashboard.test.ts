@@ -64,13 +64,66 @@ it("leaves the Pikafish tier that does not search out of public results and game
   expect(overview.latest_sample).toMatchObject({ milestone: 16, record: { game_id: "n10" } });
   const detail = await (await ctx.request("/api/v1/runs/r")).json<any>();
   expect(detail.evals.every((e: any) => !("sample_games_json" in e))).toBe(true);
+  // 评测汇总、原始战绩、内部编号只在管理接口里
+  for (const k of ["summary_json", "matches_json", "user_id", "node_id", "report_key"]) expect(detail.evals.some((e: any) => k in e)).toBe(false);
+  expect(detail.evals.map((e: any) => e.matches.length)).toEqual([1, 0]);
   const games = await (await ctx.request("/api/v1/runs/r/games")).json<any>();
-  expect(games.rounds.map((e: any) => [e.milestone, e.games.map((g: any) => g.game_id)])).toEqual([[16, ["n10"]], [32, []]]);
+  expect(games.rounds.map((e: any) => [e.milestone, e.games.map((g: any) => g.game_id)])).toEqual([[32, []], [16, ["n10"]]]);
+  expect(games.next).toBeNull();
   const one = await (await ctx.request("/api/v1/runs/r/games/16")).json<any>();
   expect(one.rounds.map((e: any) => e.games.map((g: any) => g.game_id))).toEqual([["n10"]]);
   expect((await (await ctx.request("/api/v1/runs/r/games/48")).json<any>()).rounds).toEqual([]);
   expect((await ctx.request("/api/v1/runs/nope/games")).status).toBe(404);
   expect((await ctx.request("/api/v1/runs/nope/games/16")).status).toBe(404);
+});
+
+it("pages a run's sample games from newest to oldest, eight rounds at a time", async () => {
+  const ctx = createTestEnv();
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at) VALUES ('p','P','xiangqi','XQ','2026-12-04','2026-12-04')`),
+    ...Array.from({ length: 10 }, (_, i) => ctx.env.DB.prepare(
+      `INSERT INTO eval_results (run_id, milestone, status, games_played, sample_games_json, completed_at, created_at)
+       VALUES ('p',?1,'completed',2,?2,'2026-12-04','2026-12-04')`).bind((i + 1) * 16, JSON.stringify([{ game_id: `g${i + 1}`, opponent: "X", moves: [1] }]))),
+    ctx.env.DB.prepare(`INSERT INTO eval_results (run_id, milestone, status, games_played, created_at) VALUES ('p',176,'running',0,'2026-12-04')`),
+  ]);
+  const first = await (await ctx.request("/api/v1/runs/p/games")).json<any>();
+  expect(first.rounds.map((r: any) => r.milestone)).toEqual([160, 144, 128, 112, 96, 80, 64, 48]);
+  expect(first.next).toBe(48);
+  const second = await (await ctx.request(`/api/v1/runs/p/games/before/${first.next}`)).json<any>();
+  expect(second.rounds.map((r: any) => r.milestone)).toEqual([32, 16]);
+  expect(second.next).toBeNull();
+  expect((await ctx.request("/api/v1/runs/p/games/before/x")).status).toBe(400);});
+
+it("gives admins the full evaluation records the public archive leaves out", async () => {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local");
+  const summary = { wins: 3, internal_rows: [{ games: 2 }] };
+  const matches = [{ anchor: "Pikafish", kind: "external", our_budget: 64, anchor_budget: 100, rule: null, games: 4, wins: 3, draws: 0, losses: 1, score: 0.75 }];
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare(`INSERT INTO training_runs (id, title, game, arm, created_at, updated_at) VALUES ('a','A','xiangqi','XQ','2026-12-04','2026-12-04')`),
+    ...Array.from({ length: 21 }, (_, i) => ctx.env.DB.prepare(
+      `INSERT INTO eval_results (run_id, milestone, status, games_played, summary_json, matches_json, sample_games_json, completed_at, created_at)
+       VALUES ('a',?1,'completed',4,?2,?3,'[{"game_id":"x"}]','2026-12-04','2026-12-04')`).bind(i + 1, JSON.stringify(summary), JSON.stringify(matches))),
+  ]);
+  const base = "/api/v1/admin/runs/a/evaluations";
+  expect([401, 403]).toContain((await ctx.request(base)).status);
+  const page = await (await ctx.request(base, { cookie: admin.cookie })).json<any>();
+  expect(page.evaluations).toHaveLength(20);
+  expect(page.next_from).toBe(21);
+  expect(page.evaluations[0]).toMatchObject({ milestone: 1, summary, matches });
+  expect("sample_games_json" in page.evaluations[0]).toBe(false);
+  const rest = await (await ctx.request(`${base}?from=${page.next_from}`, { cookie: admin.cookie })).json<any>();
+  expect(rest.evaluations.map((e: any) => e.milestone)).toEqual([21]);
+  expect(rest.next_from).toBeNull();
+  expect((await ctx.request("/api/v1/admin/runs/nope/evaluations", { cookie: admin.cookie })).status).toBe(404);
+  expect((await ctx.request(`${base}?from=-1`, { cookie: admin.cookie })).status).toBe(400);
+});
+
+it("stamps every API response with the running build so open pages can tell they are stale", async () => {
+  const ctx = createTestEnv();
+  for (const path of ["/api/v1/dashboard/overview", "/api/v1/auth-meta", "/api/v1/runs/nope"]) {
+    expect((await ctx.request(path)).headers.get("x-hub-build")).toBe("0");
+  }
 });
 
 it("sums measured self-play rates only for online actors on the run they are playing", async () => {

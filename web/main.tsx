@@ -11,6 +11,7 @@ import {
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { type LibrarySearch, queryClient } from "./api";
+import { hasNewBuild, mayReload, reloadOnce } from "./build";
 import { connectLoader, gamesLoader, ladderLoader, overviewLoader, runLoader } from "./loaders";
 import { Home } from "./pages/home";
 import { NotFound, Shell } from "./shell";
@@ -111,6 +112,19 @@ const router = createRouter({
   // 默认会把查询参数当 JSON 解析，授权码 12345678 或 12E45678 会变成数字；这里一律按字符串处理
   parseSearch: parseSearchWith((v) => v),
   stringifySearch: stringifySearchWith(String),
+});
+
+// 服务器已换了新版本：下次换页整页重载，拿到和服务器配套的新网页
+router.subscribe("onBeforeNavigate", (e) => {
+  if (hasNewBuild() && e.pathChanged && mayReload(e.toLocation.pathname)) location.assign(e.toLocation.href);
+});
+// 切到别的标签页时在后台重载，回来就是新版本
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && hasNewBuild() && mayReload(location.pathname)) location.reload();
+});
+// 旧网页要的页面代码在新部署里没有了（Vite 官方建议的处理）：重载一次
+window.addEventListener("vite:preloadError", (e) => {
+  if (reloadOnce()) e.preventDefault();
 });
 
 declare module "@tanstack/react-router" {

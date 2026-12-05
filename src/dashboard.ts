@@ -232,20 +232,42 @@ export async function getRunTiming(env: Env, runId: string) {
   };
 }
 
-/** 评测留下的样局，棋谱页取整条线，棋力页取选中的一轮。被剔除的对手不列。 */
-export async function getRunGames(env: Env, runId: string, milestone?: number) {
+/** 棋谱页一次取的轮数，往下翻再取更早的。 */
+export const GAME_ROUNDS_PAGE = 8;
+
+/**
+ * 评测留下的样局。给了 milestone 只取那一轮（棋力页选中的一轮）；
+ * 否则从新到旧分页，每页 GAME_ROUNDS_PAGE 轮，before 是上一页最后一轮，next 是下一页的 before。
+ */
+export async function getRunGames(env: Env, runId: string, opts: { milestone?: number; before?: number } = {}) {
   const run = await env.DB.prepare("SELECT 1 FROM training_runs WHERE id=?").bind(runId).first();
   if (!run) return null;
+  let milestones: number[];
+  let next: number | null = null;
+  if (opts.milestone !== undefined) milestones = [opts.milestone];
+  else {
+    const picked = await env.DB.prepare(
+      `SELECT DISTINCT milestone FROM eval_results
+       WHERE run_id = ?1 AND status = 'completed' AND (?2 IS NULL OR milestone < ?2) ORDER BY milestone DESC LIMIT ?3`,
+    ).bind(runId, opts.before ?? null, GAME_ROUNDS_PAGE + 1).all<{ milestone: number }>();
+    milestones = picked.results.map((r) => r.milestone);
+    if (milestones.length > GAME_ROUNDS_PAGE) {
+      milestones.pop();
+      next = milestones.at(-1)!;
+    }
+  }
+  if (!milestones.length) return { rounds: [], next };
   const rows = await env.DB.prepare(
     `SELECT milestone, completed_at, sample_games_json FROM eval_results
-     WHERE run_id = ?1 AND status = 'completed' AND (?2 IS NULL OR milestone = ?2) ORDER BY milestone ASC, id ASC`,
-  ).bind(runId, milestone ?? null).all<{ milestone: number; completed_at: string | null; sample_games_json: string | null }>();
+     WHERE run_id = ?1 AND status = 'completed' AND milestone BETWEEN ?2 AND ?3 ORDER BY milestone DESC, id ASC`,
+  ).bind(runId, milestones.at(-1)!, milestones[0]).all<{ milestone: number; completed_at: string | null; sample_games_json: string | null }>();
   return {
     rounds: rows.results.map(r => ({
       milestone: r.milestone,
       completed_at: r.completed_at,
       games: JSON.parse(samplesForRow(r.sample_games_json) ?? "[]") as Record<string, unknown>[],
     })),
+    next,
   };
 }
 
@@ -358,8 +380,9 @@ export async function getRunDetail(env: Env, runId: string) {
   return {
     run: publicRun,
     metrics: metricsRes.map(archiveMetric),
-    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,sample_games_json:_samples,...e}) => e.status === "completed"
-      ? { ...e, matches: matchesForRow({ ...e, sample_games_json: _samples }) }
+    // 评测汇总、原始战绩和内部编号只在管理接口里（GET /api/v1/admin/runs/:id/evaluations），页面用整理好的 matches
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,sample_games_json:_samples,summary_json,matches_json,user_id:_u,node_id:_n,report_key:_r,last_rejected_node:_l,rejection_reason:_why,...e}) => e.status === "completed"
+      ? { ...e, matches: matchesForRow({ ...e, summary_json, matches_json, sample_games_json: _samples }) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],

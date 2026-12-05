@@ -126,6 +126,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 ## 运行数据
 
 - `GET /api/v1/admin/runs/:id/telemetry?from=2&to=100&format=json` 按轮升序返回 `rounds`。两端轮次都包含在内，每页最多 100 轮。下页从 `next_from` 继续。CSV 使用 `format=csv`，下页起点在 `X-Next-From` 响应头，复杂字段保留为 JSON 单元格。
+- `GET /api/v1/admin/runs/:id/evaluations?from=1&to=2000` 按轮次升序返回 `evaluations`：每次评测的完整记录，含复测和作废的，`summary`（评测汇总）、`matches`（原始战绩）、`opponents`、`eval_telemetry`、`verify_telemetry` 已解析成对象，另有评测者账号、节点、权重和报告在存储里的路径。两端轮次都包含在内，每页最多 20 个轮次，下页从 `next_from` 继续。公开档案 `/api/v1/runs/:id` 只带页面要用的整理后战绩，不带这些。样局不在这里，用公开的 `/api/v1/runs/:id/games`（从新到旧每页 8 轮，下一页是 `/games/before/<next>`）或 `/games/<轮次>`。
 - `GET /api/v1/admin/telemetry/tasks?run=<id>&kind=self_play_batch&node=<节点>&since=2026-12-03T00:00:00Z` 返回租约保留期内已结束的任务，包括失败、取消和过期任务。过滤项均可省略，每页最多 100 项，按结束时间倒序。将返回的 `next.before`、`next.before_id` 原样放入下次查询。
 - 客户端交任务或报失败时可传顶层 `timings`。耗时单位为秒，内存与传输量为字节，GPU 利用率为百分数。`gpu_model` 最多 96 个字符。`actor_backend` 是该任务实际使用的推理后端，例如 `native-cuda` 或 `ort-webgpu`，须匹配 `^[a-z0-9-]{1,32}$`。缺失或格式错误的观测在明细中显示为 null。节点的协议、engine 提交号与工作区状态、torch 和驱动版本取自领任务时的注册信息。
 - 每轮 `actors[].actor_backends` 按节点列出本轮已吸收分片上报的后端，去重后按名称排序。没有上报时列表为空。节点列表中显卡旁的后端取自节点注册能力。

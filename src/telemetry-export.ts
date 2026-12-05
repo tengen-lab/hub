@@ -154,3 +154,51 @@ export async function exportTasks(db: D1Database, q: URLSearchParams) {
     next: more ? { before: last!.completed_at, before_id: last!.id } : null,
   });
 }
+
+const EVAL_PAGE = 20;
+const parsed = (v: unknown) => {
+  if (typeof v !== "string") return v ?? null;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return v;
+  }
+};
+
+/**
+ * 管理用：按轮次升序列出一条线的每次评测的完整记录（含复测、作废的），给管理 agent 查评测汇总和原始战绩。
+ * 公开档案不再带这些。样局走公开的 /api/v1/runs/:id/games。每页最多 20 个轮次，下页从 next_from 继续。
+ */
+export async function exportEvaluations(db: D1Database, id: string, q: URLSearchParams) {
+  const from = Number(q.get("from") ?? 0),
+    to = Number(q.get("to") ?? Number.MAX_SAFE_INTEGER);
+  if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(to) || to < from) return bad("invalid_evaluation_range");
+  if (!(await db.prepare("SELECT 1 FROM training_runs WHERE id=?").bind(id).first()))
+    return Response.json({ error: "run_not_found" }, { status: 404 });
+  const picked = (
+    await db
+      .prepare("SELECT DISTINCT milestone FROM eval_results WHERE run_id=? AND milestone BETWEEN ? AND ? ORDER BY milestone LIMIT ?")
+      .bind(id, from, to, EVAL_PAGE + 1)
+      .all<{ milestone: number }>()
+  ).results.map((r) => r.milestone);
+  const next = picked.length > EVAL_PAGE ? picked.pop()! : null;
+  const rows = picked.length
+    ? (
+        await db
+          .prepare("SELECT * FROM eval_results WHERE run_id=? AND milestone BETWEEN ? AND ? ORDER BY milestone, attempt, id")
+          .bind(id, picked[0], picked.at(-1)!)
+          .all<Record<string, unknown>>()
+      ).results
+    : [];
+  return Response.json({
+    evaluations: rows.map(({ sample_games_json: _games, summary_json, matches_json, opponents_json, eval_telemetry, verify_telemetry, ...e }) => ({
+      ...e,
+      summary: parsed(summary_json),
+      matches: parsed(matches_json),
+      opponents: parsed(opponents_json),
+      eval_telemetry: parsed(eval_telemetry),
+      verify_telemetry: parsed(verify_telemetry),
+    })),
+    next_from: next,
+  });
+}

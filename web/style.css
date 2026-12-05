@@ -4497,6 +4497,18 @@ html:active-view-transition-type(scrolled)::view-transition-old(page) {
   animation: ink-wash 200ms ease-out 140ms backwards;
 }
 
+/* 棋谱页一轮一节：屏幕外的几十个棋盘先不画，滚到附近再画 */
+.round-games {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
+}
+.more-games {
+  display: flex;
+  justify-content: center;
+  padding: 28px 0 8px;
+  font-size: 13px;
+}
+
 /* 数据一秒还没到：一枚黑子反复落在天元。放在正文空白处的中间，
    整页在等时落在首屏约 35% 的高度；只有正文在等时上下留白少一些。 */
 .page-pending {

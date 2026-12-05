@@ -6,6 +6,7 @@ import { Theater } from "./components/theater";
 import { GlyphDefs } from "./components/board";
 import { agoText } from "./format";
 import { useDemo, useMe, useRealOverview } from "./hooks";
+import { useNewBuild } from "./build";
 import { markBooted } from "./loaders";
 import { autoRefresh, demoMode, replay, theme, useNow, useStore, useToast } from "./store";
 
@@ -21,6 +22,7 @@ const sectionOf = (path: string) => (path.startsWith("/runs/") ? "/" : path === 
 
 function Freshness() {
   const { dataUpdatedAt, isError } = useRealOverview();
+  const updated = useNewBuild();
   const auto = useStore(autoRefresh);
   const demo = useDemo();
   const now = useNow();
@@ -37,6 +39,12 @@ function Freshness() {
     autoRefresh.set(!auto);
     if (!auto) void queryClient.invalidateQueries();
   };
+  if (updated && !demo)
+    return (
+      <button type="button" className="poll" title="网站刚更新，刷新后用新版本" onClick={() => location.reload()}>
+        <span className="unit-text">网站已更新，点此刷新</span>
+      </button>
+    );
   return (
     <button
       type="button"

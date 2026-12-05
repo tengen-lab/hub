@@ -8,7 +8,7 @@ interface Store<T> {
   subscribe(fn: () => void): () => void;
 }
 
-function createStore<T>(initial: T, onChange?: (v: T) => void): Store<T> {
+export function createStore<T>(initial: T, onChange?: (v: T) => void): Store<T> {
   let value = initial;
   const subs = new Set<() => void>();
   return {

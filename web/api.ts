@@ -1,6 +1,7 @@
 // 请求、错误文案与 TanStack Query 查询定义。
-import { keepPreviousData, MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
-import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail, RunGames, RunTiming, ZoomMetric } from "./types";
+import { infiniteQueryOptions, keepPreviousData, MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
+import { noteServerBuild } from "./build";
+import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail, RunGames, RunGamesPage, RunTiming, ZoomMetric } from "./types";
 
 export const POLL_MS = 30_000;
 
@@ -67,6 +68,7 @@ export async function api<T = unknown>(
   } catch {
     throw new ApiError(0, {});
   }
+  noteServerBuild(res.headers.get("x-hub-build"));
   const data = (await res.json().catch(() => null)) as T;
   if (!res.ok) throw new ApiError(res.status, (data ?? {}) as ErrorBody);
   return data;
@@ -191,25 +193,28 @@ export const runTimingQuery = (id: string) =>
     queryFn: () => api<RunTiming>(`/api/v1/runs/${encodeURIComponent(id)}/timing`),
   });
 
-/** 整条线的评测样局，打开棋谱页才取。 */
+/** 整条线的评测样局，打开棋谱页才取，从新到旧每页 8 轮，滚到底再取下一页。 */
 export const runGamesQuery = (id: string) =>
-  queryOptions({
+  infiniteQueryOptions({
     queryKey: ["run", id, "games"],
-    queryFn: () => api<RunGames>(`/api/v1/runs/${encodeURIComponent(id)}/games`),
+    queryFn: ({ pageParam }) =>
+      api<RunGamesPage>(`/api/v1/runs/${encodeURIComponent(id)}/games${pageParam === null ? "" : `/before/${pageParam}`}`),
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next ?? undefined,
   });
 
-/** 棋力页选中的那一轮的样局。整条线的已经取过就直接用。 */
+/** 棋力页选中的那一轮的样局。棋谱页已经取到这一轮就直接用。 */
 export const roundGamesQuery = (id: string, milestone: number) =>
   queryOptions({
     queryKey: ["run", id, "games", milestone],
     queryFn: () => api<RunGames>(`/api/v1/runs/${encodeURIComponent(id)}/games/${milestone}`),
     initialData: () => {
-      const all = queryClient.getQueryData<RunGames>(["run", id, "games"]);
-      const rounds = all?.rounds.filter((r) => r.milestone === milestone);
-      // 整条线的列表取得早、还没有这一轮时不当作空，照常去取
+      const all = queryClient.getQueryData(runGamesQuery(id).queryKey);
+      const rounds = all?.pages.flatMap((p) => p.rounds).filter((r) => r.milestone === milestone);
+      // 棋谱页还没翻到这一轮时不当作空，照常去取
       return rounds?.length ? { rounds } : undefined;
     },
-    initialDataUpdatedAt: () => queryClient.getQueryState(["run", id, "games"])?.dataUpdatedAt,
+    initialDataUpdatedAt: () => queryClient.getQueryState(runGamesQuery(id).queryKey)?.dataUpdatedAt,
   });
 
 export const adminQuery = queryOptions({

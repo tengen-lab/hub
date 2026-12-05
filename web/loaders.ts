@@ -53,7 +53,7 @@ export async function runLoader(id: string, tab?: string) {
   if (demo() || isDemoId(id)) return;
   // 资源页的每轮用时、棋谱页的样局不在档案里；链接直接指向这两页时顺手开始取，不等
   if (tab === "usage") void get(runTimingQuery(id));
-  if (tab === "games") void get(runGamesQuery(id));
+  if (tab === "games") void queryClient.infiniteQuery(runGamesQuery(id)).catch(() => null);
   // 档案页的公开天梯名次也要先到，不然它会在档案出现之后再把一行顶出来
   const known = queryClient.getQueryData(overviewQuery.queryKey)?.runs.find((r) => r.id === id)?.game;
   const run = warm(runQuery(id));

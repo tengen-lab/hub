@@ -200,6 +200,11 @@ export interface RunGames {
   rounds: { milestone: number; completed_at: string | null; games: SampleGame[] }[];
 }
 
+/** 棋谱页的一页：从新到旧若干轮，next 是下一页的起点（更早的轮次），没有了为 null。 */
+export interface RunGamesPage extends RunGames {
+  next: number | null;
+}
+
 export interface ShardRow {
   id: string;
   model_round: number;
