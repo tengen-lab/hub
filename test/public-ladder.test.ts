@@ -188,7 +188,7 @@ it("keeps offering the generation on the ladder until every search budget of it 
   expect(lease.leases.every((l: any) => [l.first, l.second].some((id: string) => id.startsWith("live:r48@")))).toBe(true);
 });
 
-it("plays each generation at the search budgets in force when it entered the ladder", async () => {
+it("plays our weights at the search budgets set through the admin API, switching generations as soon as they change", async () => {
   const { ctx, admin, key } = await setup();
   const db = ctx.env.DB;
   const now = new Date().toISOString();
@@ -224,21 +224,19 @@ it("plays each generation at the search budgets in force when it entered the lad
   await enter(32, [64, 800], earlier);
   expect(await offered()).toEqual([[32, [64, 800]]]);
 
-  // Setting 129 and 1025 leaves the generation on the ladder alone.
+  // Setting 129 and 1025 takes effect at once: round 32, still rating its old tiers, gives way to the newest evaluated weight.
+  await play("live:r32@e64", 400);
   expect((await setTiers({ evals: [0] })).status).toBe(400);
   expect((await setTiers({ evals: [129, 129] })).status).toBe(400);
   expect((await setTiers({ evals: [129, 1025] }, { key })).status).toBe(403);
   const set = await (await setTiers({ evals: [1025, 129] })).json<any>();
   expect(set.current).toEqual([129, 1025]);
   expect(set.history.map((h: any) => h.evals)).toEqual([[129, 1025]]);
-  expect(await offered()).toEqual([[32, [64, 800]]]);
+  expect(await offered()).toEqual([[48, [129, 1025]]]);
+  // Its games and tiers stay where they were.
+  expect((await db.prepare("SELECT COUNT(*) AS n FROM ladder_players WHERE milestone=32").first<{ n: number }>())!.n).toBe(2);
   const audit = await db.prepare("SELECT detail_json FROM audit_log WHERE action='admin.ladder.tiers'").first<{ detail_json: string }>();
   expect(JSON.parse(audit!.detail_json).evals).toEqual([129, 1025]);
-
-  // Once it is rated the next generation enters with the new budgets.
-  await play("live:r32@e64", 400);
-  await play("live:r32@e800", 400);
-  expect(await offered()).toEqual([[48, [129, 1025]]]);
 
   // A machine still on its old flags registers 64 and 800 for it: those tiers get no games and do not count towards rating.
   const entered = new Date().toISOString();

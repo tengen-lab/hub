@@ -152,8 +152,8 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
 const LADDER_HOLD_MS = 12 * 3600_000;
 
 /**
- * 天元每一代在公开天梯上下哪几档（每步评估次数），存在 ladder_tiers 表里，由管理接口追加。一代进榜时按当时生效的那一行定下，
- * 之后不变：改档位只影响之后进榜的代；早于第一行进榜的代沿用它已有的档位。天梯机照 hub 给每一代的档位下，
+ * 天元每一代在公开天梯上下哪几档（每步评估次数），存在 ladder_tiers 表里，由管理接口追加，最新一行生效。改档位立即生效：
+ * 改之前进榜、还没定级的那一代马上让位（分数保留），最近评测完的一代按新档位进榜。天梯机照 hub 给每一代的档位下，
  * 不在其中的档不派对局、不算进定级。
  */
 type TierRule = { since: string; evals: number[] };
@@ -162,12 +162,6 @@ async function readTierRules(db: D1Database, game: string): Promise<TierRule[]> 
   const { results } = await db.prepare("SELECT since, evals_json FROM ladder_tiers WHERE game=?1 ORDER BY since").bind(game)
     .all<{ since: string; evals_json: string }>();
   return results.map((r) => ({ since: r.since, evals: JSON.parse(r.evals_json) as number[] }));
-}
-
-function tiersAt(rules: TierRule[], at: number): number[] | null {
-  let hit: TierRule | null = null;
-  for (const r of rules) if (Date.parse(r.since) <= at) hit = r;
-  return hit ? [...hit.evals] : null;
 }
 
 const MAX_TIERS = 8;
@@ -180,7 +174,7 @@ export async function getLadderTiers(env: Env, game: string) {
   return { game, current: history.at(-1)?.evals ?? null, history };
 }
 
-/** 设置之后进榜的代下哪几档。已进榜的代不受影响。 */
+/** 设置天元下哪几档，立即生效。 */
 export async function setLadderTiers(env: Env, admin: Identity, game: string, body: unknown, now = Date.now()) {
   const evals = (body as { evals?: unknown } | null)?.evals;
   if (!Array.isArray(evals) || evals.length < 1 || evals.length > MAX_TIERS ||
@@ -236,11 +230,13 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
   let errors: ReturnType<typeof ladderErrors> | undefined;
   let games: Map<string, number> | undefined;
   const offers: (LadderCheckpointRow & { evals?: number[] })[] = [];
-  // 已进榜的代按进榜时定下的档位；早于 LADDER_TIERS 的代沿用它已有的档位；还没进榜的代按现在的设置。
+  // 每一代下哪几档按现在的设置（ladder_tiers 最新一行），改设置立即生效：设置之前进榜、还没定级的那一代马上让位，
+  // 已下的盘和分数保留、不再加盘，换上最近评测完的一代。没设过时沿用这一代已有的档位，新一代不带档位（天梯机用自己的参数）。
   const rules = await readTierRules(db, game);
+  const current = rules.at(-1) ?? null;
   const generationEvals = async (row: LadderCheckpointRow, enteredAt: string | null) => {
-    const fixed = tiersAt(rules, enteredAt === null ? now : Date.parse(enteredAt));
-    if (fixed || enteredAt === null) return fixed;
+    if (current) return [...current.evals];
+    if (enteredAt === null) return null;
     pool ??= await readRatingPool(db, game);
     const own = pool.players.filter((p) => p.run_id === row.run_id && p.milestone === row.milestone).map((p) => limitEvals(p.search_limit));
     return own.length && own.every((e) => e !== null) ? [...new Set(own as number[])].sort((a, b) => a - b) : null;
@@ -251,7 +247,8 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
   };
   for (const latest of newest.results as LadderCheckpointRow[]) {
     const h = held.get(latest.run_id);
-    if (!h || h.milestone >= latest.milestone || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) {
+    const stale = h !== undefined && current !== null && Date.parse(h.entered_at) < Date.parse(current.since);
+    if (!h || h.milestone >= latest.milestone || stale || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) {
       await offer(latest, h && h.milestone === latest.milestone ? h.entered_at : null);
       continue;
     }
@@ -261,8 +258,8 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
       // 天元权重之间的对局不算分，也不算进定级要的盘数。
       for (const p of ratedPairs(pool.players, pool.pairs)) for (const id of [p.first, p.second]) games.set(id, (games.get(id) ?? 0) + p.wins + p.draws + p.losses);
     }
-    // 进榜后才定下档位的代只看这些档；它们都得有人下过、都定级了才换代。
-    const fixed = tiersAt(rules, Date.parse(h.entered_at));
+    // 设过档位时只看这些档：它们都得有人下过、都定级了才换代；其他档（没升级的天梯机按旧参数登记的）不算。
+    const fixed = current ? current.evals : null;
     const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone &&
       (!fixed || fixed.includes(limitEvals(p.search_limit) ?? -1)));
     const counted = tiers.length > 0 && tiers.length >= (fixed?.length ?? 0) && tiers.every((p) => (games!.get(p.id) ?? 0) >= LADDER_MIN_GAMES);
