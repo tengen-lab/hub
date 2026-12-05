@@ -3,6 +3,7 @@ import type { Identity } from "./auth";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
 import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
+import { LADDER_TARGET_PM, ladderErrors } from "./ladder-rating";
 import { issueBlobDownloadUrl } from "./storage";
 import type { Env } from "./types";
 import { xiangqiEnding } from "./xiangqi";
@@ -144,17 +145,20 @@ export async function getLadderGames(env: Env, a: string, b: string): Promise<La
   return results.map(({ moves_json, ...g }) => ({ ...g, moves: JSON.parse(moves_json) }));
 }
 
-/** 天梯上的一代还没定级时，某一档一直没人下，最多等这么久就换下一代。正常两档各下满盘数约一个半小时。 */
-const LADDER_HOLD_MS = 6 * 3600_000;
+/** 天梯上的一代最多占这么久。某一档一直没人下，或分数已在榜首、榜尾、误差缩不下去时，到时也换下一代。 */
+const LADDER_HOLD_MS = 12 * 3600_000;
+
+type RatingPool = { players: Pick<LadderPlayer, "id" | "run_id" | "milestone">[]; pairs: Pick<LadderPair, "first" | "second" | "wins" | "draws" | "losses">[] };
 
 type LadderCheckpointRow = { run_id: string; title: string; arm: string; seed: number; milestone: number; completed_at: string; checkpoint_key: string; sha256: string };
 
 /**
- * 每条在练的线给天梯机一份权重：已经上榜的最新一代还有哪一档没下满 LADDER_MIN_GAMES 盘，就继续给它；
- * 下满了，或文件已失效，或上榜超过 LADDER_HOLD_MS，才换成最近一个评测完成、文件还在的权重。
+ * 每条在练的线给天梯机一份权重：已经上榜的最新一代还有哪一档没定级（不到 LADDER_MIN_GAMES 盘，
+ * 或分数误差大于 LADDER_TARGET_PM），就继续给它；都定级了，或文件已失效，或上榜超过 LADDER_HOLD_MS，
+ * 才换成最近一个评测完成、文件还在的权重。误差和网页用同一种算法，pool 是调用方已读出的选手和战绩。
  * 里程碑每 16 轮评测一次，来一个换一个的话每一代都定不了级。archived 是已归档、不再安排对局的线。
  */
-export async function ladderCheckpoints(env: Env, origin: string, game: string, now = Date.now()) {
+export async function ladderCheckpoints(env: Env, origin: string, game: string, now = Date.now(), pool?: RatingPool) {
   const columns = `r.id AS run_id, COALESCE(NULLIF(substr(trim(r.title),1,80),''),r.arm) AS title, r.arm, r.seed,
     e.milestone, e.completed_at, e.checkpoint_key, e.checkpoint_sha256 AS sha256`;
   const usable = `SELECT x.id FROM eval_results x JOIN uploads u ON u.id=x.checkpoint_key
@@ -179,18 +183,43 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
       JOIN eval_results e ON e.id=(${usable} AND x.milestone=t.milestone ORDER BY x.id DESC LIMIT 1)`).bind(game),
   ]);
   const held = new Map((onLadder.results as (LadderCheckpointRow & { entered_at: string; fewest: number })[]).map((h) => [h.run_id, h]));
-  const offers = (newest.results as LadderCheckpointRow[]).map((latest) => {
+  type Held = LadderCheckpointRow & { entered_at: string; fewest: number };
+  const strip = ({ entered_at: _entered, fewest: _fewest, ...row }: Held): LadderCheckpointRow => row;
+  const decisions = (newest.results as LadderCheckpointRow[]).map((latest) => {
     const h = held.get(latest.run_id);
-    if (!h || h.milestone >= latest.milestone || h.fewest >= LADDER_MIN_GAMES || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) return latest;
-    const { entered_at: _entered, fewest: _fewest, ...row } = h;
-    return row;
+    if (!h || h.milestone >= latest.milestone || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) return { offer: latest };
+    if (h.fewest < LADDER_MIN_GAMES) return { offer: strip(h) };
+    return { offer: latest, unless: h };
   });
+  let errors: Map<string, number> | undefined;
+  const offers: LadderCheckpointRow[] = [];
+  for (const d of decisions) {
+    if (!d.unless) {
+      offers.push(d.offer);
+      continue;
+    }
+    pool ??= await readRatingPool(db, game);
+    errors ??= ladderErrors(pool.players.map((p) => p.id), pool.pairs);
+    const h = d.unless;
+    const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone);
+    const rated = tiers.length > 0 && tiers.every((p) => (errors!.get(p.id) ?? Infinity) <= LADDER_TARGET_PM);
+    offers.push(rated ? d.offer : strip(h));
+  }
   return {
     archived: (archived.results as { id: string }[]).map((r) => r.id),
     checkpoints: await Promise.all(offers.map(async ({ checkpoint_key, ...c }) => ({
       ...c, download: await issueBlobDownloadUrl(env, origin, checkpoint_key),
     }))),
   };
+}
+
+async function readRatingPool(db: D1Database, game: string): Promise<RatingPool> {
+  const [players, pairs] = await db.batch([
+    db.prepare(`SELECT id, run_id, milestone FROM ladder_players
+      WHERE game=?1 AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM training_runs WHERE status='archived'))`).bind(game),
+    db.prepare("SELECT first, second, wins, draws, losses FROM ladder_pairs WHERE game=?1").bind(game),
+  ]);
+  return { players: players.results as RatingPool["players"], pairs: pairs.results as RatingPool["pairs"] };
 }
 
 function validatePlayer(p: unknown): p is LadderPlayer {
@@ -477,7 +506,7 @@ export async function leaseLadderPairs(
 
   await sweepExpiredLadderLeases(db, now);
 
-  const [playersRes, pairsRes, activeLeasesRes, ckpts] = await Promise.all([
+  const [playersRes, pairsRes, activeLeasesRes] = await Promise.all([
     db.prepare(
       `SELECT id, engine, name, version, search_limit, run_id, milestone, details_json, created_at
        FROM ladder_players
@@ -492,13 +521,13 @@ export async function leaseLadderPairs(
     db.prepare(
       `SELECT first, second, opening FROM ladder_leases WHERE game = ?1 AND expires_at > ?2`,
     ).bind(game, nowIso).all<ActiveLeaseRow>(),
-    ladderCheckpoints(env, origin, game, now),
   ]);
 
   const allPlayers: LadderPlayer[] = playersRes.results.map(({ details_json, ...p }) => ({
     ...p,
     details: JSON.parse(details_json),
   }));
+  const ckpts = await ladderCheckpoints(env, origin, game, now, { players: allPlayers, pairs: pairsRes.results });
   // 只有当前可下载的最新已完成里程碑权重允许参赛，保证派发的神经网络租约一定有对应下载链接。
   const activeCkptKeys = new Set(ckpts.checkpoints.map((c) => `${c.run_id}:${c.milestone}`));
   const eligibleIds = new Set(

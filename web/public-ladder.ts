@@ -1,8 +1,9 @@
 // 公开天梯：各家引擎和天元的代表权重互相对局，用全部战绩一起算分。纯函数。
 import type { LadderPlayer, PublicLadder } from "./types";
 import { int } from "./format";
-import { ELO, fit, type Obs } from "../src/bradley-terry";
+import { ELO, fit } from "../src/bradley-terry";
 import { LADDER_MIN_GAMES } from "../src/domain";
+import { halfWidth, ladderObservations } from "../src/ladder-rating";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
@@ -76,27 +77,12 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     spent.set(p.first, (spent.get(p.first) ?? 0) + p.first_ms);
     spent.set(p.second, (spent.get(p.second) ?? 0) + p.second_ms);
   }
-  // 只排和多数选手连得上的：没有共同对手的分数无从比较。
-  const reach = (start: string) => {
-    const seen = new Set([start]);
-    for (const id of seen) for (const other of records.get(id)!.keys()) seen.add(other);
-    return seen;
-  };
-  let linked = new Set<string>();
-  for (const p of data.players) {
-    if (linked.has(p.id)) continue;
-    const group = reach(p.id);
-    if (group.size > linked.size) linked = group;
-  }
-  const ids = data.players.filter((p) => linked.has(p.id));
-  if (ids.length < 2) return null;
-  const index = new Map(ids.map((p, i) => [p.id, i]));
-  const obs: Obs[] = [];
-  for (const p of ids)
-    for (const [other, t] of records.get(p.id)!) {
-      const [first, second] = [index.get(p.id)!, index.get(other)!];
-      if (first < second) obs.push({ first, second, games: t.games, score: scoreOf(t) });
-    }
+  // 只排和多数选手连得上的：没有共同对手的分数无从比较。和 Hub 判断换代用同一份观测。
+  const linked = ladderObservations(data.players.map((p) => p.id), data.pairs);
+  if (linked.ids.length < 2) return null;
+  const byId = new Map(data.players.map((p) => [p.id, p]));
+  const ids = linked.ids.map((id) => byId.get(id)!);
+  const { index, obs } = linked;
   const { scores, contrast, variance } = fit(ids.length, ids.length, obs, 0);
   const weakest = scores.indexOf(Math.min(...scores));
   const zero = index.get(ZERO[data.game] ?? "") ?? weakest;
@@ -113,7 +99,7 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
       ...p, games, records: own, tiered: tieredOf(p), tag: tagOf(p),
       name: p.run_id ? `天元 ${p.name.replace(/^\S*象棋\s*/, "")}` : p.name,
       elo: (scores[i] - scores[zero]) * ELO,
-      pm: 2 * Math.sqrt(contrast((k) => Number(k === i) - 1 / ids.length)) * ELO,
+      pm: halfWidth(contrast, i, ids.length),
       ms: (spent.get(p.id) ?? 0) / games,
       provisional: games < MIN_GAMES,
     };

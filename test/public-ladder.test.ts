@@ -107,7 +107,7 @@ it("offers the newest evaluated checkpoint whose file still exists", async () =>
   }]);
 });
 
-it("keeps offering the generation on the ladder until every search budget of it is rated", async () => {
+it("keeps offering the generation on the ladder until every search budget of it is rated precisely", async () => {
   const { ctx, key } = await setup();
   const db = ctx.env.DB;
   const now = new Date().toISOString();
@@ -126,10 +126,20 @@ it("keeps offering the generation on the ladder until every search budget of it 
   const enter = (m: number, at = now) => db.batch([64, 800].map((evals) => db.prepare(
     `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
      VALUES (?1, 'xiangqi', 'live', 'Live', ?2, ?3, 'live', ?2, '{}', ?4)`).bind(`live:r${m}@e${evals}`, m, `evals ${evals}`, at)));
-  // Results are split across both colours and across several opponents, as the runner records them.
+  // Three engines that already know their ratings well; our tiers score 50% against two of them, split across both colours.
+  await db.batch([
+    ...["a", "b", "c"].map((e) => db.prepare(
+      `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+       VALUES (?1, 'xiangqi', ?2, ?2, '1', 'nodes 10', NULL, NULL, '{}', ?3)`).bind(`${e}@n10`, e, now)),
+    ...[["a@n10", "b@n10"], ["b@n10", "c@n10"], ["a@n10", "c@n10"]].map(([x, y]) => db.prepare(
+      "INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', ?1, ?2, 1000, 0, 1000, 1, 1)").bind(x, y)),
+  ]);
+  const add = (first: string, second: string, wins: number, losses: number) => db.prepare(
+    `INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', ?1, ?2, ?3, 0, ?4, 1, 1)
+     ON CONFLICT (game, first, second) DO UPDATE SET wins=wins+excluded.wins, losses=losses+excluded.losses`).bind(first, second, wins, losses);
   const play = (id: string, games: number) => db.batch([
-    db.prepare("INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', ?1, 'a@n10', ?2, 0, 0, 1, 1)").bind(id, Math.ceil(games / 2)),
-    db.prepare("INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', 'b@n10', ?1, 0, 0, ?2, 1, 1)").bind(id, Math.floor(games / 2)),
+    add(id, "a@n10", Math.ceil(games / 4), Math.floor(games / 4)),
+    add("b@n10", id, Math.ceil(games / 4), Math.floor(games / 4)),
   ]);
 
   // Nothing on the ladder yet: the newest evaluated weight enters.
@@ -138,10 +148,13 @@ it("keeps offering the generation on the ladder until every search budget of it 
   // Round 32 entered earlier and has not finished rating: newer weights wait.
   await enter(32);
   expect(await offered()).toEqual([[32, "sha32"]]);
-  await play("live:r32@e64", 100);
-  await play("live:r32@e800", 99);
+  await play("live:r32@e64", 400);
+  await play("live:r32@e800", 96);
   expect(await offered()).toEqual([[32, "sha32"]]);
-  await db.prepare("UPDATE ladder_pairs SET losses=losses+1 WHERE second='live:r32@e800'").run();
+  // 104 games are enough to show the tier as rated, but its error (about ±55) is still above the target.
+  await play("live:r32@e800", 8);
+  expect(await offered()).toEqual([[32, "sha32"]]);
+  await play("live:r32@e800", 280);
   expect(await offered()).toEqual([[48, "sha48"]]);
 
   // An older half-rated generation is never brought back once a newer one entered.
@@ -155,7 +168,7 @@ it("keeps offering the generation on the ladder until every search budget of it 
   expect(await offered()).toEqual([[48, "sha48"]]);
 
   // A tier nobody plays cannot hold the ladder forever.
-  await db.prepare("UPDATE ladder_players SET created_at=?1 WHERE milestone=48").bind(new Date(Date.now() - 7 * 3600_000).toISOString()).run();
+  await db.prepare("UPDATE ladder_players SET created_at=?1 WHERE milestone=48").bind(new Date(Date.now() - 13 * 3600_000).toISOString()).run();
   expect(await offered()).toEqual([[64, "sha64"]]);
   await db.prepare("UPDATE ladder_players SET created_at=?1 WHERE milestone=48").bind(now).run();
   expect(await offered()).toEqual([[48, "sha48"]]);
