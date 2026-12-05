@@ -105,7 +105,8 @@ const router = createRouter({
   // 换页时正文淡出淡入；同一页里换标签、筛选、翻页不做，免得每点一下都要等动画
   defaultViewTransition:
     typeof CSS !== "undefined" && CSS.supports("selector(:active-view-transition-type(a))")
-      ? { types: ({ pathChanged }) => (pathChanged ? ["page"] : false) }
+      ? // 页面滚动过时，旧画面会被贴到新正文的位置（看着像先跳回顶部），这时旧的直接撤掉，只让新的晕开
+        { types: ({ pathChanged }) => (pathChanged ? (scrollY > 0 ? ["page", "scrolled"] : ["page"]) : false) }
       : false,
   // 默认会把查询参数当 JSON 解析，授权码 12345678 或 12E45678 会变成数字；这里一律按字符串处理
   parseSearch: parseSearchWith((v) => v),

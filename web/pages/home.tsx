@@ -12,7 +12,7 @@ import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, ty
 import { replay } from "../store";
 import { anchorText, eloText, type StrengthSummary, summarize } from "../strength";
 import type { Overview, RatedRun } from "../types";
-import { DemoChip, Measure, Section, Status } from "../ui";
+import { DemoChip, Measure, PagePending, Section, Status } from "../ui";
 
 // ---------------------------------------------------------------- 首屏
 
@@ -254,7 +254,7 @@ function Runs({ ov }: { ov: Overview }) {
 export function Home() {
   useTitle("实况");
   const { overview: ov, demo, error } = useOverview();
-  if (!ov) return <p className="quiet loading">{error ? `数据加载失败：${error.message}` : "正在加载实况…"}</p>;
+  if (!ov) return error ? <p className="quiet loading">数据加载失败：{error.message}</p> : <PagePending />;
   return (
     <>
       <Hero ov={ov} demo={demo} />

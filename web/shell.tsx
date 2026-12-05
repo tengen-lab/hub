@@ -6,6 +6,7 @@ import { Theater } from "./components/theater";
 import { GlyphDefs } from "./components/board";
 import { agoText } from "./format";
 import { useDemo, useMe, useRealOverview } from "./hooks";
+import { markBooted } from "./loaders";
 import { autoRefresh, demoMode, replay, theme, useNow, useStore, useToast } from "./store";
 
 const NAV = [
@@ -207,6 +208,7 @@ export function Shell() {
   const main = useRef<HTMLElement>(null);
   const first = useRef(true);
   const toast = useToast();
+  useEffect(markBooted, []);
   useEffect(() => {
     replay.set(null);
     if (!first.current) main.current?.focus({ preventScroll: true });

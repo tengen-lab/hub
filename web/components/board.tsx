@@ -148,7 +148,7 @@ function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
         const y = rank(sq);
         return (
           // 键里带上棋子：吃子时换了一枚，回放里会重新“落”一次
-          <g key={`${sq}${pc}`} className={`bd-piece ${isRed(pc) ? "is-red" : "is-black"}${sq === frame.last ? " is-new" : ""}`}>
+          <g key={`${sq}-${pc}`} className={`bd-piece ${isRed(pc) ? "is-red" : "is-black"}${sq === frame.last ? " is-new" : ""}`}>
             <circle className="bd-shadow" cx={x + 1.2} cy={y + 2.4} r={17.6} />
             <circle className="bd-disc" cx={x} cy={y} r={17.4} />
             <circle className="bd-ring" cx={x} cy={y} r={14.2} />
@@ -249,7 +249,7 @@ function Stones({ spec, frame, numbers, coords, pad, w, h }: InnerProps) {
           </g>
         ))}
       {occupied.map(({ v, sq, xy: [x, y] }) => (
-        <g key={`${sq}${v}`} className={sq === frame.last ? "is-new" : undefined}>
+        <g key={`${sq}-${v}`} className={sq === frame.last ? "is-new" : undefined}>
           <circle className="bd-shadow" cx={x + radius * 0.08} cy={y + radius * 0.14} r={radius} />
           <circle cx={x} cy={y} r={radius} fill={`url(#${id}${v === BLACK ? "b" : "w"})`} />
         </g>

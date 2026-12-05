@@ -13,7 +13,7 @@ import { useOverview, useTitle } from "../hooks";
 import { limitText, scoreOf, sum, tallyText } from "../public-ladder";
 import { replay } from "../store";
 import type { GameLibrary, LibraryGame, ReplayItem } from "../types";
-import { Measure, Seg } from "../ui";
+import { Measure, PagePending, Seg } from "../ui";
 
 const RESULT = { win: "胜", draw: "和", loss: "负" } as const;
 const resultOf = (g: LibraryGame) => (g.score === 1 ? "win" : g.score === 0 ? "loss" : "draw");
@@ -130,7 +130,7 @@ function Library({ games }: { games: string[] }) {
           </label>
         )}
       </div>
-      {!data ? <p className="quiet loading">{error ? `棋谱加载失败：${error.message}` : "正在加载棋谱…"}</p> : data.games.length ? (
+      {!data ? error ? <p className="quiet loading">棋谱加载失败：{error.message}</p> : <PagePending /> : data.games.length ? (
         <>
           <ul className={isPlaceholderData ? "lib stale" : "lib"}>
             {data.games.map((g) => <GameCard key={g.id} game={filter.game} g={g} />)}
@@ -169,7 +169,7 @@ export function Games() {
           <h3>还没有棋谱</h3>
           <p>训练线完成评测后，这里会显示留存的棋谱。</p>
         </div>
-      ) : <p className="quiet loading">正在加载棋谱…</p>}
+      ) : <PagePending />}
     </>
   );
 }

@@ -19,6 +19,15 @@ import { demoMode } from "./store";
 /** 看示例时页面不连真实服务，也就不预取。 */
 const demo = () => import.meta.env.DEV && demoMode.get();
 
+/**
+ * 打开网站的第一屏不等数据：路由在 loader 结束前连页眉都不画，
+ * 所以第一次只发请求就返回，页面自己显示占位。页眉挂上之后再按下面的规则等。
+ */
+let booted = false;
+export const markBooted = () => {
+  booted = true;
+};
+
 /** 取数据，出错不抛：错误留在查询里，由页面按原样写出“加载失败”。 */
 const get = <T, K extends QueryKey>(options: QueryExecuteOptions<T, Error, T, T, K>) =>
   queryClient.query(options).catch(() => null);
@@ -30,7 +39,7 @@ const get = <T, K extends QueryKey>(options: QueryExecuteOptions<T, Error, T, T,
 function warm<T, K extends QueryKey>(options: QueryExecuteOptions<T, Error, T, T, K>) {
   const cached = queryClient.getQueryData<T>(options.queryKey);
   const pending = get(options);
-  return cached === undefined ? pending : cached;
+  return cached === undefined && booted ? pending : cached;
 }
 
 export async function overviewLoader() {
@@ -43,7 +52,7 @@ export async function runLoader(id: string) {
   // 档案页的公开天梯名次也要先到，不然它会在档案出现之后再把一行顶出来
   const known = queryClient.getQueryData(overviewQuery.queryKey)?.runs.find((r) => r.id === id)?.game;
   const run = warm(runQuery(id));
-  // 首页已有这条线：档案接口要一两秒，不等它，页面先用首页的数据画出档案头
+  // 首页已有这条线：档案接口数据大（约 1.5 MB，压缩后约 270 KB），不等它，页面先用首页的数据画出档案头
   if (known) return void warm(ladderQuery(known));
   const game = (await run)?.run.game;
   if (game) await warm(ladderQuery(game));

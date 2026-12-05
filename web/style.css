@@ -4391,6 +4391,9 @@ main {
 ::view-transition-new(page) {
   animation: ink-bleed 240ms var(--ease-ink) 50ms both;
 }
+html:active-view-transition-type(scrolled)::view-transition-old(page) {
+  display: none;
+}
 
 /* 同一页里换标签：只淡入，不模糊（内容可能很长） */
 .ink-in {

@@ -488,7 +488,7 @@ export function RunPage() {
   const q = useQuery({ ...runQuery(id), enabled: !demo, refetchInterval: poll });
   const { overview } = useOverview();
   const d = import.meta.env.DEV && demo ? demoData().details[id] : q.data;
-  // 档案接口要一两秒；首页已有这条线时，先把档案头画出来，正文到了再晕开
+  // 档案数据大、到得慢；首页已有这条线时，先把档案头画出来，正文到了再晕开
   const early = !demo && q.isPending ? overview?.runs.find((r) => r.id === id) : undefined;
   const head = d?.run ?? early;
   if (head)

@@ -10,7 +10,7 @@ import { int, pct } from "../format";
 import { useOverview, usePoll, useTitle } from "../hooks";
 import { buildLadder, ladderPools, type LadderEntry, type LadderPool } from "../ladder";
 import { budgetText, ruleShort } from "../strength";
-import { DemoChip, Measure, Seg } from "../ui";
+import { DemoChip, Measure, PagePending, Seg } from "../ui";
 
 const signed = (v: number) => (v < -0.5 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("en-US");
 const nameOf = (e: LadderEntry) => (e.kind === "anchor" ? e.name : e.run.title);
@@ -161,7 +161,7 @@ function Internal({ want, pick }: { want: string | undefined; pick(key: string):
   const pool = pools.find((p) => p.key === want) ?? pools[0];
   const games = [...new Set(pools.map((p) => p.game))];
   const boards = pools.filter((p) => p.game === pool?.game);
-  if (!overview) return <p className="quiet loading">正在加载天梯…</p>;
+  if (!overview) return <PagePending />;
   if (!pool) return (
     <div className="empty">
       <h3>还没有天梯</h3>
@@ -207,7 +207,7 @@ function Public() {
       <p>各家引擎开始对局后，这里会排出名次。</p>
     </div>
   );
-  return <p className="quiet loading">{error ? `天梯加载失败：${error.message}` : "正在加载天梯…"}</p>;
+  return error ? <p className="quiet loading">天梯加载失败：{error.message}</p> : <PagePending />;
 }
 
 export function LadderPage() {

@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { hours, int, ROLE } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import type { ClusterNode, Overview } from "../types";
-import { Ago, Measure, numeric, Section, Status, Table } from "../ui";
+import { Ago, Measure, numeric, PagePending, Section, Status, Table } from "../ui";
 
 function nodeSpeed(node: ClusterNode) {
   if (node.status !== "online") return "—";
@@ -171,7 +171,7 @@ export function Nodes() {
           <Leaderboard ov={ov} />
         </>
       ) : (
-        <p className="quiet loading">{error ? `数据加载失败：${error.message}` : "正在加载节点…"}</p>
+        error ? <p className="quiet loading">数据加载失败：{error.message}</p> : <PagePending />
       )}
     </>
   );
