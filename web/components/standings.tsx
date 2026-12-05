@@ -257,18 +257,26 @@ const budget = (p: RatedPlayer) => Number(p.search_limit.split(" ")[1]) || 0;
 function Versus({ board, onGames }: { board: PublicBoard; onGames(a: string, b: string): void }) {
   const f = board.families.find((x) => x.ours);
   const [picked, setPicked] = useState<string | null>(null);
+  // 换档时先按换之前的高度占住位置：两档的对手行数不同，这一块又常在页面最底，
+  // 变矮会让浏览器把整页往下挪，按钮从手指下跑开。展开、收起对手时再按实际高度。
+  const box = useRef<HTMLDivElement>(null);
+  const [floor, setFloor] = useState(0);
   if (!f) return null;
   const me = f.players.find((p) => p.id === picked) ?? f.best;
   const tiers = f.players.toSorted((a, b) => budget(a) - budget(b));
   return (
     <Section id="versus" title="天元对各家">
-      <Forest rows={forestRows(board, me)} elo={me.elo} pm={me.pm} who={`天元 ${limitText(me.search_limit)}`}
-        onPick={(r) => onGames(me.id, r.id)}
-        controls={tiers.length > 1 && (
-          <div className="controls fp-pick">
-            <Seg label={`天元${versionText(me)}`} value={me.id} options={tiers.map((p) => [p.id, limitText(p.search_limit)] as const)} onChange={setPicked} />
-          </div>
-        )} />
+      <div ref={box} style={floor ? { minHeight: floor } : undefined}
+        onClick={(e) => { if (floor && !(e.target as Element).closest(".fp-pick")) setFloor(0); }}>
+        <Forest rows={forestRows(board, me)} elo={me.elo} pm={me.pm} who={`天元 ${limitText(me.search_limit)}`}
+          onPick={(r) => onGames(me.id, r.id)}
+          controls={tiers.length > 1 && (
+            <div className="controls fp-pick">
+              <Seg label={`天元${versionText(me)}`} value={me.id} options={tiers.map((p) => [p.id, limitText(p.search_limit)] as const)}
+                onChange={(id) => { setFloor(Math.max(floor, box.current?.offsetHeight ?? 0)); setPicked(id); }} />
+            </div>
+          )} />
+      </div>
     </Section>
   );
 }
