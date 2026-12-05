@@ -85,6 +85,11 @@ export interface TrainingRunRow {
   latest_actor_model_key: string | null;
   latest_actor_model_sha256: string | null;
   latest_actor_model_size: number | null;
+  latest_actor_anchor_key: string | null;
+  latest_actor_anchor_sha256: string | null;
+  latest_actor_anchor_size: number | null;
+  latest_actor_anchor_round: number | null;
+  latest_actor_is_delta: number;
   latest_resume_key: string | null;
   latest_resume_sha256: string | null;
   latest_resume_size: number | null;

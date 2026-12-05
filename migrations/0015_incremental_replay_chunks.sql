@@ -1,5 +1,20 @@
--- 支持增量回放段（replay_chunk）：状态小包 resume 与不可变回放段解耦，
--- 避免大经验池每次续训存档重复全量上传。
+-- 支持增量回放段（replay_chunk）与锚点轮次无损权重差分（delta_base_key）：
+-- 1) 状态小包 resume 与不可变回放段解耦，避免大经验池每次续训存档重复全量上传；
+-- 2) 非锚点轮次 actor_model 可只上传相对锚点全量权重的无损 XOR+zstd 差分，且锚点元数据直接冗余在 training_runs 上做到零额外 D1 行读。
+
+ALTER TABLE training_runs ADD COLUMN latest_actor_anchor_key TEXT;
+ALTER TABLE training_runs ADD COLUMN latest_actor_anchor_sha256 TEXT;
+ALTER TABLE training_runs ADD COLUMN latest_actor_anchor_size INTEGER;
+ALTER TABLE training_runs ADD COLUMN latest_actor_anchor_round INTEGER;
+ALTER TABLE training_runs ADD COLUMN latest_actor_is_delta INTEGER NOT NULL DEFAULT 0;
+
+UPDATE training_runs
+SET latest_actor_anchor_key = latest_actor_model_key,
+    latest_actor_anchor_sha256 = latest_actor_model_sha256,
+    latest_actor_anchor_size = latest_actor_model_size,
+    latest_actor_anchor_round = current_round,
+    latest_actor_is_delta = 0
+WHERE latest_actor_model_key IS NOT NULL;
 
 DROP VIEW storage_files;
 DROP TRIGGER rollback_training;
@@ -36,7 +51,8 @@ CREATE TABLE uploads_new (
   milestone_at TEXT,
   keep_rank INTEGER NOT NULL DEFAULT 0,
   keep_eighth INTEGER NOT NULL DEFAULT 0,
-  keep_eval INTEGER NOT NULL DEFAULT 0
+  keep_eval INTEGER NOT NULL DEFAULT 0,
+  delta_base_key TEXT
 ) WITHOUT ROWID;
 
 INSERT INTO uploads_new (
@@ -68,6 +84,7 @@ CREATE INDEX actor_versions ON uploads(run_id,round) WHERE status='committed' AN
 CREATE INDEX resume_versions ON uploads(run_id,round) WHERE status='committed' AND kind='resume';
 CREATE INDEX replay_chunk_sha ON uploads(run_id,sha256) WHERE kind='replay_chunk' AND status IN ('issued','committed');
 CREATE INDEX active_replay_chunks ON uploads(run_id) WHERE kind='replay_chunk' AND status='committed' AND retired_at IS NULL;
+CREATE INDEX actor_delta_base ON uploads(delta_base_key) WHERE delta_base_key IS NOT NULL AND status='committed';
 
 -- 记录每份增量续训存档所引用的不可变回放段（按顺序排列）。
 CREATE TABLE resume_replay_chunks (
@@ -196,6 +213,13 @@ SELECT u.id,u.run_id,u.kind,u.round,u.created_at,u.status,u.deleting,u.size_byte
       ))
       THEN 'resume_required'
     WHEN u.id IS r.latest_actor_model_key THEN 'current_model'
+    WHEN u.kind='actor_model' AND u.status='committed' AND u.invalidated=0 AND (
+      u.id IS r.latest_actor_anchor_key
+      OR EXISTS (
+        SELECT 1 FROM uploads d
+        WHERE d.delta_base_key = u.id AND d.status = 'committed' AND d.invalidated = 0 AND d.deleting = 0
+      )
+    ) THEN 'delta_base'
     WHEN EXISTS (SELECT 1 FROM task_leases l WHERE l.run_id=u.run_id AND l.status='leased'
       AND l.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND (l.id=u.lease_id OR u.id IN (SELECT value FROM json_each(l.payload_json,'$.files'))))
       THEN 'active_task'
@@ -249,6 +273,11 @@ BEGIN
     WHERE run_id = NEW.id AND kind IN ('actor_model', 'replay_chunk') AND round > NEW.current_round AND status = 'committed' AND invalidated = 0;
   UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0
     AND round > NEW.current_round - NEW.max_model_lag_rounds - 2;
+  UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0
+    AND id IN (
+      SELECT delta_base_key FROM uploads
+      WHERE run_id = NEW.id AND kind = 'actor_model' AND invalidated = 0 AND retired_at IS NULL AND delta_base_key IS NOT NULL
+    );
   UPDATE uploads SET retired_at = NULL WHERE run_id = NEW.id AND kind = 'replay_chunk' AND invalidated = 0
     AND id IN (SELECT chunk_key FROM resume_replay_chunks WHERE resume_key = NEW.latest_resume_key);
   DELETE FROM round_metrics WHERE run_id = NEW.id AND round > NEW.current_round;

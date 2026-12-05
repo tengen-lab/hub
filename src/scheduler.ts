@@ -12,7 +12,9 @@ import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
-import { checkUploads, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
+import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
+
+const DELTA_MIN_CLIENT_VERSION = 10;
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
@@ -274,8 +276,9 @@ type DispatchPayload = {
   kind: string;
   target_evals?: number;
   shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string; config_overrides?: Record<string, unknown> }[];
-  verify_models?: { url: string }[];
-  model_download?: { url: string };
+  verify_models?: { url: string; delta_base?: { url: string } }[];
+  model_download?: { url: string; delta_base?: { url: string } };
+  delta_base?: { round: number; sha256: string; size_bytes: number } | null;
   resume_download?: { url: string } | null;
   resume_replay_chunks?: { url: string; sha256: string; size_bytes: number; filename: string }[];
   checkpoint_download?: { url: string };
@@ -287,8 +290,18 @@ type DispatchPayload = {
 };
 
 async function leasedTask(env: Env, origin: string, id: string, run: string, expires: string, issued: string, payload: DispatchPayload) {
-  const downloads = [payload.model_download, payload.resume_download, payload.checkpoint_download, payload.report_download,
-    ...(payload.shards ?? []), ...(payload.verify_models ?? []), ...(payload.resume_replay_chunks ?? []), ...(payload.opponents ?? []).map(o => o.checkpoint_download)];
+  const downloads = [
+    payload.model_download,
+    payload.model_download?.delta_base,
+    payload.resume_download,
+    payload.checkpoint_download,
+    payload.report_download,
+    ...(payload.shards ?? []),
+    ...(payload.verify_models ?? []),
+    ...(payload.verify_models ?? []).map((m) => m.delta_base),
+    ...(payload.resume_replay_chunks ?? []),
+    ...(payload.opponents ?? []).map(o => o.checkpoint_download),
+  ];
   const issuedAt = new Date(issued);
   await Promise.all(downloads.map(async file => {
     if (file) file.url = await issueBlobDownloadUrl(env, origin, file.url, issuedAt);
@@ -715,11 +728,25 @@ export async function leaseNextTask(
 
           const rounds = [...new Set(shardInputs.flatMap((s) => s.model_rounds))];
           const { results: models } = await env.DB.prepare(
-            `SELECT round, object_key, sha256, size_bytes FROM uploads WHERE run_id = ? AND kind = 'actor_model'
-             AND status = 'committed' AND invalidated = 0 AND deleting = 0 AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
-             ORDER BY round`,
+            `SELECT u.round, u.object_key, u.sha256, u.size_bytes,
+                    b.object_key AS base_object_key, b.sha256 AS base_sha256, b.size_bytes AS base_size_bytes, b.round AS base_round
+             FROM uploads u
+             LEFT JOIN uploads b ON b.id = u.delta_base_key
+             WHERE u.run_id = ? AND u.kind = 'actor_model'
+               AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
+               AND u.round BETWEEN ? AND ? AND u.round IN (SELECT value FROM json_each(?))
+             ORDER BY u.round`,
           ).bind(run.id, minModelRound, run.current_round, JSON.stringify(rounds))
-            .all<{ round: number; object_key: string; sha256: string; size_bytes: number }>();
+            .all<{
+              round: number;
+              object_key: string;
+              sha256: string;
+              size_bytes: number;
+              base_object_key: string | null;
+              base_sha256: string | null;
+              base_size_bytes: number | null;
+              base_round: number | null;
+            }>();
           const resumeReplayChunks = !hasLocal && run.latest_resume_key
             ? (
                 await env.DB.prepare(
@@ -738,6 +765,15 @@ export async function leaseNextTask(
                 filename: `chunk_${ch.seq}_${ch.sha256.slice(0, 12)}.rc`,
               }))
             : [];
+          const canDelta =
+            node.minimum >= DELTA_MIN_CLIENT_VERSION &&
+            targetRound > 1 &&
+            !isMilestone &&
+            !uploadResume &&
+            targetRound % DELTA_ANCHOR_INTERVAL !== 0 &&
+            Boolean(run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size) &&
+            run.latest_actor_anchor_round !== null &&
+            targetRound - run.latest_actor_anchor_round < DELTA_ANCHOR_INTERVAL;
           const payload = {
             kind: "learn_round" as const,
             run: toRunSummary(run),
@@ -745,9 +781,31 @@ export async function leaseNextTask(
             target_round: targetRound,
             shards: shardInputs,
             verify_models: models.map((m) => ({
-              round: m.round, sha256: m.sha256, size_bytes: m.size_bytes, filename: `model_r${m.round}.pt`,
+              round: m.round,
+              sha256: m.sha256,
+              size_bytes: m.size_bytes,
+              filename: `model_r${m.round}.pt`,
               url: reference(m.object_key),
+              ...(m.base_object_key && m.base_sha256 && m.base_size_bytes
+                ? {
+                    delta_base: {
+                      url: reference(m.base_object_key),
+                      sha256: m.base_sha256,
+                      size_bytes: m.base_size_bytes,
+                      filename: `model_r${m.base_round ?? 0}.pt`,
+                    },
+                  }
+                : {}),
             })),
+            ...(canDelta
+              ? {
+                  delta_base: {
+                    round: run.latest_actor_anchor_round!,
+                    sha256: run.latest_actor_anchor_sha256!,
+                    size_bytes: run.latest_actor_anchor_size!,
+                  },
+                }
+              : {}),
             session_id: hasLocal ? run.session_id : null,
             upload_resume: uploadResume,
             resume_download: !hasLocal && run.latest_resume_key
@@ -780,7 +838,23 @@ export async function leaseNextTask(
         continue;
       }
       if (fitsLag && supply.pending_rows + supply.in_flight_rows < supply.limit_rows) {
+        const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+        if (run.latest_actor_is_delta === 1 && clientVersion < DELTA_MIN_CLIENT_VERSION) {
+          return { status: 426, body: { error: "client_outdated", min_client_version: DELTA_MIN_CLIENT_VERSION } };
+        }
         const playRows = playEvals === targetEvals ? estimatedRows : Math.max(1, Math.round(playEvals / evalsPerRow));
+        const deltaBase =
+          run.latest_actor_is_delta === 1 &&
+          run.latest_actor_anchor_key &&
+          run.latest_actor_anchor_sha256 &&
+          run.latest_actor_anchor_size
+            ? {
+                url: reference(run.latest_actor_anchor_key),
+                sha256: run.latest_actor_anchor_sha256,
+                size_bytes: run.latest_actor_anchor_size,
+                filename: `model_r${run.latest_actor_anchor_round ?? 0}.pt`,
+              }
+            : undefined;
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
@@ -791,6 +865,7 @@ export async function leaseNextTask(
             sha256: run.latest_actor_model_sha256,
             size_bytes: run.latest_actor_model_size,
             filename: `model_r${run.current_round}.pt`,
+            ...(deltaBase ? { delta_base: deltaBase } : {}),
           },
           config_overrides: overrides,
         };
@@ -925,7 +1000,9 @@ export async function prefetchLearnInputs(
     }
     const run = await env.DB.prepare(
       `SELECT id, status, epoch, current_round, target_rounds,
-              latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size
+              latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size,
+              latest_actor_is_delta, latest_actor_anchor_key, latest_actor_anchor_sha256,
+              latest_actor_anchor_size, latest_actor_anchor_round
        FROM training_runs WHERE id = ?`,
     )
       .bind(lease.run_id)
@@ -938,6 +1015,11 @@ export async function prefetchLearnInputs(
         latest_actor_model_key: string | null;
         latest_actor_model_sha256: string | null;
         latest_actor_model_size: number | null;
+        latest_actor_is_delta: number;
+        latest_actor_anchor_key: string | null;
+        latest_actor_anchor_sha256: string | null;
+        latest_actor_anchor_size: number | null;
+        latest_actor_anchor_round: number | null;
       }>();
     if (
       !run ||
@@ -947,10 +1029,17 @@ export async function prefetchLearnInputs(
       !run.latest_actor_model_sha256 ||
       !run.latest_actor_model_size ||
       run.current_round <= (lease.model_round ?? 0) ||
-      (run.target_rounds > 0 && run.current_round >= run.target_rounds)
+      (run.target_rounds > 0 && run.current_round >= run.target_rounds) ||
+      (run.latest_actor_is_delta === 1 && clientVersion < DELTA_MIN_CLIENT_VERSION)
     ) {
       return { status: 200, body: { shards: [], verify_models: [], actor_model: null } };
     }
+    const [modelUrl, baseUrl] = await Promise.all([
+      issueBlobDownloadUrl(env, origin, run.latest_actor_model_key, now),
+      run.latest_actor_is_delta === 1 && run.latest_actor_anchor_key
+        ? issueBlobDownloadUrl(env, origin, run.latest_actor_anchor_key, now)
+        : Promise.resolve(null),
+    ]);
     return {
       status: 200,
       body: {
@@ -958,10 +1047,20 @@ export async function prefetchLearnInputs(
         verify_models: [],
         actor_model: {
           round: run.current_round,
-          url: await issueBlobDownloadUrl(env, origin, run.latest_actor_model_key, now),
+          url: modelUrl,
           sha256: run.latest_actor_model_sha256,
           size_bytes: run.latest_actor_model_size,
           filename: `model_r${run.current_round}.pt`,
+          ...(baseUrl && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size
+            ? {
+                delta_base: {
+                  url: baseUrl,
+                  sha256: run.latest_actor_anchor_sha256,
+                  size_bytes: run.latest_actor_anchor_size,
+                  filename: `model_r${run.latest_actor_anchor_round ?? 0}.pt`,
+                },
+              }
+            : {}),
         },
       },
     };
@@ -1042,15 +1141,38 @@ export async function prefetchLearnInputs(
   const rounds = [...new Set(parsedRounds.flat())];
   const { results: models } = rounds.length
     ? await env.DB.prepare(
-        `SELECT round, object_key, sha256, size_bytes FROM uploads
-         WHERE run_id = ? AND kind = 'actor_model'
-           AND status = 'committed' AND invalidated = 0 AND deleting = 0
-           AND round BETWEEN ? AND ? AND round IN (SELECT value FROM json_each(?))
-         ORDER BY round`,
+        `SELECT u.round, u.object_key, u.sha256, u.size_bytes,
+                b.object_key AS base_object_key, b.sha256 AS base_sha256, b.size_bytes AS base_size_bytes, b.round AS base_round
+         FROM uploads u
+         LEFT JOIN uploads b ON b.id = u.delta_base_key
+         WHERE u.run_id = ? AND u.kind = 'actor_model'
+           AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
+           AND u.round BETWEEN ? AND ? AND u.round IN (SELECT value FROM json_each(?))
+         ORDER BY u.round`,
       )
         .bind(run.id, minModelRound, nextRound, JSON.stringify(rounds))
-        .all<{ round: number; object_key: string; sha256: string; size_bytes: number }>()
-    : { results: [] as { round: number; object_key: string; sha256: string; size_bytes: number }[] };
+        .all<{
+          round: number;
+          object_key: string;
+          sha256: string;
+          size_bytes: number;
+          base_object_key: string | null;
+          base_sha256: string | null;
+          base_size_bytes: number | null;
+          base_round: number | null;
+        }>()
+    : {
+        results: [] as {
+          round: number;
+          object_key: string;
+          sha256: string;
+          size_bytes: number;
+          base_object_key: string | null;
+          base_sha256: string | null;
+          base_size_bytes: number | null;
+          base_round: number | null;
+        }[],
+      };
 
   const [shards, verifyModels] = await Promise.all([
     Promise.all(
@@ -1080,6 +1202,16 @@ export async function prefetchLearnInputs(
         size_bytes: m.size_bytes,
         filename: `model_r${m.round}.pt`,
         url: await issueBlobDownloadUrl(env, origin, m.object_key, now),
+        ...(m.base_object_key && m.base_sha256 && m.base_size_bytes
+          ? {
+              delta_base: {
+                url: await issueBlobDownloadUrl(env, origin, m.base_object_key, now),
+                sha256: m.base_sha256,
+                size_bytes: m.base_size_bytes,
+                filename: `model_r${m.base_round ?? 0}.pt`,
+              },
+            }
+          : {}),
       })),
     ),
   ]);
@@ -1180,10 +1312,12 @@ export async function completeLease(
     const actor=up.files.get("actor_model")!,resume=up.files.get("resume")!;
     // finish_import_lease checks ownership and the paused destination in the publication transaction (docs/d1-triggers.md).
     return finishLease(db,lease.id,nowIso,[up.commit,db.prepare(`UPDATE training_runs SET latest_actor_model_key=?,latest_actor_model_sha256=?,
-      latest_actor_model_size=?,latest_resume_key=?,latest_resume_sha256=?,latest_resume_size=?,latest_resume_round=?,
+      latest_actor_model_size=?,latest_actor_is_delta=0,latest_actor_anchor_key=?,latest_actor_anchor_sha256=?,
+      latest_actor_anchor_size=?,latest_actor_anchor_round=?,latest_resume_key=?,latest_resume_sha256=?,latest_resume_size=?,latest_resume_round=?,
       resume_requested_at=(SELECT created_at FROM round_metrics WHERE run_id=training_runs.id AND round=?),
       session_id=NULL,session_node=NULL,sample_credit=0,worker_driver='pytorch',updated_at=? WHERE id=?`).bind(
-        actor.object_key,actor.sha256,actor.size_bytes,resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,lease.model_round,nowIso,run.id),
+        actor.object_key,actor.sha256,actor.size_bytes,actor.object_key,actor.sha256,actor.size_bytes,lease.model_round,
+        resume.object_key,resume.sha256,resume.size_bytes,lease.model_round,lease.model_round,nowIso,run.id),
       auditStatement(db,identity,"run.import.complete","training_run",run.id,{round:lease.model_round})],{ok:true},timingsJson,selfCheck,body.next);
   }
 
@@ -1336,6 +1470,14 @@ export async function completeLease(
     const up = await checkUploads(env, lease, ["actor_model"]);
     if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
+    const isDeltaModel = Boolean(actorArt.delta_base_key);
+    if (isDeltaModel && actorArt.delta_base_key !== run.latest_actor_anchor_key) {
+      return { status: 409, body: { error: "delta_base_unavailable" } };
+    }
+    const nextAnchorKey = isDeltaModel ? run.latest_actor_anchor_key : actorArt.object_key;
+    const nextAnchorSha = isDeltaModel ? run.latest_actor_anchor_sha256 : actorArt.sha256;
+    const nextAnchorSize = isDeltaModel ? run.latest_actor_anchor_size : actorArt.size_bytes;
+    const nextAnchorRound = isDeltaModel ? run.latest_actor_anchor_round : newRound;
     const resumeArt = payload.upload_resume ? up.files.get("resume") : undefined;
     const syncChunks = resumeArt && rep.replay_chunks !== undefined
       ? await resolveReplayChunks(env, lease, rep.replay_chunks)
@@ -1395,6 +1537,8 @@ export async function completeLease(
          SET current_round = ?, status = CASE WHEN verification_pause_reason IS NOT NULL THEN 'paused' ELSE ? END, worker_driver = COALESCE(worker_driver, ?),
              total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?, total_samples_trained = total_samples_trained + ?, sample_credit = ?,
              latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
+             latest_actor_is_delta = ?, latest_actor_anchor_key = ?, latest_actor_anchor_sha256 = ?,
+             latest_actor_anchor_size = ?, latest_actor_anchor_round = ?,
              session_id=?, session_node=?, learned_at=?,
              round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + ? * 0.25, ?) END,
              rows_per_round=CASE WHEN ?=1 THEN rows_per_round ELSE COALESCE(rows_per_round * 0.75 + ? * 0.25, ?) END,
@@ -1415,6 +1559,11 @@ export async function completeLease(
         actorArt.object_key,
         actorArt.sha256,
         actorArt.size_bytes,
+        isDeltaModel ? 1 : 0,
+        nextAnchorKey,
+        nextAnchorSha,
+        nextAnchorSize,
+        nextAnchorRound,
         sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
         payload.upload_resume ? nowIso : null,
@@ -1457,8 +1606,37 @@ export async function completeLease(
            AND attempt=1 ORDER BY milestone DESC LIMIT 1),0))`,
       ).bind(run.id, newRound, actorArt.object_key, actorArt.sha256, actorArt.size_bytes, nowIso));
     }
-    stmts.push(db.prepare(`UPDATE uploads SET retired_at=? WHERE run_id=? AND status='committed' AND kind='actor_model'
-      AND round<=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
+    const retireCut = newRound - run.max_model_lag_rounds - 2;
+    if (retireCut >= 1) {
+      stmts.push(
+        db.prepare(
+          `UPDATE uploads SET retired_at = ?1
+           WHERE run_id = ?2 AND status = 'committed' AND kind = 'actor_model'
+             AND round <= ?3 AND retired_at IS NULL
+             AND id <> COALESCE(?4, '')
+             AND NOT EXISTS (
+               SELECT 1 FROM uploads d
+               WHERE d.delta_base_key = uploads.id AND d.status = 'committed' AND d.retired_at IS NULL
+             )`,
+        ).bind(nowIso, run.id, retireCut, nextAnchorKey ?? ""),
+        db.prepare(
+          `UPDATE uploads SET retired_at = ?1
+           WHERE id = (
+             SELECT delta_base_key FROM uploads
+             WHERE run_id = ?2 AND status = 'committed' AND kind = 'actor_model' AND round = ?3
+               AND delta_base_key IS NOT NULL
+             LIMIT 1
+           )
+             AND retired_at IS NULL
+             AND round <= ?3
+             AND id <> COALESCE(?4, '')
+             AND NOT EXISTS (
+               SELECT 1 FROM uploads d
+               WHERE d.delta_base_key = uploads.id AND d.status = 'committed' AND d.retired_at IS NULL
+             )`,
+        ).bind(nowIso, run.id, retireCut, nextAnchorKey ?? ""),
+      );
+    }
     if (resumeArt) {
       if (syncChunks.newlyIssuedIds.length > 0) {
         stmts.push(

@@ -28,6 +28,7 @@ export interface UploadRow {
   object_key: string;
   sha256: string;
   size_bytes: number;
+  delta_base_key?: string | null;
 }
 export interface LeaseRef {
   id: string;
@@ -40,12 +41,14 @@ export interface LeaseRef {
 const fail = (status: number, error: string, extra: Record<string, unknown> = {}) =>
   Response.json({ error, ...extra }, { status });
 
+export const DELTA_ANCHOR_INTERVAL = 16;
+
 export async function requestUpload(
   env: Env,
   origin: string,
   identity: Identity,
   leaseId: string,
-  body: { node_id?: unknown; kind?: unknown; size_bytes?: unknown; sha256?: unknown },
+  body: { node_id?: unknown; kind?: unknown; size_bytes?: unknown; sha256?: unknown; delta_base_sha256?: unknown },
 ): Promise<Response> {
   const nodeId = String(body.node_id ?? "");
   const lease = await env.DB.prepare(
@@ -105,6 +108,52 @@ export async function requestUpload(
   const sha256 = String(body.sha256 ?? "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(sha256)) return fail(400, "invalid_sha256");
 
+  let deltaBaseKey: string | null = null;
+  if (body.delta_base_sha256 !== undefined && body.delta_base_sha256 !== null && body.delta_base_sha256 !== "") {
+    if (
+      kind !== "actor_model" ||
+      lease.task_kind !== "learn_round" ||
+      lease.milestone !== null ||
+      Boolean(lease.upload_resume) ||
+      (lease.model_round ?? 0) <= 1 ||
+      (lease.model_round ?? 0) % DELTA_ANCHOR_INTERVAL === 0
+    ) {
+      return fail(400, "delta_not_allowed");
+    }
+    const baseSha = String(body.delta_base_sha256).trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(baseSha)) return fail(400, "invalid_delta_base_sha256");
+    const anchor = await env.DB.prepare(
+      `SELECT r.latest_actor_anchor_key, r.latest_actor_anchor_sha256, r.latest_actor_anchor_round,
+              u.status AS base_status, u.invalidated AS base_invalidated, u.deleting AS base_deleting, u.delta_base_key AS base_delta
+       FROM training_runs r
+       LEFT JOIN uploads u ON u.id = r.latest_actor_anchor_key
+       WHERE r.id = ?`,
+    )
+      .bind(lease.run_id)
+      .first<{
+        latest_actor_anchor_key: string | null;
+        latest_actor_anchor_sha256: string | null;
+        latest_actor_anchor_round: number | null;
+        base_status: string | null;
+        base_invalidated: number | null;
+        base_deleting: number | null;
+        base_delta: string | null;
+      }>();
+    if (
+      !anchor?.latest_actor_anchor_key ||
+      anchor.latest_actor_anchor_sha256 !== baseSha ||
+      anchor.latest_actor_anchor_round === null ||
+      (lease.model_round ?? 0) - anchor.latest_actor_anchor_round >= DELTA_ANCHOR_INTERVAL ||
+      anchor.base_status !== "committed" ||
+      anchor.base_invalidated !== 0 ||
+      anchor.base_deleting !== 0 ||
+      anchor.base_delta !== null
+    ) {
+      return fail(409, "delta_base_unavailable");
+    }
+    deltaBaseKey = anchor.latest_actor_anchor_key;
+  }
+
   const now = new Date().toISOString();
   const db = env.DB;
   const learner = identity.profile.role === "admin" || identity.profile.can_learn === 1;
@@ -127,11 +176,11 @@ export async function requestUpload(
     }
     batch.push(
       db.prepare(
-        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?9, json_array(?10), ?9)
+        `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at, delta_base_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?9, json_array(?10), ?9, ?11)
          ON CONFLICT (id) DO UPDATE SET status = 'issued', last_grant_at=excluded.last_grant_at, grant_times=json_insert(uploads.grant_times,'$[#]',?10)
          RETURNING object_key`,
-      ).bind(key, lease.id, lease.run_id, identity.id, kind, round, sha256, size, now, Date.parse(now)),
+      ).bind(key, lease.id, lease.run_id, identity.id, kind, round, sha256, size, now, Date.parse(now), deltaBaseKey),
     );
     const results = await db.batch<{ object_key: string }>(batch);
     objectKey = results[results.length - 1].results[0].object_key;
@@ -157,7 +206,7 @@ export async function checkUploads(
   required: ArtifactKind[],
 ): Promise<{ error: Record<string, unknown> } | { files: Map<ArtifactKind, UploadRow>; commit: D1PreparedStatement }> {
   const { results } = await env.DB.prepare(
-    `SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'issued'`,
+    `SELECT id, kind, object_key, sha256, size_bytes, delta_base_key FROM uploads WHERE lease_id = ? AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'issued'`,
   )
     .bind(lease.id)
     .all<UploadRow>();

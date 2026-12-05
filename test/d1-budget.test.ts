@@ -322,10 +322,150 @@ it("serves read-only learner prefetch via pending_shards and actor_versions inde
 
   // Final round of a bounded run (`nextRound >= target_rounds`) returns empty prefetch immediately.
   await raw.prepare("UPDATE training_runs SET target_rounds = 2 WHERE id = ?").bind(run.id).run();
-  const finalPrefetch = await ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
-    key: learner.key,
-    body: { node_id: learner.nodeId },
-  });
-  expect(finalPrefetch.status).toBe(200);
-  expect(await finalPrefetch.json()).toEqual({ shards: [], verify_models: [] });
+  const finalPrefetch = await m.measure("final round learner prefetch", () =>
+    ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
+      key: learner.key,
+      body: { node_id: learner.nodeId },
+    }),
+  );
+  expect(finalPrefetch.result.status).toBe(200);
+  expect(await finalPrefetch.result.json()).toEqual({ shards: [], verify_models: [] });
+});
+
+it("bounds D1 reads/writes for actor prefetch, account peers, replay chunks, and delta weights against 2,000 historical rows", async () => {
+  const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 100 });
+  const raw = ctx.env.DB, m = meter(raw);
+  await raw.prepare(
+    `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10, '$.p2p_addrs', json('["192.168.1.50:41780"]'))
+     WHERE id IN (?, ?)`,
+  ).bind(learner.nodeId, actor.nodeId).run();
+  await raw.prepare(`UPDATE service_settings SET min_client_version = 10 WHERE id = 1`).run();
+
+  // Populate 2,000 historical uploads rows to catch any accidental full table scan.
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 600_000).toISOString();
+  const seq = (n: number) => `WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < ${n}) `;
+  await raw.batch([
+    raw.prepare(
+      seq(2000) +
+      `INSERT INTO task_leases(id,run_id,node_id,user_id,role,status,model_round,payload_json,leased_at,heartbeat_at,expires_at)
+       SELECT 'd1b_'||i,?1,?2,?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`,
+    ).bind(run.id, actor.nodeId, admin.user.id, now, future),
+    raw.prepare(
+      seq(2000) +
+      `INSERT INTO uploads(id,lease_id,run_id,user_id,kind,round,sha256,size_bytes,status,created_at,grant_times,last_grant_at)
+       SELECT ?1||'/shards/d1b_'||i||'/h', 'd1b_'||i, ?1, ?2, 'shard', 1, 'h', 128, 'committed', ?3, '[]', ?3 FROM q`,
+    ).bind(run.id, admin.user.id, now),
+    raw.prepare("UPDATE task_leases SET status='completed', completed_at=? WHERE id LIKE 'd1b_%'").bind(now),
+  ]);
+
+  const plan = async (sql: string, ...params: unknown[]) =>
+    ((await raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...params).all<{ detail: string }>()).results)
+      .map((r) => r.detail)
+      .join(" | ");
+
+  const peersPlan = await plan(
+    `SELECT id, node_name, capabilities_json FROM worker_nodes WHERE user_id = ? AND status <> 'quarantined' AND last_seen_at >= ? ORDER BY last_seen_at DESC LIMIT 32`,
+    admin.user.id, now,
+  );
+  expect(peersPlan).toMatch(/USING INDEX worker_nodes_/);
+  expect(peersPlan).not.toMatch(/SCAN worker_nodes/);
+
+  const deltaBasePlan = await plan(
+    `SELECT 1 FROM uploads d WHERE d.delta_base_key = ? AND d.status = 'committed' AND d.retired_at IS NULL`,
+    "nonexistent",
+  );
+  expect(deltaBasePlan).toMatch(/actor_delta_base/);
+  expect(deltaBasePlan).not.toMatch(/SCAN uploads/);
+
+  const chunkShaPlan = await plan(
+    `SELECT id, lease_id, object_key, sha256, size_bytes, status FROM uploads WHERE run_id = ? AND kind = 'replay_chunk' AND status IN ('issued', 'committed') AND invalidated = 0 AND deleting = 0 AND sha256 IN ('a')`,
+    run.id,
+  );
+  expect(chunkShaPlan).toMatch(/replay_chunk_sha/);
+  expect(chunkShaPlan).not.toMatch(/SCAN uploads/);
+
+  // Round 1 anchor + async chunked resume.
+  ctx.env.DB = m.db;
+  const r1 = (await lease(ctx, learner, "learner"))!;
+  r1.sessionId = "sess-d1b";
+  await upload(ctx, learner, r1.lease_id, "actor_model", "anchor_r1");
+  expect((await complete(ctx, learner, r1.lease_id, {
+    kind: "learn_done", rows_added: 0, samples_trained: 0, session_id: r1.sessionId, shard_verdicts: [],
+  })).status).toBe(200);
+  learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-d1b" }];
+
+  const chunkGrant = await m.measure("replay_chunk POST /uploads", () =>
+    requestUpload(ctx, learner, r1.lease_id, "replay_chunk", "chunk_blob_1"),
+  );
+  expect(chunkGrant.result.status).toBe(201);
+  expect(chunkGrant.read).toBeLessThanOrEqual(35);
+  await putBlob(ctx, (await chunkGrant.result.json()) as any, "chunk_blob_1");
+
+  await upload(ctx, learner, r1.lease_id, "resume", "state_resume_1");
+  const chunkCommit = await m.measure("chunked POST /tasks/:id/resume", () =>
+    ctx.request(`/api/v1/tasks/${r1.lease_id}/resume`, {
+      key: learner.key,
+      body: { node_id: learner.nodeId },
+    }),
+  );
+  expect(chunkCommit.result.status).toBe(200);
+  expect(chunkCommit.read).toBeLessThanOrEqual(45);
+
+  const peersReq = await m.measure("GET /api/v1/nodes/peers", () =>
+    ctx.request(`/api/v1/nodes/peers?node_id=${encodeURIComponent(actor.nodeId)}`, {
+      method: "GET",
+      key: actor.key,
+    }),
+  );
+  expect(peersReq.result.status).toBe(200);
+  expect(peersReq.written).toBe(0);
+  expect(peersReq.read).toBeLessThanOrEqual(15);
+
+  // Produce a round-1 shard first, then hold an active round-1 actor lease while learner finishes round 2 as a delta.
+  await playShard(ctx, actor);
+  const actorR1 = (await lease(ctx, actor, "actor"))!;
+  const r2 = (await lease(ctx, learner, "learner"))!;
+  expect(r2.payload.delta_base).toBeTruthy();
+  r2.sessionId = "sess-d1b";
+
+  const deltaBody = "delta_r2_on_r1";
+  const deltaSha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deltaBody))))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const deltaGrant = await m.measure("delta actor_model POST /uploads", () =>
+    ctx.request(`/api/v1/tasks/${r2.lease_id}/uploads`, {
+      key: learner.key,
+      body: {
+        node_id: learner.nodeId,
+        kind: "actor_model",
+        size_bytes: deltaBody.length,
+        sha256: deltaSha,
+        delta_base_sha256: r2.payload.delta_base.sha256,
+      },
+    }),
+  );
+  expect(deltaGrant.result.status).toBe(201);
+  expect(deltaGrant.read).toBeLessThanOrEqual(35);
+  await putBlob(ctx, (await deltaGrant.result.json()) as any, deltaBody);
+
+  const deltaComplete = await m.measure("delta learn_done complete", () =>
+    complete(ctx, learner, r2.lease_id, {
+      kind: "learn_done", rows_added: 30, samples_trained: 60, session_id: r2.sessionId,
+      shard_verdicts: r2.payload.shards.map((s: any) => verdict(s.shard_id)),
+    }),
+  );
+  expect(deltaComplete.result.status).toBe(200);
+  expect(deltaComplete.read).toBeLessThanOrEqual(90);
+
+  const actorPrefetch = await m.measure("actor delta POST /tasks/:id/prefetch", () =>
+    ctx.request(`/api/v1/tasks/${actorR1.lease_id}/prefetch`, {
+      key: actor.key,
+      body: { node_id: actor.nodeId },
+    }),
+  );
+  expect(actorPrefetch.result.status).toBe(200);
+  expect(actorPrefetch.written).toBe(0);
+  expect(actorPrefetch.read).toBeLessThanOrEqual(15);
+  expect(((await actorPrefetch.result.json()) as any).actor_model?.delta_base).toBeTruthy();
 });

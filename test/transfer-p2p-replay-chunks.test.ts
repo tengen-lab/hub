@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sweepArtifacts } from "../src/uploads";
-import { requestUpload, sha256, upload } from "./helpers";
+import { putBlob, requestUpload, sha256, upload } from "./helpers";
 import { complete, learnRound, lease, playShard, setup, verdict, type Ctx, type Lease } from "./training";
 
 function learned(l: Lease, extra: Record<string, unknown> = {}) {
@@ -249,5 +249,154 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
         addrs: ["192.168.1.60:41781"],
       },
     ]);
+  });
+
+  it("gates anchor-round delta weights on min_client_version>=10, propagates delta_base, and protects anchors until deltas sweep", async () => {
+    const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 100, max_model_lag_rounds: 2 });
+
+    // Upgrade both nodes to client_version 10 so they support delta weights.
+    await ctx.env.DB.prepare(
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id IN (?, ?)`,
+    ).bind(learner.nodeId, actor.nodeId).run();
+
+    // Round 1 (full anchor) with default min_client_version=3 -> round 2 must NOT offer delta_base yet.
+    const r1 = (await lease(ctx, learner, "learner"))!;
+    expect(r1.payload.delta_base).toBeUndefined();
+    r1.sessionId = "sess-d1";
+    const anchor1Body = "anchor-model-round-1";
+    const anchor1Sha = await sha256(anchor1Body);
+    await upload(ctx, learner, r1.lease_id, "actor_model", anchor1Body);
+    await upload(ctx, learner, r1.lease_id, "resume", "resume-r1");
+    expect((await complete(ctx, learner, r1.lease_id, learned(r1))).status).toBe(200);
+    learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-d1" }];
+
+    // Bump min_client_version to 10 so cluster is delta-ready.
+    expect((await ctx.request("/api/v1/admin/settings", {
+      method: "PATCH",
+      cookie: admin.cookie,
+      body: { min_client_version: 10 },
+    })).status).toBe(200);
+
+    // Produce a shard on round 1 first, then hold an active round-1 actor lease while learner advances to round 2.
+    await playShard(ctx, actor);
+    const actorR1 = (await lease(ctx, actor, "actor"))!;
+    expect(actorR1.payload.model_download.delta_base).toBeUndefined();
+
+    // Round 2 (non-milestone, non-resume) gets delta_base pointing to round 1 anchor.
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    expect(r2.payload.upload_resume).toBe(false);
+    expect(r2.payload.delta_base).toMatchObject({ round: 1, sha256: anchor1Sha });
+    r2.sessionId = "sess-d1";
+
+    // Upload round 2 actor_model as a delta referencing round 1 anchor.
+    const delta2Body = "delta-model-round-2-on-1";
+    const delta2Sha = await sha256(delta2Body);
+    const grantRes = await ctx.request(`/api/v1/tasks/${r2.lease_id}/uploads`, {
+      key: learner.key,
+      body: {
+        node_id: learner.nodeId,
+        kind: "actor_model",
+        size_bytes: Buffer.byteLength(delta2Body),
+        sha256: delta2Sha,
+        delta_base_sha256: anchor1Sha,
+      },
+    });
+    expect(grantRes.status).toBe(201);
+    await putBlob(ctx, (await grantRes.json()) as any, delta2Body);
+    expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
+    learner.sessions = [{ run_id: run.id, epoch: 0, round: 2, session_id: "sess-d1" }];
+
+    // Actor prefetch on round 1 lease receives round 2 delta + round 1 delta_base.
+    const pf = await ctx.request(`/api/v1/tasks/${actorR1.lease_id}/prefetch`, {
+      key: actor.key,
+      body: { node_id: actor.nodeId },
+    });
+    expect(pf.status).toBe(200);
+    const pfBody = (await pf.json()) as any;
+    expect(pfBody.actor_model).toMatchObject({
+      round: 2,
+      sha256: delta2Sha,
+      delta_base: { sha256: anchor1Sha },
+    });
+
+    // Fresh actor lease on round 2 gets model_download + delta_base (both downloadable).
+    await upload(ctx, actor, actorR1.lease_id, "shard", "shard-r1-extra");
+    expect((await complete(ctx, actor, actorR1.lease_id, {
+      kind: "self_play_done",
+      epoch: 0,
+      model_rounds: [1],
+      model_round: 1,
+      evals_spent: 60,
+      games_count: 2,
+      rows_count: 1024,
+      wall_sec: 1,
+      signature_json: "{}",
+    })).status).toBe(200);
+    const actorR2 = (await lease(ctx, actor, "actor"))!;
+    expect(actorR2.payload.model_download.sha256).toBe(delta2Sha);
+    expect(actorR2.payload.model_download.delta_base).toMatchObject({ sha256: anchor1Sha });
+    const baseDl = await ctx.request(actorR2.payload.model_download.delta_base.url);
+    expect(baseDl.status).toBe(200);
+    expect(await baseDl.text()).toBe(anchor1Body);
+
+    // Complete round 2 actor shard so round 3 learner verifies round 2 model (verify_models includes delta_base).
+    await upload(ctx, actor, actorR2.lease_id, "shard", "shard-r2");
+    expect((await complete(ctx, actor, actorR2.lease_id, {
+      kind: "self_play_done",
+      epoch: 0,
+      model_rounds: [2],
+      model_round: 2,
+      evals_spent: 60,
+      games_count: 2,
+      rows_count: 1024,
+      wall_sec: 1,
+      signature_json: "{}",
+    })).status).toBe(200);
+
+    const r3 = (await lease(ctx, learner, "learner"))!;
+    const r2Verify = r3.payload.verify_models.find((m: any) => m.round === 2);
+    expect(r2Verify).toMatchObject({
+      round: 2,
+      sha256: delta2Sha,
+      delta_base: { sha256: anchor1Sha },
+    });
+
+    // Upload round 3 as a FULL anchor (simulating fallback / anchor refresh) -> updates anchor to round 3.
+    r3.sessionId = "sess-d1";
+    const anchor3Body = "anchor-model-round-3";
+    const anchor3Sha = await sha256(anchor3Body);
+    await upload(ctx, learner, r3.lease_id, "actor_model", anchor3Body);
+    expect((await complete(ctx, learner, r3.lease_id, learned(r3))).status).toBe(200);
+    learner.sessions = [{ run_id: run.id, epoch: 0, round: 3, session_id: "sess-d1" }];
+
+    // Advance rounds 4..6 (full models) so retireCut = 6 - 2 - 2 = 2 retires round 2 delta and then round 1 anchor.
+    for (let round = 4; round <= 6; round++) {
+      await playShard(ctx, actor);
+      const lr = (await lease(ctx, learner, "learner"))!;
+      lr.sessionId = "sess-d1";
+      await upload(ctx, learner, lr.lease_id, "actor_model", `anchor-model-round-${round}`);
+      if (lr.payload.upload_resume) await upload(ctx, learner, lr.lease_id, "resume", `resume-r${round}`);
+      expect((await complete(ctx, learner, lr.lease_id, learned(lr))).status).toBe(200);
+      learner.sessions = [{ run_id: run.id, epoch: 0, round, session_id: "sess-d1" }];
+    }
+
+    // Round 2 delta is retired, round 1 anchor was protected while round 2 was live and is now retired too
+    // (still protected from sweep only by resume_required since latest_resume_round=1).
+    const rows = (await ctx.env.DB.prepare(
+      `SELECT round, delta_base_key IS NOT NULL AS is_delta, retired_at IS NOT NULL AS is_retired
+       FROM uploads WHERE run_id = ? AND kind = 'actor_model' AND round IN (1, 2, 3) ORDER BY round`,
+    ).bind(run.id).all<{ round: number; is_delta: number; is_retired: number }>()).results;
+    expect(rows).toEqual([
+      { round: 1, is_delta: 0, is_retired: 1 },
+      { round: 2, is_delta: 1, is_retired: 1 },
+      { round: 3, is_delta: 0, is_retired: 0 },
+    ]);
+
+    // Latest anchor is now round 6 (not round 3). Verify latest_actor_anchor_sha256 is non-null.
+    const runRow = await ctx.env.DB.prepare(
+      `SELECT latest_actor_is_delta, latest_actor_anchor_round FROM training_runs WHERE id = ?`,
+    ).bind(run.id).first<{ latest_actor_is_delta: number; latest_actor_anchor_round: number }>();
+    expect(runRow).toEqual({ latest_actor_is_delta: 0, latest_actor_anchor_round: 6 });
+    expect(anchor3Sha).toHaveLength(64);
   });
 });
