@@ -2896,6 +2896,9 @@ input[type="radio"] {
   color: var(--ink);
   background: color-mix(in srgb, var(--ink) 5%, transparent);
 }
+.sd-detail > div:last-child > h3 {
+  scroll-margin-top: 16px;
+}
 .sd-note {
   min-height: 1.6em;
   margin-top: 6px;

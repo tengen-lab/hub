@@ -111,6 +111,18 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
   const [early, setEarly] = useState(() => older.some((p) => p.id === start));
   const list = early ? [...recent, ...older] : recent;
   const player = list.find((p) => p.id === picked) ?? f.best;
+  const head = useRef<HTMLHeadingElement>(null);
+  // 窄屏时战绩排在列表下面：点了一档而标题不在屏里，就把它带进来，免得像没反应
+  const pick = (id: string, from: HTMLElement) => {
+    setPicked(id);
+    requestAnimationFrame(() => {
+      const h = head.current;
+      if (!h) return;
+      const top = h.getBoundingClientRect().top;
+      if (top < from.getBoundingClientRect().bottom || top < innerHeight - 120) return;
+      h.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    });
+  };
   // 定级中：盘数还不够，或这一代还没定完级（主表写“正在定级”的那些）
   const placing = (p: RatedPlayer) => p.provisional || f.entering.includes(p);
   const next = f.entering.length ? recent[0] : undefined;
@@ -130,7 +142,7 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
         <ul className="sd-tiers">
           {list.map((p) => (
             <li key={p.id}>
-              <button type="button" aria-pressed={p === player} onClick={() => setPicked(p.id)}>
+              <button type="button" aria-pressed={p === player} onClick={(e) => pick(p.id, e.currentTarget)}>
                 <span>{f.ours ? versionText(p) : <Limit p={p} />}{placing(p) && <small> 定级中</small>}{current(p) && <small> 当前代表</small>}{p.tiered && <small className="sd-limit"><Limit p={p} /></small>}</span>
                 <span className="num">{signed(p.elo)} <small>± {Math.round(p.pm)}</small></span>
                 <span className="num sd-think"><Think p={p} /></span>
@@ -152,7 +164,7 @@ function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; s
         </p>
       </div>
       <div>
-        <h3>{player.tag}{current(player) && " · 当前代表"}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
+        <h3 ref={head}>{player.tag}{current(player) && " · 当前代表"}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
         {/* 这一家有定级中的档时这一行始终占位，换档时图不上下跳 */}
         {(next || list.some(placing)) && (
           <p className="sd-note">
