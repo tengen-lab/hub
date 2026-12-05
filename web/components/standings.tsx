@@ -73,12 +73,12 @@ function Standing({ board }: { board: PublicBoard }) {
 
 function Track({ f, x }: { f: Family; x(elo: number): string }) {
   const [best] = f.players;
-  const weakest = f.players.at(-1)!;
+  const elos = f.players.map((p) => p.elo);
   return (
     <span className="track" aria-hidden="true">
       <i className="track-err" style={{ left: x(best.elo - best.pm), right: `calc(100% - ${x(best.elo + best.pm)})` }} />
-      {f.players.length > 1 && <i className="track-span" style={{ left: x(weakest.elo), right: `calc(100% - ${x(best.elo)})` }} />}
-      {f.past.map((p) => <i key={p.id} className="track-past" style={{ left: x(p.elo) }} title={`${versionText(p)} · ${signed(p.elo)} 分`} />)}
+      {f.players.length > 1 && <i className="track-span" style={{ left: x(Math.min(...elos)), right: `calc(100% - ${x(Math.max(...elos))})` }} />}
+      {f.past.map((p) => <i key={p.id} className="track-past" style={{ left: x(p.elo) }} title={`${p.tag} · ${signed(p.elo)} 分`} />)}
       {f.players.toReversed().map((p) => (
         <i key={p.id} className={p === best ? "track-stone best" : "track-stone"} style={{ left: x(p.elo) }}
           title={`${limitText(p.search_limit)} · ${signed(p.elo)} 分`} />
@@ -108,8 +108,8 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
     .sort((a, b) => b.p.elo - a.p.elo)
     .map(({ p, t }): Versus => ({
       id: p.id, t, expected: expected(player.elo - p.elo), onPick: () => onGames(player.id, p.id),
-      label: `${p.name} ${p.run_id ? versionText(p) : limitText(p.search_limit)}`,
-      name: <>{p.name} <small>{p.run_id ? versionText(p) : <Limit p={p} />}</small></>,
+      label: `${p.name} ${p.tag}`,
+      name: <>{p.name} <small>{p.run_id ? p.tag : <Limit p={p} />}</small></>,
     }));
   const score = (r: Versus) => scoreOf(r.t);
   const { author, source, license, method } = f.best.details;
@@ -121,7 +121,7 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
           {list.map((p) => (
             <li key={p.id}>
               <button type="button" aria-pressed={p === player} onClick={() => setPicked(p.id)}>
-                <span>{f.ours ? versionText(p) : <Limit p={p} />}{p.provisional && <small> 定级中</small>}</span>
+                <span>{f.ours ? versionText(p) : <Limit p={p} />}{p.provisional && <small> 定级中</small>}{p.tiered && <small className="sd-limit"><Limit p={p} /></small>}</span>
                 <span className="num">{signed(p.elo)} <small>± {Math.round(p.pm)}</small></span>
                 <span className="num sd-think"><Think p={p} /></span>
               </button>
@@ -135,7 +135,7 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
         </p>
       </div>
       <div>
-        <h3>{f.ours ? versionText(player) : limitText(player.search_limit)}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
+        <h3>{player.tag}的战绩 <small className="num">{int(player.games)} 盘</small></h3>
         <Swept title="全负" rows={rivals.filter((r) => score(r) === 0)} />
         <VersusList action="看棋谱：" rows={rivals.filter((r) => score(r) > 0 && score(r) < 1)} />
         <Swept title="全胜" rows={rivals.filter((r) => score(r) === 1)} />
@@ -208,14 +208,14 @@ function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: Rated
   const dialog = useRef<HTMLDialogElement>(null);
   const { data, error } = useQuery(ladderGamesQuery(a.id, b.id));
   useEffect(() => dialog.current!.showModal(), []);
-  const label = (p: RatedPlayer) => `${p.name} · ${p.run_id ? versionText(p) : limitText(p.search_limit)}`;
+  const label = (p: RatedPlayer) => `${p.name} · ${p.tag}`;
   const t = a.records.get(b.id);
   return (
     <dialog ref={dialog} className="pair" aria-label={`${label(a)} 对 ${label(b)}`} onClose={onClose}
       onClick={(ev) => ev.target === dialog.current && dialog.current.close()}>
       <header>
         <div><h2>{a.name} <small>对</small> {b.name}</h2>
-          <p className="unit-text">{[a, b].map((p) => p.run_id ? versionText(p) : limitText(p.search_limit)).join(" 对 ")}</p></div>
+          <p className="unit-text">{[a, b].map((p) => p.tag).join(" 对 ")}</p></div>
         <button type="button" className="btn small" onClick={() => dialog.current!.close()}>关闭</button>
       </header>
       {t && <p className="pair-score"><b className="num">{pct(scoreOf(t), 0)}</b><span>{a.name} 的得分率<br />{tallyText(t)}</span><Split t={t} /></p>}

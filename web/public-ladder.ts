@@ -30,6 +30,10 @@ export interface RatedPlayer extends LadderPlayer {
   ms: number;
   records: Map<string, Tally>;
   provisional: boolean;
+  /** 天元同一轮有几档搜索量 */
+  tiered: boolean;
+  /** 在自家各选手之间分得开的短名：外部引擎是算力档，天元是轮次，同一轮有几档搜索时再带上搜索量 */
+  tag: string;
 }
 
 /** 一家引擎，或一条训练线。 */
@@ -95,11 +99,17 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
   const { scores, contrast, variance } = fit(ids.length, ids.length, obs, 0);
   const weakest = scores.indexOf(Math.min(...scores));
   const zero = index.get(ZERO[data.game] ?? "") ?? weakest;
+  const limits = new Map<string, Set<string>>();
+  const round = (p: LadderPlayer) => `${p.engine}:${p.milestone}`;
+  for (const p of ids) limits.set(round(p), (limits.get(round(p)) ?? new Set()).add(p.search_limit));
+  const tieredOf = (p: LadderPlayer) => p.run_id !== null && limits.get(round(p))!.size > 1;
+  const tagOf = (p: LadderPlayer) =>
+    !p.run_id ? limitText(p.search_limit) : tieredOf(p) ? `${versionText(p)} · ${limitText(p.search_limit)}` : versionText(p);
   const players = ids.map((p, i): RatedPlayer => {
     const own = records.get(p.id)!;
     const games = [...own.values()].reduce((s, t) => s + t.games, 0);
     return {
-      ...p, games, records: own,
+      ...p, games, records: own, tiered: tieredOf(p), tag: tagOf(p),
       name: p.run_id ? `天元 ${p.name.replace(/^\S*象棋\s*/, "")}` : p.name,
       elo: (scores[i] - scores[zero]) * ELO,
       pm: 2 * Math.sqrt(contrast((k) => Number(k === i) - 1 / ids.length)) * ELO,
@@ -114,7 +124,8 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     const round = (p: RatedPlayer) => p.milestone ?? 0;
     const rated = list.filter((p) => !p.provisional);
     const newest = Math.max(...(rated.length ? rated : list).map(round));
-    const current = list.filter((p) => round(p) === newest).sort((a, b) => b.elo - a.elo);
+    // 同一轮里还在定级的档排在后面，不拿来当这一家的代表。
+    const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(a.provisional) - Number(b.provisional) || b.elo - a.elo);
     const [best] = current;
     return {
       id: best.engine, name: best.name, ours: best.run_id !== null, players: current,

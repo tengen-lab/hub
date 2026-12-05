@@ -399,9 +399,9 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     ).toBe(200);
 
     // Insert three nodes with distinct GPUs and finish leases so the trigger populates run_usage by gpu_name
-    const now = "2026-12-05T01:00:00.000Z";
-    const oneHourLater = "2026-12-05T02:00:00.000Z";
-    const twoHoursLater = "2026-12-05T03:00:00.000Z";
+    // Still in the future when the test runs: the trigger only lets a lease that has not expired finish.
+    const at = (hours: number) => new Date(Math.ceil(Date.now() / 3_600_000 + 24 + hours) * 3_600_000).toISOString();
+    const [now, oneHourLater, twoHoursLater] = [at(0), at(1), at(2)];
     await ctx.env.DB.batch([
       ctx.env.DB.prepare(
         `INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, gpu_name, roles_json, capabilities_json, last_seen_at, created_at)

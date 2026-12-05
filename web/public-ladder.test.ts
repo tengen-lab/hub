@@ -36,6 +36,18 @@ describe("public ladder", () => {
     expect(board.players.get("weak@n1")).toMatchObject({ ms: 20, games: 20_000, provisional: false });
   });
 
+  it("tells a checkpoint's search budgets apart and keeps a budget still being placed out of the headline", () => {
+    const deep = player("net32@e800", { engine: "run_a", name: "A", run_id: "run_a", milestone: 32, search_limit: "evals 800" });
+    const data = ladder([[player("a@n1"), 0], [player("b@n1"), 100], [net(16), 50], [net(32), 60], [deep, 400]], 200);
+    const few = data.pairs.map((x) => (x.first === deep.id || x.second === deep.id ? { ...x, wins: x.wins / 20, losses: x.losses / 20 } : x));
+    const placing = buildPublicBoard({ ...data, pairs: few })!;
+    const us = placing.families.find((f) => f.ours)!;
+    expect([us.best.id, us.players.map((x) => x.id)]).toEqual(["net32", ["net32", deep.id]]);
+    expect(["net16", "net32", deep.id].map((id) => placing.players.get(id)!.tag)).toEqual(["第16轮", "第32轮 · 每步 64 次评估", "第32轮 · 每步 800 次评估"]);
+    expect(placing.players.get("a@n1")!.tag).toBe("每步 1,000 节点");
+    expect(buildPublicBoard(data)!.families.find((f) => f.ours)!.best.id).toBe(deep.id);
+  });
+
   it("shares a rank range until the results separate two engines", () => {
     const of = (games: number) => buildPublicBoard(ladder([[player("a@n1"), 30], [player("b@n1"), 0], [player("c@n1"), -800]], games))!;
     expect(of(40).families.map((f) => rankText(f.rank))).toEqual(["1–2", "1–2", "3"]);
