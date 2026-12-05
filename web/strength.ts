@@ -130,6 +130,23 @@ export function informativeOpponent(groups: RatingGroup[]) {
   return external.find(g => last(g).milestone === newest && last(g).match.score > 0.05 && last(g).match.score < 0.95);
 }
 
+// 外部对手停测后不再列出。评测可能改成只和历代权重对局，旧的外部对手战绩还在库里，
+// 但已经不能说明现在的棋力。规则：取最近 FRESH_EVALS 次已完成的评测，外部对手最后一次
+// 测量早于其中最早的一次，就算停测。每次或隔一两次评测都测的对手不受影响；已完成的评测
+// 不到 FRESH_EVALS 次时全部保留。只管外部对手，只影响列表显示，数据照旧。
+export const FRESH_EVALS = 3;
+
+/** 去掉停测的外部对手，规则见上。 */
+export function currentGroups(groups: RatingGroup[], ratings: Rating[], window = FRESH_EVALS): RatingGroup[] {
+  const done = (ratings || [])
+    .filter((e) => e.status === "completed")
+    .map((e) => e.milestone)
+    .sort((a, b) => b - a);
+  if (done.length < window) return groups;
+  const since = done[window - 1];
+  return groups.filter((g) => g.match.kind !== "external" || last(g).milestone >= since);
+}
+
 export function summarize(ratings: Rating[], groupKey?: string): StrengthSummary {
   const groups = groupRatings(ratings);
   const group = groups.find((g) => g.key === groupKey) || informativeOpponent(groups) || groups[0] || null;

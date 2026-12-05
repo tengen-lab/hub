@@ -7,7 +7,7 @@ import { DEMO_GAMES } from "./demo-games";
 import { nodeHardware } from "./format";
 import { demoData } from "./demo";
 import { buildLadder, ladderPools, type NetEntry } from "./ladder";
-import { eloText, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
+import { currentGroups, eloText, groupRatings, rate, splitLossIsSynthetic, summarize, wilson } from "./strength";
 import type { EvalMatch, RatedRun, Rating } from "./types";
 
 it("shows the registered inference backend beside the GPU when available", () => {
@@ -130,6 +130,64 @@ describe("strength reading", () => {
   it("treats random-move smoke evaluations as no evidence of strength", () => {
     const s = summarize([rating(2, match({ anchor: "rust_rollout_baseline", kind: "smoke", games: 500 }))]);
     expect(s.strongest).toBeNull();
+  });
+
+  describe("drops external anchors that are no longer measured", () => {
+    const pika = (budget: number) => match({ anchor: "Pikafish", anchor_budget: budget });
+    const inner = (m: number) => match({ anchor: `Checkpoint r${m}`, kind: "internal", opponent_milestone: m });
+    const listed = (ratings: Rating[]) =>
+      currentGroups(groupRatings(ratings), ratings).map((g) => g.match.anchor_budget);
+
+    it("hides anchors last measured long before the newest evaluations", () => {
+      // 线上 run_9d7d2fc2ac 的样子：1872 之后的评测只和历代权重下
+      const ratings = [
+        rating(1824, pika(10), pika(100), pika(500)),
+        rating(1872, pika(10), pika(100), pika(500), pika(2000)),
+        ...[1920, 1968, 2000, 2016, 2032].map((m) => rating(m, inner(m - 16))),
+        { ...rating(2048), status: "running" },
+      ];
+      expect(groupRatings(ratings)).toHaveLength(4);
+      expect(listed(ratings)).toEqual([]);
+    });
+
+    it("keeps anchors measured every evaluation or every other one", () => {
+      const ratings = [8, 16, 24, 32, 40].map((m) =>
+        rating(m, pika(100), ...(m % 16 === 0 ? [pika(500)] : [])),
+      );
+      expect(listed(ratings).sort()).toEqual([100, 500]);
+    });
+
+    it("hides only the anchor that stopped", () => {
+      const ratings = [8, 16, 24, 32, 40].map((m) => rating(m, pika(100), ...(m <= 16 ? [pika(2000)] : [])));
+      expect(listed(ratings)).toEqual([100]);
+    });
+
+    it("does not count unfinished evaluations, and keeps everything while there are few", () => {
+      const ratings = [
+        rating(8, pika(100), pika(500)),
+        rating(16, pika(500)),
+        rating(24, pika(500)),
+        ...[32, 40, 48].map((m) => ({ ...rating(m), status: "running" })),
+      ];
+      expect(listed(ratings).sort()).toEqual([100, 500]);
+      expect(listed(ratings.slice(1, 3)).sort()).toEqual([500]);
+      expect(listed([rating(8, pika(100)), rating(16), rating(24)])).toEqual([100]);
+    });
+
+    it("keeps internal and smoke opponents", () => {
+      const ratings = [
+        rating(8, match({ anchor: "untrained_init", kind: "internal" }), match({ anchor: "rust_rollout_baseline", kind: "smoke" })),
+        ...[16, 24, 32].map((m) => rating(m, inner(m - 8))),
+      ];
+      expect(currentGroups(groupRatings(ratings), ratings)).toHaveLength(2);
+    });
+
+    it("keeps every opponent of the demo runs", () => {
+      for (const d of Object.values(demoData().details)) {
+        const groups = groupRatings(d.evals);
+        expect(currentGroups(groups, d.evals), d.run.id).toEqual(groups);
+      }
+    });
   });
 
   it("flags policy/value losses that are just a fixed split", () => {

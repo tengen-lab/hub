@@ -18,6 +18,7 @@ import { buildPublicBoard, outsidePoints } from "../public-ladder";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
+  currentGroups,
   eloText,
   type RatedPoint,
   type StrengthSummary,
@@ -247,6 +248,13 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   const checkpoints =
     history &&
     (!anchor || anchor === CHECKPOINTS || !group);
+  const listed = useMemo(() => {
+    const fresh = currentGroups(groups, d.evals);
+    // 外部对手全停测又没有历代权重时，仍列出旧对手，否则无可选
+    const list = fresh.length || history ? fresh : groups;
+    // 正在看的对手即使已停测也留在列表里，下拉框才和图对得上
+    return !checkpoints && group && !list.includes(group) ? [...list, group] : list;
+  }, [groups, d.evals, history, checkpoints, group]);
   const pending = d.evals.filter((e) => e.status !== "completed");
   const wait = pending.length
     ? pending.map((e) => {
@@ -272,7 +280,7 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   return (
     <>
       <div className="controls">
-        {groups.length + Number(Boolean(history)) > 1 ? (
+        {listed.length + Number(Boolean(history)) > 1 ? (
           <label className="field inline">
             对手
             <select
@@ -281,7 +289,7 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
               onChange={(ev) => setAnchor(ev.target.value)}
             >
               {history && <option value={CHECKPOINTS}>历代权重</option>}
-              {groups.toSorted((a, b) => a.match.anchor.localeCompare(b.match.anchor) || (a.match.anchor_budget ?? 0) - (b.match.anchor_budget ?? 0)).map((g) => (
+              {listed.toSorted((a, b) => a.match.anchor.localeCompare(b.match.anchor) || (a.match.anchor_budget ?? 0) - (b.match.anchor_budget ?? 0)).map((g) => (
                 <option key={g.key} value={g.key}>
                   {anchorText(g.match)}
                 </option>
