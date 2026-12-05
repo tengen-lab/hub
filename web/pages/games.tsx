@@ -2,7 +2,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useMemo } from "react";
-import { type LibraryFilter, libraryQuery } from "../api";
+import { type LibraryFilter, libraryFilter, libraryGames, libraryQuery } from "../api";
 import { buildTimeline, gameSpec, sideName } from "../boards";
 import { Board } from "../components/board";
 import { collectKifu, KifuCard } from "../components/kifu";
@@ -76,10 +76,7 @@ function Record({ data }: { data: GameLibrary }) {
 function Library({ games }: { games: string[] }) {
   const search = useSearch({ from: "/games" });
   const navigate = useNavigate();
-  const filter: LibraryFilter = {
-    game: games.includes(search.game ?? "") ? search.game! : games[0],
-    kind: search.kind ?? "rivals", result: search.result ?? "all", ending: search.ending ?? "all", opponent: search.opponent ?? "all", page: Number(search.page ?? 1),
-  };
+  const filter = libraryFilter(search, games);
   const { data, error, isPlaceholderData } = useQuery(libraryQuery(filter));
   const go = (patch: Partial<typeof search>) => void navigate({ to: "/games", search: { ...search, page: undefined, ...patch }, resetScroll: "page" in patch });
   const checkpoints = filter.kind === "checkpoints";
@@ -92,7 +89,8 @@ function Library({ games }: { games: string[] }) {
   const total = data?.available_games ?? counts[filter.result];
   const size = data?.page_size ?? 1;
   const from = (filter.page - 1) * size;
-  const option = (key: LibraryFilter["result"], text: string) => [key, <>{text} <span className="num">{int(counts[key])}</span></>] as const;
+  // 数据没到时不写数，免得先闪一下“全部 0”
+  const option = (key: LibraryFilter["result"], text: string) => [key, <>{text}{data && <> <span className="num">{int(counts[key])}</span></>}</>] as const;
   return (
     <>
       <nav className="tabs lad-tabs" aria-label="棋谱类别">
@@ -158,8 +156,7 @@ function Library({ games }: { games: string[] }) {
 export function Games() {
   useTitle("棋谱");
   const { overview, demo } = useOverview();
-  const games = [...new Set((overview?.runs ?? []).filter((r) => r.ratings.some((e) => e.status === "completed")).map((r) => r.game))]
-    .sort((a, b) => Number(b === "xiangqi") - Number(a === "xiangqi"));
+  const games = libraryGames(overview?.runs ?? []);
   return (
     <>
       <div className="page-head"><h1>棋谱库</h1></div>

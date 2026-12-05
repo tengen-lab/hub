@@ -264,13 +264,6 @@ code {
 .nav a:hover {
   color: var(--ink);
 }
-.nav a[aria-current]::after {
-  content: "";
-  position: absolute;
-  inset: auto 13px -1px;
-  height: 3px;
-  background: var(--cinnabar);
-}
 .nav a[aria-current] {
   color: var(--ink);
   font-weight: 600;
@@ -4304,8 +4297,229 @@ input[type="radio"] {
     min-width: 42px;
   }
 }
+/* ---------- 动作：墨与子 ----------
+   出现像墨落在宣纸上晕开，离开像墨色淡去，不滑、不弹。
+   只有棋子和印章有“落”的力道：落子、盖印各一下，不重复。
+   快 120ms（按下、悬停），中 220ms（换页、换标签），慢 320ms（回放窗口、印章）。 */
+:root {
+  --ease-ink: cubic-bezier(0.2, 0.7, 0.1, 1);
+  --ease-drop: cubic-bezier(0.3, 1.35, 0.5, 1);
+}
+@keyframes ink-bleed {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+  }
+}
+@keyframes ink-fade {
+  to {
+    opacity: 0;
+    filter: blur(1.5px);
+  }
+}
+@keyframes ink-wash {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes ink-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes stone-drop {
+  from {
+    opacity: 0;
+    transform: scale(1.28) translateY(-3px);
+  }
+  55% {
+    opacity: 1;
+  }
+}
+@keyframes seal-stamp {
+  from {
+    opacity: 0;
+    transform: scale(1.45) rotate(-9deg);
+  }
+  55% {
+    opacity: 1;
+  }
+}
+@keyframes board-settle {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+    filter: blur(2px);
+  }
+}
+@keyframes board-lift {
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+}
+@keyframes stone-loop {
+  0% {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+  22%,
+  75% {
+    opacity: 1;
+    transform: none;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* 换页：页眉页脚直接换，正文旧的淡去、新的晕开 */
+main {
+  view-transition-name: page;
+}
+::view-transition-old(root) {
+  display: none;
+}
+::view-transition-new(root),
+::view-transition-group(page) {
+  animation: none;
+}
+::view-transition-old(page) {
+  animation: ink-fade 110ms ease-in both;
+}
+::view-transition-new(page) {
+  animation: ink-bleed 240ms var(--ease-ink) 50ms both;
+}
+
+/* 同一页里换标签：只淡入，不模糊（内容可能很长） */
+.ink-in {
+  animation: ink-rise 200ms var(--ease-ink) backwards;
+}
+
+/* 页眉下的一笔墨线：起笔淡、笔头浓 */
+.ink-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  pointer-events: none;
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  opacity: 0;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 12%, transparent), var(--ink) 45%);
+}
+.ink-progress[data-phase="run"] {
+  opacity: 1;
+  transform: scaleX(0.92);
+  transition:
+    transform 6s cubic-bezier(0.05, 0.7, 0.1, 1),
+    opacity 120ms;
+}
+.ink-progress[data-phase="done"] {
+  opacity: 0;
+  transform: scaleX(1);
+  transition:
+    transform 180ms ease-out,
+    opacity 260ms ease-out 140ms;
+}
+
+/* 导航只有一道朱砂线，跟着点到的栏目滑过去 */
+.nav {
+  position: relative;
+}
+.nav-mark {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  height: 3px;
+  width: calc(var(--w) - 26px);
+  transform: translateX(calc(var(--x) + 13px));
+  background: var(--cinnabar);
+  pointer-events: none;
+}
+.nav-mark.moved {
+  transition:
+    transform 320ms var(--ease-ink),
+    width 320ms var(--ease-ink);
+}
+
+/* 印章只在打开网站时盖一下 */
+.brand svg {
+  transform-origin: 50% 60%;
+  animation: seal-stamp 460ms var(--ease-drop) 80ms backwards;
+}
+
+/* 按下有一点落下去的手感 */
+.btn:active:not(:disabled),
+.seg button:active,
+.tabs a:active,
+.tabs button:active {
+  transform: translateY(1px);
+}
+.tabs a,
+.tabs button,
+.seg button {
+  transition:
+    color 120ms,
+    border-color 160ms var(--ease-ink),
+    background 120ms;
+}
+
+/* 回放：棋盘铺开、收起；每一手落子 */
+.theater[open] {
+  animation: board-settle 320ms var(--ease-ink);
+}
+.theater[open]::backdrop {
+  animation: ink-wash 320ms ease-out;
+}
+.theater[data-closing] {
+  animation: board-lift 160ms ease-in forwards;
+}
+.theater[data-closing]::backdrop {
+  animation: ink-wash 160ms ease-in reverse forwards;
+}
+.theater .is-new {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: stone-drop 240ms var(--ease-drop);
+}
+.theater .bd-last,
+.theater .bd-last-ring {
+  animation: ink-wash 200ms ease-out 140ms backwards;
+}
+
+/* 数据一秒还没到：一枚黑子反复落在天元 */
+.page-pending {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 60px 0;
+  animation: ink-wash 300ms ease-out 150ms backwards;
+}
+.page-pending svg {
+  width: 40px;
+  height: 40px;
+}
+.pp-grid {
+  fill: none;
+  stroke: var(--rule-2);
+  stroke-width: 1;
+}
+.pp-stone {
+  fill: var(--ink);
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: stone-loop 1.6s var(--ease-drop) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  ::backdrop,
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
     transition: none !important;
     animation: none !important;
   }

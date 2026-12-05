@@ -227,9 +227,11 @@ export function LadderPage() {
         <Link to="/ladder" search={{}} activeOptions={{ exact: true, includeSearch: true }}>各家引擎</Link>
         <Link to="/ladder" search={{ view: "internal" }} activeOptions={{ includeSearch: true }}>天元历代权重</Link>
       </nav>
-      {view === "internal"
-        ? <Internal want={pool} pick={(key) => void navigate({ to: "/ladder", search: { view, pool: key }, replace: true })} />
-        : <Public />}
+      <div className="ink-in" key={view ?? "public"}>
+        {view === "internal"
+          ? <Internal want={pool} pick={(key) => void navigate({ to: "/ladder", search: { view, pool: key }, replace: true })} />
+          : <Public />}
+      </div>
     </>
   );
 }

@@ -1,6 +1,6 @@
 // 页眉、示例横幅、页脚和回放窗口。
-import { Link, Outlet, useLocation } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
+import { Link, Outlet, useLocation, useRouterState } from "@tanstack/react-router";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { queryClient } from "./api";
 import { Theater } from "./components/theater";
 import { GlyphDefs } from "./components/board";
@@ -66,10 +66,51 @@ function ThemeButton() {
   );
 }
 
+/**
+ * 换页时页眉下走一笔墨线：120 毫秒内就到的不画，到了就补满再淡去。
+ * 只看路由在不在等数据，页面里自己的刷新不算。
+ */
+function InkProgress() {
+  const busy = useRouterState({ select: (s) => s.status === "pending" });
+  const [phase, setPhase] = useState<"idle" | "run" | "done">("idle");
+  useEffect(() => {
+    if (busy) {
+      const t = setTimeout(() => setPhase("run"), 120);
+      return () => clearTimeout(t);
+    }
+    setPhase((p) => (p === "run" ? "done" : "idle"));
+  }, [busy]);
+  useEffect(() => {
+    if (phase !== "done") return;
+    const t = setTimeout(() => setPhase("idle"), 450);
+    return () => clearTimeout(t);
+  }, [phase]);
+  return <i className="ink-progress" data-phase={phase} aria-hidden="true" />;
+}
+
+/** 导航下只有一道朱砂线，点哪一栏就滑到哪一栏下面。 */
+function useNavMark(nav: React.RefObject<HTMLElement | null>, key: string) {
+  const [mark, setMark] = useState<{ x: number; w: number; moved: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const el = nav.current!;
+    const place = () => {
+      const on = el.querySelector<HTMLElement>("a[aria-current]");
+      setMark((m) => (on ? { x: on.offsetLeft, w: on.offsetWidth, moved: m !== null } : null));
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [nav, key]);
+  return mark;
+}
+
 function Header() {
   const path = useLocation({ select: (l) => l.pathname });
   const { me, isAdmin } = useMe();
   const board = useRealOverview().data?.summary.board_url;
+  const nav = useRef<HTMLElement>(null);
+  const mark = useNavMark(nav, `${sectionOf(path)}${isAdmin}`);
   const item = (to: "/" | "/ladder" | "/games" | "/nodes" | "/connect" | "/admin", text: string) => (
     <Link key={to} to={to} aria-current={sectionOf(path) === to ? "page" : undefined}>
       {text}
@@ -92,7 +133,7 @@ function Header() {
           <small>Tengen Hub</small>
         </span>
       </Link>
-      <nav className="nav" aria-label="主导航">
+      <nav className="nav" aria-label="主导航" ref={nav}>
         {NAV.map(([to, text]) => item(to, text))}
         {isAdmin && item("/admin", "管理")}
         {board && (
@@ -100,6 +141,12 @@ function Header() {
             实验记录
           </a>
         )}
+        <i
+          className={mark?.moved ? "nav-mark moved" : "nav-mark"}
+          hidden={!mark}
+          aria-hidden="true"
+          style={mark ? ({ "--x": `${mark.x}px`, "--w": `${mark.w}px` } as React.CSSProperties) : undefined}
+        />
       </nav>
       <div className="top-right">
         <Freshness />
@@ -108,6 +155,7 @@ function Header() {
           {me ? me.user.name : "登录 / 注册"}
         </Link>
       </div>
+      <InkProgress />
     </header>
   );
 }

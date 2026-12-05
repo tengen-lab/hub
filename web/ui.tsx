@@ -27,6 +27,18 @@ export function Ago({ t }: { t: string | null | undefined }) {
 
 // ---------------------------------------------------------------- 小件
 
+/** 数据一秒还没到时的占位：一枚黑子反复落在天元。 */
+export const PagePending = () => (
+  <div className="page-pending" role="status">
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <path className="pp-grid" d="M4 12h40M4 24h40M4 36h40M12 4v40M24 4v40M36 4v40" />
+      <circle className="pp-stone" cx="24" cy="24" r="8.5" />
+    </svg>
+    <span className="quiet">正在加载…</span>
+  </div>
+);
+
+
 export function Measure({ value, unit = "" }: { value: ReactNode; unit?: string }) {
   const [amount, scale] = typeof value === "number" ? cn(value) : [value, ""];
   return (

@@ -111,6 +111,31 @@ export const ladderGamesQuery = (a: string, b: string) =>
       (await api<{ games: LadderGame[] }>(`/api/v1/ladder/games/${encodeURIComponent(a)}/${encodeURIComponent(b)}`)).games,
   });
 
+/** 网址里的棋谱库筛选条件，原样是字符串。 */
+export interface LibrarySearch {
+  game?: string;
+  kind?: "checkpoints";
+  result?: "win" | "draw" | "loss";
+  ending?: "board";
+  opponent?: string;
+  page?: string;
+}
+
+/** 有评测完成的训练线的棋种才有棋谱库，象棋排第一。 */
+export const libraryGames = (runs: Overview["runs"]) =>
+  [...new Set(runs.filter((r) => r.ratings.some((e) => e.status === "completed")).map((r) => r.game))].sort(
+    (a, b) => Number(b === "xiangqi") - Number(a === "xiangqi"),
+  );
+
+export const libraryFilter = (search: LibrarySearch, games: string[]): LibraryFilter => ({
+  game: games.includes(search.game ?? "") ? search.game! : games[0],
+  kind: search.kind ?? "rivals",
+  result: search.result ?? "all",
+  ending: search.ending ?? "all",
+  opponent: search.opponent ?? "all",
+  page: Number(search.page ?? 1),
+});
+
 export interface LibraryFilter {
   game: string;
   kind: "rivals" | "checkpoints";

@@ -58,6 +58,15 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
       box.scrollTop = top - box.clientHeight / 2;
   }, [ply]);
 
+  // 关闭时先让棋盘淡出再真正关掉；不播动画（减少动态效果）时立刻关
+  const shut = () => {
+    const el = dlg.current!;
+    if (el.dataset.closing) return;
+    el.dataset.closing = "";
+    const fading = el.getAnimations?.() ?? [];
+    void Promise.allSettled(fading.map((a) => a.finished)).then(() => el.close());
+  };
+
   const go = (to: number) => {
     setPlaying(false);
     setPly(Math.max(0, Math.min(end, to)));
@@ -97,8 +106,12 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
       style={{ "--board-ratio": w / h } as React.CSSProperties}
       aria-labelledby="th-title"
       onClose={() => replay.set(null)}
+      onCancel={(ev) => {
+        ev.preventDefault();
+        shut();
+      }}
       onKeyDown={key}
-      onClick={(ev) => ev.target === dlg.current && dlg.current.close()}
+      onClick={(ev) => ev.target === dlg.current && shut()}
     >
       <div className="th-stage">
         <div className="th-frame">
@@ -133,7 +146,7 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
       <aside className="th-side">
         <div className="th-head">
           <h2 id="th-title">{tl.spec.name}棋谱{item.demo && " · 示例"}</h2>
-          <button type="button" autoFocus data-th="close" className="th-close" onClick={() => dlg.current!.close()}>
+          <button type="button" autoFocus data-th="close" className="th-close" onClick={shut}>
             关闭
           </button>
         </div>

@@ -25,7 +25,7 @@ import {
   summarize,
 } from "../strength";
 import type { RunDetail, SampleGame } from "../types";
-import { ActionButton, DataTable, DemoChip, Measure, Seg, Stamp, Status } from "../ui";
+import { ActionButton, DataTable, DemoChip, Measure, PagePending, Seg, Stamp, Status } from "../ui";
 
 const wdl = (m: RatedPoint["match"], sep = " / ") =>
   m.wins === null ? "—" : [m.wins, m.draws, m.losses].join(sep);
@@ -415,64 +415,67 @@ function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
   ));
 }
 
-function Archive({ d, demo }: { d: RunDetail; demo: boolean }) {
+/** 档案头：标题、状态和标签。首页已有这条线时先画出来，不等档案数据。 */
+function ArchiveHead({ r, demo }: { r: RunDetail["run"]; demo: boolean }) {
   const { isAdmin } = useMe();
-  const { tab } = useSearch({ from: "/runs/$id" });
-  const r = d.run;
   const game = gameSpec(r.game)?.name ?? r.game;
   useTitle(r.title);
   return (
-    <>
-      <div className="run-head" id="r-head">
-        <p className="crumb">
-          <Link to="/">实况</Link>{!r.title.includes(game.replace(/^中国/, "")) && ` / ${game}`}
-        </p>
-        <div className="run-head-row">
-          <h1>
-            {r.title}
-            {demo && <DemoChip />}
-          </h1>
-          <div className="run-head-act">
-            <Status s={r.status} />
-            <b className="num">{roundText(r)}</b>
-            <span>
-              始于 <Stamp t={r.created_at} />
-            </span>
-            {isAdmin && !demo && !(r.import_round && !r.latest_actor_model_sha256) && (r.status === "active" || r.status === "paused") && (
-              <ActionButton run={() => setRunStatus(r.id, r.status === "active" ? "paused" : "active")}>
-                {r.status === "active" ? "暂停训练" : "恢复训练"}
-              </ActionButton>
-            )}
-          </div>
+    <div className="run-head" id="r-head">
+      <p className="crumb">
+        <Link to="/">实况</Link>{!r.title.includes(game.replace(/^中国/, "")) && ` / ${game}`}
+      </p>
+      <div className="run-head-row">
+        <h1>
+          {r.title}
+          {demo && <DemoChip />}
+        </h1>
+        <div className="run-head-act">
+          <Status s={r.status} />
+          <b className="num">{roundText(r)}</b>
+          <span>
+            始于 <Stamp t={r.created_at} />
+          </span>
+          {isAdmin && !demo && !(r.import_round && !r.latest_actor_model_sha256) && (r.status === "active" || r.status === "paused") && (
+            <ActionButton run={() => setRunStatus(r.id, r.status === "active" ? "paused" : "active")}>
+              {r.status === "active" ? "暂停训练" : "恢复训练"}
+            </ActionButton>
+          )}
         </div>
-        <nav className="tabs" aria-label="训练线档案">
-          {TABS.map(([key, text]) => (
-            <Link
-              key={text}
-              to="/runs/$id"
-              params={{ id: r.id }}
-              search={key ? { tab: key } : {}}
-              replace
-              resetScroll={false}
-              activeOptions={{ exact: true, includeSearch: true }}
-            >
-              {text}
-            </Link>
-          ))}
-        </nav>
       </div>
-      <div className="tab-body">
-        {tab === "train" ? (
-          <Train d={d} demo={demo} />
-        ) : tab === "games" ? (
-          <Games d={d} demo={demo} />
-        ) : tab === "usage" ? (
-          <RunUsage d={d} />
-        ) : (
-          <Strength d={d} demo={demo} />
-        )}
-      </div>
-    </>
+      <nav className="tabs" aria-label="训练线档案">
+        {TABS.map(([key, text]) => (
+          <Link
+            key={text}
+            to="/runs/$id"
+            params={{ id: r.id }}
+            search={key ? { tab: key } : {}}
+            replace
+            resetScroll={false}
+            activeOptions={{ exact: true, includeSearch: true }}
+          >
+            {text}
+          </Link>
+        ))}
+      </nav>
+    </div>
+  );
+}
+
+function ArchiveBody({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const { tab } = useSearch({ from: "/runs/$id" });
+  return (
+    <div className="tab-body ink-in" key={tab ?? "strength"}>
+      {tab === "train" ? (
+        <Train d={d} demo={demo} />
+      ) : tab === "games" ? (
+        <Games d={d} demo={demo} />
+      ) : tab === "usage" ? (
+        <RunUsage d={d} />
+      ) : (
+        <Strength d={d} demo={demo} />
+      )}
+    </div>
   );
 }
 
@@ -483,9 +486,19 @@ export function RunPage() {
   useEffect(() => demoMode.set(demo), [demo]);
   const poll = usePoll();
   const q = useQuery({ ...runQuery(id), enabled: !demo, refetchInterval: poll });
+  const { overview } = useOverview();
   const d = import.meta.env.DEV && demo ? demoData().details[id] : q.data;
-  if (d) return <Archive key={id} d={d} demo={demo} />;
-  if (!demo && q.isPending) return <p className="quiet loading">正在加载档案…</p>;
+  // 档案接口要一两秒；首页已有这条线时，先把档案头画出来，正文到了再晕开
+  const early = !demo && q.isPending ? overview?.runs.find((r) => r.id === id) : undefined;
+  const head = d?.run ?? early;
+  if (head)
+    return (
+      <div key={id}>
+        <ArchiveHead r={head} demo={demo} />
+        {d ? <ArchiveBody d={d} demo={demo} /> : <PagePending />}
+      </div>
+    );
+  if (!demo && q.isPending) return <PagePending />;
   const missing = demo || (q.error instanceof ApiError && q.error.status === 404);
   return (
     <div className="empty missing">
