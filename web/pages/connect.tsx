@@ -440,29 +440,46 @@ function Keys({ me }: { me: Me }) {
   );
 }
 
-const MyNodes = ({ me }: { me: Me }) => (
-    <Table head={["节点", "硬件", "状态", right("速度（次/秒）"), right("累计评估"), "最近心跳"]}>
-      {me.nodes.map((n) => (
-        <tr key={n.id}>
-          <td>
-            <b>{n.node_name}</b>
-          </td>
-          <td className="num">{nodeHardware(n)}</td>
-          <td>
-            <Status s={n.status} />{" "}
-            {n.status === "online" && n.ladder_game && !n.current_run_id && n.current_role === "evaluator"
-              ? "天梯评测"
-              : n.current_role && ROLE[n.current_role]}
-          </td>
-          <td className="num r">{n.last_sps ? int(n.last_sps) : "—"}</td>
-          <td className="num r">{cnText(n.evals_contributed)}</td>
-          <td>
-            <Ago t={n.last_seen_at} />
-          </td>
-        </tr>
-      ))}
-    </Table>
+const MyNodeTable = ({ nodes }: { nodes: Me["nodes"] }) => (
+  <Table head={["节点", "硬件", "状态", right("速度（次/秒）"), right("累计评估"), "最近心跳"]}>
+    {nodes.map((n) => (
+      <tr key={n.id} className={n.status === "offline" ? "dim" : undefined}>
+        <td>
+          <b>{n.node_name}</b>
+        </td>
+        <td className="num">{nodeHardware(n)}</td>
+        <td>
+          <Status s={n.status} />{" "}
+          {n.status === "online" && n.ladder_game && !n.current_run_id && n.current_role === "evaluator"
+            ? "天梯评测"
+            : n.current_role && ROLE[n.current_role]}
+        </td>
+        <td className="num r">{n.last_sps ? int(n.last_sps) : "—"}</td>
+        <td className="num r">{cnText(n.evals_contributed)}</td>
+        <td>
+          <Ago t={n.last_seen_at} />
+        </td>
+      </tr>
+    ))}
+  </Table>
 );
+
+const MyNodes = ({ me }: { me: Me }) => {
+  const active = me.nodes.filter((n) => n.status !== "offline");
+  const offline = me.nodes.filter((n) => n.status === "offline");
+  if (!active.length) return <MyNodeTable nodes={offline} />;
+  return (
+    <>
+      <MyNodeTable nodes={active} />
+      {offline.length > 0 && (
+        <details className="twin">
+          <summary>离线节点（{offline.length} 台）</summary>
+          <MyNodeTable nodes={offline} />
+        </details>
+      )}
+    </>
+  );
+};
 
 // ---------------------------------------------------------------- 上手步骤
 

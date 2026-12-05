@@ -16,6 +16,70 @@ function nodeSpeed(node: ClusterNode) {
   return "—";
 }
 
+function NodeRows({
+  nodes,
+  fastest,
+  titles,
+}: {
+  nodes: ClusterNode[];
+  fastest: number;
+  titles: Map<string, string>;
+}) {
+  return (
+    <Table
+      head={[
+        "节点",
+        "当前状态",
+        numeric("近期速度"),
+        "归属",
+        "硬件",
+        numeric("自对弈评估"),
+        numeric("自对弈棋局"),
+        numeric("最近心跳"),
+      ]}
+    >
+      {nodes.map((n) => {
+        const ladderOnly = n.status === "online" && Boolean(n.ladder_game) && !n.current_run_id && n.current_role === "evaluator";
+        return (
+          <tr key={n.id} className={n.status === "offline" ? "dim" : undefined}>
+            <td>
+              <b>{n.node_name}</b>
+            </td>
+            <td>
+              <Status s={n.status} label={
+                ladderOnly ? "天梯评测" :
+                  n.status === "online" && n.current_role ? ROLE[n.current_role] :
+                    n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined
+              } />
+              {n.status === "online" && n.current_run_id && titles.has(n.current_run_id) && (
+                <Link className="node-run" to="/runs/$id" params={{ id: n.current_run_id }}>
+                  {titles.get(n.current_run_id)}
+                </Link>
+              )}
+              {n.status === "online" && n.ladder_game && (
+                <Link className="node-run" to="/ladder">
+                  公开天梯
+                </Link>
+              )}
+            </td>
+            <td className="node-speed r">
+              <span className="num">{nodeSpeed(n)}</span>
+              {n.status === "online" && n.current_role === "actor" && n.actor_sps !== null && <i style={{ width: `${((100 * n.actor_sps) / fastest).toFixed(1)}%` }} />}
+            </td>
+            <td>{n.owner_name}</td>
+            <td>{n.gpu_name || "CPU"}</td>
+            <td className="num r">{n.evals_contributed ? <Measure value={n.evals_contributed} /> : "—"}</td>
+            <td className="num r">{n.games_contributed ? <Measure value={n.games_contributed} /> : "—"}</td>
+            <td className="r">
+              <Ago t={n.last_seen_at} />
+            </td>
+          </tr>
+        );
+      })}
+    </Table>
+  );
+}
+
 function NodeTable({ ov }: { ov: Overview }) {
   if (!ov.nodes.length)
     return (
@@ -31,58 +95,21 @@ function NodeTable({ ov }: { ov: Overview }) {
     );
   const fastest = Math.max(1, ...ov.nodes.map((n) => (n.current_role === "actor" ? (n.actor_sps ?? 0) : 0)));
   const titles = new Map(ov.runs.map((r) => [r.id, r.title]));
+  const active = ov.nodes.filter((n) => n.status !== "offline");
+  const offline = ov.nodes.filter((n) => n.status === "offline");
+  if (!active.length) {
+    return <NodeRows nodes={offline} fastest={fastest} titles={titles} />;
+  }
   return (
-    <Table
-      head={[
-        "节点",
-        "当前状态",
-        numeric("近期速度"),
-        "归属",
-        "硬件",
-        numeric("自对弈评估"),
-        numeric("自对弈棋局"),
-        numeric("最近心跳"),
-      ]}
-    >
-      {ov.nodes.map((n) => {
-        const ladderOnly = n.status === "online" && Boolean(n.ladder_game) && !n.current_run_id && n.current_role === "evaluator";
-        return (
-        <tr key={n.id} className={n.status === "offline" ? "dim" : undefined}>
-          <td>
-            <b>{n.node_name}</b>
-          </td>
-          <td>
-            <Status s={n.status} label={
-              ladderOnly ? "天梯评测" :
-                n.status === "online" && n.current_role ? ROLE[n.current_role] :
-                  n.status === "idle" && n.wait_reason === "enough_workers" ? "算力已够，等待中" : undefined
-            } />
-            {n.status === "online" && n.current_run_id && titles.has(n.current_run_id) && (
-              <Link className="node-run" to="/runs/$id" params={{ id: n.current_run_id }}>
-                {titles.get(n.current_run_id)}
-              </Link>
-            )}
-            {n.status === "online" && n.ladder_game && (
-              <Link className="node-run" to="/ladder">
-                公开天梯
-              </Link>
-            )}
-          </td>
-          <td className="node-speed r">
-            <span className="num">{nodeSpeed(n)}</span>
-            {n.status === "online" && n.current_role === "actor" && n.actor_sps !== null && <i style={{ width: `${((100 * n.actor_sps) / fastest).toFixed(1)}%` }} />}
-          </td>
-          <td>{n.owner_name}</td>
-          <td>{n.gpu_name || "CPU"}</td>
-          <td className="num r">{n.evals_contributed ? <Measure value={n.evals_contributed} /> : "—"}</td>
-          <td className="num r">{n.games_contributed ? <Measure value={n.games_contributed} /> : "—"}</td>
-          <td className="r">
-            <Ago t={n.last_seen_at} />
-          </td>
-        </tr>
-        );
-      })}
-    </Table>
+    <>
+      <NodeRows nodes={active} fastest={fastest} titles={titles} />
+      {offline.length > 0 && (
+        <details className="twin">
+          <summary>离线节点（{offline.length} 台）</summary>
+          <NodeRows nodes={offline} fastest={fastest} titles={titles} />
+        </details>
+      )}
+    </>
   );
 }
 
