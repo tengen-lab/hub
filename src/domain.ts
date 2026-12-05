@@ -128,7 +128,7 @@ export interface LadderArchive {
   sha256: string;
   size_bytes: number;
   game_count: number;
-  updated_at: string;
+  created_at: string;
   download?: string;
 }
 

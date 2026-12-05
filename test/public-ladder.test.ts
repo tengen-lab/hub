@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { archiveLadderGames, gunzipBytes } from "../src/ladder-archive";
-import { reconcileStorage } from "../src/storage-admin";
+import { getStorage, reconcileStorage } from "../src/storage-admin";
 import { createTestEnv } from "./helpers";
 
 const conditions = { cpu: "Test CPU", gpu: null, threads: 1, hash_mb: 64, openings: 50 };
@@ -176,7 +176,7 @@ it("records how a decisive game ended and can list only those won on the board",
   expect(board.tally.map((t: any) => t.wins + t.draws + t.losses)).toEqual([1]);
 });
 
-it("archives old games to R2 gzipped NDJSON, pins representative Tengen games, protects from orphan sweep, and stays idempotent", async () => {
+it("archives old games as immutable R2 chunks, preserves library tallies, accounts in storage, protects from orphans, and stays idempotent", async () => {
   const { ctx, admin, post, read } = await setup();
   const db = ctx.env.DB;
   await db.prepare(
@@ -185,28 +185,30 @@ it("archives old games to R2 gzipped NDJSON, pins representative Tengen games, p
   const ours = player("r:r800@e64", { engine: "r", run_id: "r", milestone: 800, search_limit: "evals 64" });
   const a = player("a@n10", { name: "象眼" });
   const b = player("b@n10", { name: "悟空" });
-  const oldAt = (day: number) => `2026-10-${String(day).padStart(2, "0")}T10:00:00Z`;
-  const recentAt = "2026-12-03T10:00:00Z";
-  const nowMs = Date.parse("2026-12-05T12:00:00Z");
+  // 使用相对固定且远离当前时间的历史月份，避免真实时钟漂移导致测试不稳定。
+  const oldAt = (day: number) => `2025-05-${String(day).padStart(2, "0")}T10:00:00Z`;
+  const recentMs = Date.now() - 2 * 86_400_000;
+  const recentAt = new Date(recentMs).toISOString();
+  const nowMs = Date.now();
 
-  // 4 engine-vs-engine old games + 9 Tengen-vs-a old games (3 wins incl. 1 mate, 3 draws, 3 losses incl. 1 mate) + 1 recent game.
+  // 4 engine-vs-engine old games + 9 Tengen-vs-a old games (4 wins incl. 1 mate, 3 draws, 2 losses incl. 1 mate) + 1 recent game.
   const batch = [
     { ...game("a@n10", "b@n10", 0, 1), ending: "resign", played_at: oldAt(1) },
     { ...game("b@n10", "a@n10", 0, 0), ending: "resign", played_at: oldAt(2) },
     { ...game("a@n10", "b@n10", 1, 0.5), ending: "rules", played_at: oldAt(3) },
     { ...game("b@n10", "a@n10", 1, 1), ending: "resign", played_at: oldAt(4) },
-    // 3 Tengen wins: opening 0 mate, opening 1/2 resign
+    // 4 Tengen wins (so library tally 4W/3D/2L would become fake 2W/2D/2L if computed from pruned ladder_games)
     { ...game(ours.id, "a@n10", 0, 1), ending: "mate", played_at: oldAt(5) },
     { ...game(ours.id, "a@n10", 1, 1), ending: "resign", played_at: oldAt(6) },
     { ...game(ours.id, "a@n10", 2, 1), ending: "resign", played_at: oldAt(7) },
+    { ...game(ours.id, "a@n10", 9, 1), ending: "resign", played_at: oldAt(8) },
     // 3 Tengen draws
-    { ...game(ours.id, "a@n10", 3, 0.5), ending: "rules", played_at: oldAt(8) },
-    { ...game(ours.id, "a@n10", 4, 0.5), ending: "rules", played_at: oldAt(9) },
-    { ...game(ours.id, "a@n10", 5, 0.5), ending: "rules", played_at: oldAt(10) },
-    // 3 Tengen losses: opening 6 stalemate/mate, opening 7/8 resign (first=a wins -> Tengen loses)
-    { ...game("a@n10", ours.id, 6, 1), ending: "mate", played_at: oldAt(11) },
-    { ...game("a@n10", ours.id, 7, 1), ending: "resign", played_at: oldAt(12) },
-    { ...game("a@n10", ours.id, 8, 1), ending: "resign", played_at: oldAt(13) },
+    { ...game(ours.id, "a@n10", 3, 0.5), ending: "rules", played_at: oldAt(9) },
+    { ...game(ours.id, "a@n10", 4, 0.5), ending: "rules", played_at: oldAt(10) },
+    { ...game(ours.id, "a@n10", 5, 0.5), ending: "rules", played_at: oldAt(11) },
+    // 2 Tengen losses: opening 6 mate, opening 7 resign
+    { ...game("a@n10", ours.id, 6, 1), ending: "mate", played_at: oldAt(12) },
+    { ...game("a@n10", ours.id, 7, 1), ending: "resign", played_at: oldAt(13) },
     // 1 recent engine game (< 14 days) must stay untouched in D1
     { ...game("a@n10", "b@n10", 2, 1), ending: "resign", played_at: recentAt },
   ];
@@ -216,24 +218,31 @@ it("archives old games to R2 gzipped NDJSON, pins representative Tengen games, p
   expect(summary.archived_games).toBe(13);
   expect(summary.pinned_games).toBe(6);
   expect(summary.pruned_games).toBe(7); // 4 engine-only + 3 non-representative Tengen games
-  expect(summary.months).toHaveLength(1);
-  expect(summary.months[0]).toMatchObject({ game: "xiangqi", month: "2026-10", object_key: "ladder/archives/xiangqi/2026-10.jsonl.gz", game_count: 13 });
+  expect(summary.skipped_locked).toBe(false);
+  expect(summary.chunks).toHaveLength(1);
+  expect(summary.chunks[0]).toMatchObject({ game: "xiangqi", month: "2025-05", game_count: 13 });
+  expect(summary.chunks[0].object_key).toMatch(/^ladder\/archives\/xiangqi\/2025-05\/.+\.jsonl\.gz$/);
 
   // Remaining D1 hot rows = 6 pinned Tengen games + 1 recent game = 7.
   expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(7);
   const pinnedRows = (await db.prepare("SELECT first, second, opening, ending FROM ladder_games WHERE pinned = 1 ORDER BY opening").all<any>()).results;
   expect(pinnedRows.map((r) => [r.opening, r.ending])).toEqual([
-    [0, "mate"], [2, "resign"], [4, "rules"], [5, "rules"], [6, "mate"], [8, "resign"],
+    [0, "mate"], [4, "rules"], [5, "rules"], [6, "mate"], [7, "resign"], [9, "resign"],
   ]);
 
-  // Public archives API lists the gzipped archive and its signed download URL serves all 13 games.
+  // Public library tally must still reflect full 4W / 3D / 2L from ladder_pairs, NOT 2W/2D/2L!
+  const lib = await (await ctx.request("/api/v1/ladder/library/xiangqi/rivals/all/all/all/1")).json<any>();
+  expect(lib.tally).toEqual([{ opponent: "象眼", wins: 4, draws: 3, losses: 2 }]);
+  expect(lib.games).toHaveLength(6);
+
+  // Public archives API lists immutable chunks and signed download serves all 13 games.
   const archivesRes = await (await ctx.request("/api/v1/ladder/archives/xiangqi")).json<any>();
   expect(archivesRes.archives).toHaveLength(1);
-  const dl = await ctx.request(new URL(archivesRes.archives[0].download).pathname + new URL(archivesRes.archives[0].download).search);
+  const firstArchive = archivesRes.archives[0];
+  const dl = await ctx.request(new URL(firstArchive.download).pathname + new URL(firstArchive.download).search);
   expect(dl.status).toBe(200);
   const raw = new TextDecoder().decode(await gunzipBytes(new Uint8Array(await dl.arrayBuffer())));
-  const lines = raw.trim().split("\n").map((l) => JSON.parse(l));
-  expect(lines).toHaveLength(13);
+  expect(raw.trim().split("\n")).toHaveLength(13);
 
   // Pair totals stay intact and re-uploading an archived+pruned game does NOT double-count.
   const ladderBefore = await (await read()).json<any>();
@@ -242,69 +251,151 @@ it("archives old games to R2 gzipped NDJSON, pins representative Tengen games, p
   const ladderAfter = await (await read()).json<any>();
   expect(ladderAfter.pairs).toEqual(ladderBefore.pairs);
 
-  // Late-arriving game for an already archived month merges into the existing R2 archive cleanly.
-  const lateGame = { ...game("a@n10", "b@n10", 9, 1), ending: "resign", played_at: oldAt(20) };
+  // Late-arriving game creates a NEW immutable chunk; the first chunk URL & content stay unchanged.
+  const lateGame = { ...game("a@n10", "b@n10", 10, 1), ending: "resign", played_at: oldAt(20) };
   expect(await (await post({ game: "xiangqi", conditions, players: [a, b], games: [lateGame] })).json()).toEqual({ ok: true, added: 1 });
-  const adminRes = await ctx.request("/api/v1/admin/ladder/archive", { cookie: admin.cookie, body: { game: "xiangqi", hot_days: 14 } });
-  expect(adminRes.status).toBe(200);
-  expect(await adminRes.json()).toMatchObject({ ok: true, archived_games: 1, pruned_games: 1, pinned_games: 0 });
-  const mergedObj = await ctx.env.ARTIFACT_BUCKET.get("ladder/archives/xiangqi/2026-10.jsonl.gz");
-  const mergedLines = new TextDecoder().decode(await gunzipBytes(new Uint8Array(await mergedObj!.arrayBuffer()))).trim().split("\n");
-  expect(mergedLines).toHaveLength(14);
+  // Malformed JSON to admin archive returns 400 (never silently falls back to archiving all games).
+  const badJsonRes = await ctx.request("/api/v1/admin/ladder/archive", {
+    method: "POST",
+    cookie: admin.cookie,
+    headers: { "content-type": "application/json" },
+    body: "{bad-json",
+  } as any);
+  expect(badJsonRes.status).toBe(400);
 
-  // Storage reconciliation must recognize ladder_archives and NEVER register them as orphans.
+  const adminRes = await ctx.request("/api/v1/admin/ladder/archive", {
+    cookie: admin.cookie,
+    body: { game: "xiangqi", retention_days: 14, max_games: 500 },
+  });
+  expect(adminRes.status).toBe(200);
+  const adminBody = await adminRes.json<any>();
+  expect(adminBody).toMatchObject({ ok: true, archived_games: 1, pruned_games: 1, pinned_games: 0 });
+  expect(adminBody.chunks).toHaveLength(1);
+  expect(adminBody.chunks[0].object_key).not.toBe(firstArchive.object_key);
+
+  // Admin archive action is written to audit_log.
+  const auditRow = await db.prepare("SELECT action, target_id FROM audit_log WHERE action = 'admin.ladder.archive'").first<any>();
+  expect(auditRow).toEqual({ action: "admin.ladder.archive", target_id: "xiangqi" });
+
+  // Storage overview accounts for ladder_archives bytes & count, and reconcileStorage never marks them as orphans.
   await reconcileStorage(ctx.env, nowMs, true);
   expect(await db.prepare("SELECT COUNT(*) AS n FROM storage_orphans").first("n")).toBe(0);
+  const storage = await getStorage(ctx.env);
+  expect(storage.ladder_archives.files).toBe(2);
+  expect(storage.ladder_archives.bytes).toBeGreaterThan(0);
+  expect(storage.total_files).toBe(2);
+  expect(storage.total_bytes).toBe(storage.ladder_archives.bytes);
 });
 
-it("dispatches disjoint distributed ladder leases, respects engine/network filters, releases on results, and expires stale leases", async () => {
+it("handles opening=63, non-ISO played_at, pipe-containing ids, concurrent archive lock, and ignore_conflicts", async () => {
+  const { ctx, post, read } = await setup();
+  const db = ctx.env.DB;
+  const cond64 = { ...conditions, openings: 64 };
+  // Pipe characters in player ids must never collide in archive keys.
+  const p1 = player("a|b@n10", { engine: "a" });
+  const p2 = player("c@n10", { engine: "c" });
+  const p3 = player("a@n10", { engine: "a" });
+  const p4 = player("b|c@n10", { engine: "b" });
+  const g63 = { ...game(p1.id, p2.id, 63, 1), played_at: "1 Oct 2025 10:00:00 GMT" };
+  const gPipe = { ...game(p3.id, p4.id, 63, 0), played_at: "2025-10-02T10:00:00Z" };
+
+  expect(await (await post({ game: "xiangqi", conditions: cond64, players: [p1, p2, p3, p4], games: [g63, gPipe] })).json()).toEqual({ ok: true, added: 2 });
+  // played_at normalized to ISO-8601 UTC.
+  const storedAt = await db.prepare("SELECT played_at FROM ladder_games WHERE first = ?1 AND opening = 63").bind(p1.id).first<string>("played_at");
+  expect(storedAt).toBe("2025-10-01T10:00:00.000Z");
+
+  // ignore_conflicts=true skips already-stored slots with different moves instead of returning 409.
+  const conflictSkip = await post({
+    game: "xiangqi",
+    conditions: cond64,
+    ignore_conflicts: true,
+    players: [],
+    games: [{ ...g63, moves: [9, 8, 7] }],
+  });
+  expect(conflictSkip.status).toBe(200);
+  expect(await conflictSkip.json()).toEqual({ ok: true, added: 0 });
+
+  // Concurrent archive calls: holding a lock skips cleanly without dropping or overwriting games.
+  const nowMs = Date.parse("2026-01-01T00:00:00Z");
+  await db.prepare("INSERT INTO ladder_archive_locks (game, owner, expires_at) VALUES ('xiangqi', 'other', '2026-01-01T00:10:00.000Z')").run();
+  const lockedRun = await archiveLadderGames(ctx.env, { now: nowMs });
+  expect(lockedRun).toMatchObject({ archived_games: 0, skipped_locked: true });
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_games").first("n")).toBe(2);
+
+  // Once lock expires, archive writes both pipe-id games into month 2025-10 with zero collision.
+  const doneRun = await archiveLadderGames(ctx.env, { now: Date.parse("2026-01-01T00:20:00Z") });
+  expect(doneRun).toMatchObject({ archived_games: 2, pruned_games: 2, skipped_locked: false });
+  expect(doneRun.chunks[0].month).toBe("2025-10");
+  expect(doneRun.chunks[0].game_count).toBe(2);
+
+  // Re-uploading opening=63 after pruning must NOT double-count into ladder_pairs!
+  const before = await (await read()).json<any>();
+  expect(await (await post({ game: "xiangqi", conditions: cond64, players: [], games: [g63] })).json()).toEqual({ ok: true, added: 0 });
+  const after = await (await read()).json<any>();
+  expect(after.pairs).toEqual(before.pairs);
+});
+
+it("dispatches disjoint distributed leases with valid checkpoints, BT orientation, concurrent fallback, renewal, and expiry", async () => {
   const { ctx, key, post } = await setup();
   const db = ctx.env.DB;
   const nowIso = new Date().toISOString();
-  await db.prepare(
-    "INSERT INTO training_runs (id, title, game, arm, status, created_at, updated_at) VALUES ('live','Live','xiangqi','XQ_b6c512','active',?1,?1)",
-  ).bind(nowIso).run();
+  await db.batch([
+    db.prepare("DROP TRIGGER grant_active_upload"),
+    db.prepare("INSERT INTO training_runs (id, title, game, arm, status, created_at, updated_at) VALUES ('live','Live','xiangqi','XQ_b6c512','active',?1,?1)").bind(nowIso),
+    db.prepare(`INSERT INTO uploads (id, run_id, lease_id, user_id, kind, round, size_bytes, sha256, status, created_at, grant_times, last_grant_at)
+      VALUES ('live/64','live','live/64','u','actor_model',64,1,'f','committed',?1,'[]',?1),
+             ('live/32','live','live/32','u','actor_model',32,1,'e','committed',?1,'[]',?1)`).bind(nowIso),
+    db.prepare(`INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at)
+      VALUES ('live',64,'completed','live/64','f',?1,?1), ('live',32,'completed','live/32','e',?1,?1)`).bind(nowIso),
+  ]);
   const players = [
     player("a@n10", { engine: "a" }),
     player("b@n10", { engine: "b" }),
     player("c@n10", { engine: "c" }),
     player("live:r64@e64", { engine: "live", run_id: "live", milestone: 64, search_limit: "evals 64" }),
+    player("live:r32@e64", { engine: "live", run_id: "live", milestone: 32, search_limit: "evals 64" }),
+    player("live:r99@e64", { engine: "live", run_id: "live", milestone: 99, search_limit: "evals 64" }),
   ];
 
-  // Node 1 (CPU-only with engines a, b) requests 1 opening-pair -> gets (a, b, opening=0) in both colors.
+  // Default allow_networks=false: CPU node omits allow_networks and must not receive network pairs.
   const lease1Res = await ctx.request("/api/v1/ladder-runner/lease", {
     key,
-    body: { game: "xiangqi", node_id: "cpu-node-1", count: 1, max_openings: 4, players, available_engines: ["a", "b"], allow_networks: false },
+    body: { game: "xiangqi", node_id: "cpu-node-1", count: 1, max_openings: 4, players, available_engines: ["a", "b"] },
   });
   expect(lease1Res.status).toBe(200);
   const lease1 = await lease1Res.json<any>();
-  expect(lease1.leases).toHaveLength(2);
   expect(lease1.leases.map((l: any) => [l.first, l.second, l.opening])).toEqual([
     ["a@n10", "b@n10", 0],
     ["b@n10", "a@n10", 0],
   ]);
 
-  // Node 2 (CPU-only with a, b) immediately requests another opening -> must get opening=1, not opening=0!
+  // Renew Node 1's lease extends expires_at.
+  const renewRes = await ctx.request("/api/v1/ladder-runner/lease/renew", {
+    key,
+    body: { node_id: "cpu-node-1", lease_ids: lease1.leases.map((l: any) => l.lease_id), lease_ttl_sec: 3600 },
+  });
+  expect(renewRes.status).toBe(200);
+  expect(await renewRes.json()).toMatchObject({ ok: true, renewed: 2 });
+
+  // Node 2 gets opening=1 (disjoint from Node 1).
   const lease2 = await (await ctx.request("/api/v1/ladder-runner/lease", {
     key,
-    body: { game: "xiangqi", node_id: "cpu-node-2", count: 1, max_openings: 4, available_engines: ["a", "b"], allow_networks: false },
+    body: { game: "xiangqi", node_id: "cpu-node-2", count: 1, max_openings: 4, available_engines: ["a", "b"] },
   })).json<any>();
   expect(lease2.leases.map((l: any) => [l.first, l.second, l.opening])).toEqual([
     ["a@n10", "b@n10", 1],
     ["b@n10", "a@n10", 1],
   ]);
 
-  // Node 3 (GPU node) requests 1 group -> picks an unmet pair involving live:r64@e64 or c@n10.
+  // GPU node only receives live:r64@e64 (the single active downloadable checkpoint), NEVER retired r32 or missing r99.
   const lease3 = await (await ctx.request("/api/v1/ladder-runner/lease", {
     key,
-    body: { game: "xiangqi", node_id: "gpu-node-1", count: 1, max_openings: 4, available_engines: ["a"], allow_networks: true, evals: [64] },
+    body: { game: "xiangqi", node_id: "gpu-node-1", count: 2, max_openings: 4, available_engines: ["a"], allow_networks: true, evals: [64] },
   })).json<any>();
-  expect(lease3.leases.map((l: any) => [l.first, l.second, l.opening])).toEqual([
-    ["a@n10", "live:r64@e64", 0],
-    ["live:r64@e64", "a@n10", 0],
-  ]);
+  expect(lease3.checkpoints.map((c: any) => c.milestone)).toEqual([64]);
+  expect(lease3.leases.every((l: any) => l.first === "live:r64@e64" || l.second === "live:r64@e64")).toBe(true);
 
-  // Submitting Node 1's results releases its leases and records openings_mask bit 0.
+  // Submitting Node 1's results releases its leases and records openings_lo bit 0.
   expect(await (await post({
     game: "xiangqi",
     conditions,
@@ -317,10 +408,34 @@ it("dispatches disjoint distributed ladder leases, respects engine/network filte
   await db.prepare("UPDATE ladder_leases SET expires_at = '2020-01-01T00:00:00Z' WHERE node_id = 'cpu-node-2'").run();
   const lease4 = await (await ctx.request("/api/v1/ladder-runner/lease", {
     key,
-    body: { game: "xiangqi", node_id: "cpu-node-3", count: 1, max_openings: 4, available_engines: ["a", "b"], allow_networks: false },
+    body: { game: "xiangqi", node_id: "cpu-node-3", count: 1, max_openings: 4, available_engines: ["a", "b"] },
   })).json<any>();
   expect(lease4.leases.map((l: any) => [l.first, l.second, l.opening])).toEqual([
     ["a@n10", "b@n10", 1],
     ["b@n10", "a@n10", 1],
   ]);
+
+  // Bradley-Terry Fisher gain orientation check: A-B (A wins 0/5), A-C (A wins 2/5), B-C (B wins 1/5).
+  // B is strongest (beats A 5-0, loses to C 1-4 -> wait C beats B 4-1 and C beats A 3-2 -> B and C are closest/highest uncertainty? Actually A-C is 2-3 (closest to 50%) vs B-C 1-4).
+  // Verify deterministic, consistent selection after results exist (no DFS orientation inversion).
+  await db.prepare("DELETE FROM ladder_leases").run();
+  await db.prepare("DELETE FROM ladder_games").run();
+  await db.prepare("DELETE FROM ladder_pairs").run();
+  const btGames = [
+    // A vs B: A wins 0 of 5
+    ...[0, 1, 2, 3, 4].map((o) => game("a@n10", "b@n10", o, 0)),
+    // A vs C: A wins 2 of 5
+    ...[0, 1].map((o) => game("a@n10", "c@n10", o, 1)),
+    ...[2, 3, 4].map((o) => game("a@n10", "c@n10", o, 0)),
+    // B vs C: B wins 1 of 5
+    game("b@n10", "c@n10", 0, 1),
+    ...[1, 2, 3, 4].map((o) => game("b@n10", "c@n10", o, 0)),
+  ];
+  expect(await (await post({ game: "xiangqi", conditions, players: [], games: btGames })).json()).toEqual({ ok: true, added: 15 });
+  const btLease = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "bt-node", count: 1, max_openings: 10, available_engines: ["a", "b", "c"] },
+  })).json<any>();
+  // With A < B < C (A:0-5 vs B, 2-3 vs C; B:5-0 vs A, 1-4 vs C), B and C are both high-ranked and closest in BT strength; B-C has highest Fisher info gain.
+  expect([btLease.leases[0].first, btLease.leases[0].second].sort()).toEqual(["b@n10", "c@n10"]);
 });

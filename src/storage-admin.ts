@@ -24,7 +24,7 @@ const listedFiles = `WITH ids(id) AS (
 
 export async function getStorage(env: Env) {
   const db = env.DB;
-  const [runs, totals, files, inventory, orphans] = await db.batch<
+  const [runs, totals, files, inventory, orphans, archives] = await db.batch<
     Record<string, unknown>
   >([
     db.prepare(
@@ -40,20 +40,27 @@ export async function getStorage(env: Env) {
     db.prepare(
       "SELECT '@orphan/'||object_key AS id,object_key,size_bytes,uploaded_at,deleting FROM storage_orphans ORDER BY uploaded_at LIMIT 500",
     ),
+    db.prepare(
+      "SELECT COUNT(*) AS files, COALESCE(SUM(size_bytes), 0) AS bytes FROM ladder_archives",
+    ),
   ]);
   const inventoryRow = inventory.results[0];
+  const archiveRow = archives.results[0] ?? { files: 0, bytes: 0 };
+  const archiveBytes = Number(archiveRow.bytes ?? 0);
+  const archiveFiles = Number(archiveRow.files ?? 0);
   const bytes = totals.results.reduce(
     (s, t) => s + Number(t.bytes),
-    Number(inventoryRow.orphan_bytes),
+    Number(inventoryRow.orphan_bytes) + archiveBytes,
   );
   const count = totals.results.reduce(
     (s, t) => s + Number(t.files),
-    Number(inventoryRow.orphan_files),
+    Number(inventoryRow.orphan_files) + archiveFiles,
   );
   return {
     total_bytes: bytes,
     total_files: count,
     monthly_usd: Math.max(0, bytes / 1e9 - 10) * 0.015,
+    ladder_archives: { files: archiveFiles, bytes: archiveBytes },
     runs: runs.results.map((r) => ({
       ...r,
       kinds: totals.results.filter((t) => t.run_id === r.id),

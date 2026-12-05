@@ -37,7 +37,7 @@ import {
 import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
-import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
+import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -448,6 +448,10 @@ app.post("/api/v1/ladder-runner/lease", async (c) =>
   leaseLadderPairs(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.get("identity"), (await readJson(c.req.raw)) ?? {}),
 );
 
+app.post("/api/v1/ladder-runner/lease/renew", async (c) =>
+  renewLadderLeases(c.env, c.get("identity"), (await readJson(c.req.raw)) ?? {}),
+);
+
 app.post("/api/v1/ladder-runner/results", async (c) => saveLadderResults(c.env, (await readJson(c.req.raw)) ?? {}));
 
 // ---------------------------------------------------------------- 管理：管理员的网页登录或管理密钥；领任务的密钥不行。用法见 docs/admin-api.md
@@ -466,20 +470,41 @@ app.get("/api/v1/admin/storage", async (c) => c.json(await getStorage(c.env)));
 app.post("/api/v1/admin/storage/cleanup", async (c) => cleanupStorage(c.env,c.get("identity"),(await readJson(c.req.raw))??{}));
 
 app.post("/api/v1/admin/ladder/archive", async (c) => {
-  const body = (await readJson<{ game?: unknown; hot_days?: unknown; max_games?: unknown }>(c.req.raw)) ?? {};
+  const rawText = await c.req.text();
+  let body: { game?: unknown; retention_days?: unknown; max_games?: unknown } = {};
+  if (rawText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+      body = parsed as { game?: unknown; retention_days?: unknown; max_games?: unknown };
+    } catch {
+      return c.json({ error: "invalid_json" }, 400);
+    }
+  }
   if (body.game !== undefined && (typeof body.game !== "string" || !GAME_CATALOG.some((g) => g.game_id === body.game))) {
     return c.json({ error: "unknown_game" }, 400);
   }
-  if (body.hot_days !== undefined && (!Number.isInteger(body.hot_days) || (body.hot_days as number) < 0 || (body.hot_days as number) > 3650)) {
-    return c.json({ error: "invalid_hot_days" }, 400);
+  if (body.retention_days !== undefined && (!Number.isInteger(body.retention_days) || (body.retention_days as number) < 0 || (body.retention_days as number) > 3650)) {
+    return c.json({ error: "invalid_retention_days" }, 400);
   }
   if (body.max_games !== undefined && (!Number.isInteger(body.max_games) || (body.max_games as number) < 1 || (body.max_games as number) > 2000)) {
     return c.json({ error: "invalid_max_games" }, 400);
   }
   const summary = await archiveLadderGames(c.env, {
     game: body.game as string | undefined,
-    hotDays: body.hot_days as number | undefined,
+    retentionDays: body.retention_days as number | undefined,
     maxGames: body.max_games as number | undefined,
+  });
+  await writeAudit(c.env.DB, c.get("identity"), "admin.ladder.archive", "ladder", (body.game as string | undefined) ?? "all", {
+    retention_days: body.retention_days ?? null,
+    max_games: body.max_games ?? null,
+    archived_games: summary.archived_games,
+    pruned_games: summary.pruned_games,
+    pinned_games: summary.pinned_games,
+    chunks: summary.chunks.length,
+    skipped_locked: summary.skipped_locked,
   });
   return c.json({ ok: true, ...summary });
 });
@@ -550,14 +575,22 @@ export default {
   async scheduled(_event, env) {
     const now=_event.scheduledTime || Date.now();
     await reconcileStorage(env,now,new Date(now).getUTCHours()===0);
-    await Promise.all([sweepExpiredLeases(env.DB), sweepExpiredLadderLeases(env.DB, now)]);
+    await Promise.all([
+      sweepExpiredLeases(env.DB),
+      sweepExpiredLadderLeases(env.DB, now).catch((err) => {
+        console.error("ladder lease sweep failed:", err);
+      }),
+    ]);
     const [deleted, archived] = await Promise.all([
       sweepArtifacts(env, now),
-      archiveLadderGames(env, { now }),
+      archiveLadderGames(env, { now }).catch((err) => {
+        console.error("ladder archive failed:", err);
+        return null;
+      }),
       compareNodes(env.DB),
     ]);
     await pruneTrainingHistory(env.DB, now);
     if (deleted) console.log(`artifact sweep: deleted ${deleted}`);
-    if (archived.archived_games) console.log(`ladder archive: archived ${archived.archived_games}, pruned ${archived.pruned_games}, pinned ${archived.pinned_games}`);
+    if (archived?.archived_games) console.log(`ladder archive: archived ${archived.archived_games}, pruned ${archived.pruned_games}, pinned ${archived.pinned_games}`);
   },
 } satisfies ExportedHandler<Env>;

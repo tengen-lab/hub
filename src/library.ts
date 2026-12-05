@@ -31,15 +31,35 @@ const SOURCE: Record<string, string> = {
   checkpoints: samples(true),
 };
 
+/** 对 rivals + ending=all，对手总胜平负从完整汇总表 ladder_pairs + 早先评测样局统计，不受热表归档裁剪影响。 */
+const RIVALS_ALL_TALLY = `SELECT opponent, SUM(wins) AS wins, SUM(draws) AS draws, SUM(losses) AS losses FROM (
+  SELECT them.name AS opponent, p.wins AS wins, p.draws AS draws, p.losses AS losses
+    FROM ladder_players us JOIN ladder_pairs p ON p.game=us.game AND p.first=us.id
+      JOIN ladder_players them ON them.id=p.second
+      JOIN training_runs r ON r.id=us.run_id AND r.status<>'archived'
+    WHERE us.game=?1 AND them.run_id IS NULL
+  UNION ALL
+  SELECT them.name AS opponent, p.losses AS wins, p.draws AS draws, p.wins AS losses
+    FROM ladder_players us JOIN ladder_pairs p ON p.game=us.game AND p.second=us.id
+      JOIN ladder_players them ON them.id=p.first
+      JOIN training_runs r ON r.id=us.run_id AND r.status<>'archived'
+    WHERE us.game=?1 AND them.run_id IS NULL
+  UNION ALL
+  SELECT opponent, score=1 AS wins, score=0.5 AS draws, score=0 AS losses FROM (${samples(false)})
+) GROUP BY opponent ORDER BY SUM(wins+draws+losses) DESC, opponent`;
+
 /** 条件都在路径里：公开接口的缓存不看查询参数。 */
 export async function getLibrary(env: Env, p: { game: string; kind: string; result: string; ending: string; opponent: string; page: string }): Promise<GameLibrary | null> {
   const all = SOURCE[p.kind];
   const page = Number(p.page);
   if (!all || !["all", "board"].includes(p.ending) || (p.result !== "all" && !(p.result in SCORE)) || !Number.isInteger(page) || page < 1 || page > 1000) return null;
   const source = p.ending === "board" ? `SELECT * FROM (${all}) WHERE ending IN ${ON_BOARD}` : all;
+  const tallySql = p.kind === "rivals" && p.ending === "all"
+    ? RIVALS_ALL_TALLY
+    : `SELECT opponent, SUM(score=1) AS wins, SUM(score=0.5) AS draws, SUM(score=0) AS losses
+      FROM (${source}) GROUP BY opponent ORDER BY COUNT(*) DESC, opponent`;
   const [tally, games] = await env.DB.batch<Record<string, unknown>>([
-    env.DB.prepare(`SELECT opponent, SUM(score=1) AS wins, SUM(score=0.5) AS draws, SUM(score=0) AS losses
-      FROM (${source}) GROUP BY opponent ORDER BY COUNT(*) DESC, opponent`).bind(p.game),
+    env.DB.prepare(tallySql).bind(p.game),
     env.DB.prepare(`SELECT g.*, r.arm FROM (${source}) g LEFT JOIN training_runs r ON r.id=g.run_id
       WHERE (?2 IS NULL OR g.score=?2) AND (?3='all' OR g.opponent=?3) ORDER BY g.at DESC, g.id LIMIT ${LIBRARY_PAGE} OFFSET ?4`)
       .bind(p.game, SCORE[p.result] ?? null, p.opponent, (page - 1) * LIBRARY_PAGE),
