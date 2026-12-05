@@ -12,7 +12,7 @@ import {
   sessionOnlineSince,
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
-import { TARGET_SHARD_SEC, learnerCanPlay, learnerRetryDelay, retryDelay } from "./dispatch";
+import { TARGET_SHARD_SEC, learnerCanPlay, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
@@ -205,8 +205,9 @@ function toRunSummary(run: TrainingRunRow) {
 }
 
 function recordLearnerSpeed(db: D1Database, run: string, node: string, seconds: number) {
+  // Winsorize single-round network/retry spikes at 2x existing EMA so one transient stall never distorts scheduling.
   return db.prepare(`INSERT INTO node_run_speeds (run_id,node_id,learner_seconds) VALUES (?1,?2,?3)
-    ON CONFLICT(run_id,node_id) DO UPDATE SET learner_seconds=COALESCE(learner_seconds*0.75 + ?3*0.25, ?3)`).bind(run,node,seconds);
+    ON CONFLICT(run_id,node_id) DO UPDATE SET learner_seconds=COALESCE(learner_seconds*0.75 + MIN(?3, learner_seconds*2.0)*0.25, ?3)`).bind(run,node,seconds);
 }
 
 function fixedScore(matches: {kind:string;score:number}[]) {
@@ -1362,7 +1363,13 @@ export async function leaseNextTask(
         }
       }
       const playEvals = holding && wantedRoles.has("learner") && sustainedRowsPerSec > 0
-        ? Math.max(32000, Math.min(targetEvals, Math.ceil(Math.max(1, supply.needed_rows - supply.pending_rows - supply.in_flight_rows) * evalsPerRow)))
+        ? learnerGapEvals(
+            targetEvals,
+            ownSeconds,
+            ownerEta,
+            Math.max(0, supply.needed_rows - supply.pending_rows - supply.in_flight_rows),
+            evalsPerRow,
+          )
         : targetEvals;
       const estPlaySec = targetEvals > 0 ? ((ownSeconds ?? TARGET_SHARD_SEC) * playEvals) / targetEvals : ownSeconds;
       if (holding && wantedRoles.has("learner") && !learnerCanPlay(ownerEta, estPlaySec)) {
@@ -2077,6 +2084,8 @@ export async function completeLease(
     const actors = summarizeActors(ingested.map(v=>({...byId.get(v.shard_id)!,evals_verified:v.evals_verified,games_verified:v.games_verified})),run.current_round);
     const roundTelemetry=JSON.stringify({learner:telemetry,actors,before_learning:run.learned_at
       ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null});
+    const retryOverhead = timings?.deliver_retries?.seconds ?? 0;
+    const cleanElapsed = Math.max(0.001, elapsed - retryOverhead);
     const isColdStartRound = payload.session_id === null && newRound > 1;
     const coldOverhead =
       (timings?.download ?? 0) +
@@ -2084,10 +2093,11 @@ export async function completeLease(
       (timings?.load_model ?? 0) +
       (timings?.compile ?? 0);
     const learnerSpeedSample = isColdStartRound
-      ? coldOverhead > 0 && elapsed > coldOverhead + 1
-        ? elapsed - coldOverhead
+      ? coldOverhead > 0 && cleanElapsed > coldOverhead + 1
+        ? cleanElapsed - coldOverhead
         : null
-      : elapsed;
+      : cleanElapsed;
+    const roundSpeedSample = learnerSpeedSample ?? cleanElapsed;
     const stmts = [
       up.commit,
       ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(observations.results.filter(s=>s.credited).map(s=>s.id))),
@@ -2103,7 +2113,7 @@ export async function completeLease(
              latest_actor_is_delta = ?, latest_actor_anchor_key = ?, latest_actor_anchor_sha256 = ?,
              latest_actor_anchor_size = ?, latest_actor_anchor_round = ?,
              session_id=?, session_node=?, learned_at=?,
-             round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + ? * 0.25, ?) END,
+             round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + MIN(?, round_seconds * 2.0) * 0.25, ?) END,
              rows_per_round=CASE WHEN ?=1 THEN rows_per_round ELSE COALESCE(rows_per_round * 0.75 + ? * 0.25, ?) END,
              latest_resume_key = COALESCE(?, latest_resume_key),
              latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
@@ -2127,7 +2137,7 @@ export async function completeLease(
         nextAnchorSha,
         nextAnchorSize,
         nextAnchorRound,
-        releaseOnSyncResume ? null : sessionId, releaseOnSyncResume ? null : lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
+        releaseOnSyncResume ? null : sessionId, releaseOnSyncResume ? null : lease.node_id, nowIso, newRound, roundSpeedSample, roundSpeedSample, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
         payload.upload_resume ? nowIso : null,
         lease.leased_at,

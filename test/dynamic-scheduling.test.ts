@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { learnerCanPlay, learnerGapEvals } from "../src/dispatch";
 import {
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
@@ -216,20 +217,55 @@ describe("dynamic cluster planner (unit)", () => {
     expect(capped.maxConcurrency).toBe(1);
     expect(capped.shouldYield).toBe(true);
 
-    // When actor supply has >= 25% surplus (e.g. slower 52s learner, 4 actors > 395 r/s) and >= 3 pending,
-    // concurrency expands to 2.
+    // When actor supply has >= 25% surplus (e.g. 4070tis measured at 64s/round, 4 actors ~374 r/s vs 256 r/s demand)
+    // and >= 3 pending, concurrency expands to 2.
     const expanded = planEvaluation({
       requestingNode: nodes.find((n) => n.id === "2080-0")!,
-      allNodes: nodes.filter((n) => n.id !== "a100"),
+      allNodes: nodes
+        .filter((n) => n.id !== "a100")
+        .map((n) => (n.id === "4070tis" ? { ...n, learner_seconds: 64 } : n)),
       runStatus: "active",
       activeEvalCount: 1,
       pendingEvalCount: 3,
       rowsPerRound: 16384,
-      roundSeconds: 60,
+      roundSeconds: 64,
       priors,
       reservedLearnerId: "4070tis",
     });
     expect(expanded.maxConcurrency).toBe(2);
+
+    // Even if training_runs.round_seconds was inflated to 150s by a network spike, planEvaluation
+    // uses the reserved A100's real speed (~32.7s) and keeps eval concurrency capped at 1!
+    const immuneToSpike = planEvaluation({
+      requestingNode: nodes.find((n) => n.id === "2080-0")!,
+      allNodes: nodes,
+      runStatus: "active",
+      activeEvalCount: 0,
+      pendingEvalCount: 4,
+      rowsPerRound: 16384,
+      roundSeconds: 150,
+      priors,
+      reservedLearnerId: "a100",
+    });
+    expect(immuneToSpike.maxConcurrency).toBe(1);
+  });
+
+  it("sizes big-VRAM learner gap shards cleanly without wasteful 3s micro-shards", () => {
+    // A100: targetEvals = 262144 in 27.3s (~9602 evals/s).
+    const targetEvals = 262144;
+    const ownSec = 27.3;
+    // Short 10s wait with 0 unassigned deficit -> minUsefulEvals (~12s) -> learnerCanPlay(10, 12) = false (wait cleanly!).
+    const shortGap = learnerGapEvals(targetEvals, ownSec, 10, 0, 32);
+    const shortSec = (ownSec * shortGap) / targetEvals;
+    expect(shortSec).toBeGreaterThanOrEqual(11.9);
+    expect(learnerCanPlay(10, shortSec)).toBe(false);
+
+    // 25s wait with 0 unassigned deficit -> fills ~65% (~16.25s = ~156k evals) -> fits comfortably!
+    const midGap = learnerGapEvals(targetEvals, ownSec, 25, 0, 32);
+    const midSec = (ownSec * midGap) / targetEvals;
+    expect(midSec).toBeGreaterThan(15);
+    expect(midSec).toBeLessThan(18);
+    expect(learnerCanPlay(25, midSec)).toBe(true);
   });
 });
 
@@ -981,5 +1017,37 @@ describe("dynamic scheduling end-to-end (D1)", () => {
     const replayed = await (await ctx.request(`/api/v1/tasks/${play.lease_id}/complete`, { key: extActor.key, body: completeBody })).json() as any;
     expect(replayed.next.discard_sessions).toEqual([run.id]);
     expect(replayed.next.lease.lease_id).toBe(firstComplete.next.lease.lease_id);
+  });
+
+  it("winsorizes single-round network stall spikes in learner_seconds and round_seconds EMA", async () => {
+    const { ctx, run, learner, actor } = await setup({ milestone_interval: 16 });
+    const v12 = await registerWithHardware(ctx, learner.key, "4070tis", ["learner"], "NVIDIA GeForce RTX 4070 Ti SUPER", 16375);
+    await learnRound(ctx, v12);
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds) VALUES(?,?,60)").bind(run.id, v12.nodeId),
+      ctx.env.DB.prepare("UPDATE training_runs SET round_seconds=60 WHERE id=?").bind(run.id),
+    ]);
+
+    // Simulate round 2 taking 720s due to an evening upload stall.
+    await playShard(ctx, actor);
+    const r2 = (await pollNode(ctx, v12, ["learner"])).lease;
+    const stallStart = new Date(Date.now() - 720_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE task_leases SET leased_at=? WHERE id=?").bind(stallStart, r2.lease_id).run();
+    await prepareRound(ctx, v12, r2);
+    expect((await complete(ctx, v12, r2.lease_id, {
+      kind: "learn_done",
+      rows_added: 1024,
+      samples_trained: 4096,
+      session_id: r2.sessionId,
+      shard_verdicts: r2.payload.shards.map((s: any) => verdict(s.shard_id)),
+    })).status).toBe(200);
+
+    // Without winsorization EMA would jump to 60*0.75 + 720*0.25 = 225s; with 2x cap it stays <= 75s!
+    const sp = await ctx.env.DB.prepare("SELECT learner_seconds FROM node_run_speeds WHERE run_id=? AND node_id=?").bind(run.id, v12.nodeId).first<number>("learner_seconds");
+    const rs = await ctx.env.DB.prepare("SELECT round_seconds FROM training_runs WHERE id=?").bind(run.id).first<number>("round_seconds");
+    expect(sp!).toBeGreaterThan(70);
+    expect(sp!).toBeLessThanOrEqual(76);
+    expect(rs!).toBeGreaterThan(70);
+    expect(rs!).toBeLessThanOrEqual(76);
   });
 });

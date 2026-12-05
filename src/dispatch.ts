@@ -62,6 +62,38 @@ export function nextBatchEta(
     : Infinity;
 }
 
+export const MIN_LEARNER_GAP_SEC = 12;
+export const LEARNER_GAP_FILL_FRACTION = 0.65;
+
+/**
+ * Size a self-play gap shard for a resident learner waiting on external actors:
+ * - When unassigned deficit rows remain, match the deficit (floored at >=12s useful play when speed is known).
+ * - When external in-flight shards already cover needed_rows (deficit=0) but won't land for `ownerEta`,
+ *   fill `LEARNER_GAP_FILL_FRACTION` of `ownerEta` instead of collapsing to a 32k-eval micro-shard.
+ */
+export function learnerGapEvals(
+  targetEvals: number,
+  ownSeconds: number | null,
+  ownerEta: number,
+  missingUnassignedRows: number,
+  evalsPerRow: number,
+): number {
+  const hasKnownSpeed = ownSeconds !== null && ownSeconds > 0 && targetEvals > 0;
+  const ownEvalsPerSec = hasKnownSpeed ? targetEvals / ownSeconds : null;
+  const minUsefulEvals = ownEvalsPerSec !== null
+    ? Math.max(32000, Math.round(MIN_LEARNER_GAP_SEC * ownEvalsPerSec))
+    : 32000;
+  if (missingUnassignedRows > 0) {
+    const deficitEvals = Math.ceil(missingUnassignedRows * evalsPerRow);
+    return Math.max(minUsefulEvals, Math.min(targetEvals, deficitEvals));
+  }
+  if (ownEvalsPerSec !== null && Number.isFinite(ownerEta) && ownerEta > 0) {
+    const etaEvals = Math.round(ownerEta * LEARNER_GAP_FILL_FRACTION * ownEvalsPerSec);
+    return Math.max(minUsefulEvals, Math.min(targetEvals, etaEvals));
+  }
+  return Math.max(minUsefulEvals, Math.min(targetEvals, 32000));
+}
+
 export function learnerCanPlay(eta: number, ownSeconds: number | null) {
   return eta === Infinity || (ownSeconds !== null && eta > ownSeconds * 1.25);
 }

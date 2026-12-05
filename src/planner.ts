@@ -511,7 +511,14 @@ export function planEvaluation(input: {
   }
 
   const totalOnline = input.allNodes.length;
-  const learnerRate = 1 / Math.max(1, input.roundSeconds ?? DEFAULT_LEARNER_SEC);
+  const reservedLearner = input.reservedLearnerId
+    ? input.allNodes.find((n) => n.id === input.reservedLearnerId) ?? null
+    : null;
+  const reservedLearnerSec = reservedLearner
+    ? estimateLearnerSpeed(reservedLearner, input.priors).seconds
+    : null;
+  const effectiveRoundSec = reservedLearnerSec ?? input.roundSeconds ?? DEFAULT_LEARNER_SEC;
+  const learnerRate = 1 / Math.max(1, effectiveRoundSec);
   const nonLearnerActorRps = input.allNodes
     .filter(
       (n) =>
