@@ -3,7 +3,7 @@ import type { Identity } from "./auth";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
 import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
-import { LADDER_TARGET_PM, ladderErrors } from "./ladder-rating";
+import { ladderErrors, preciseEnough } from "./ladder-rating";
 import { issueBlobDownloadUrl } from "./storage";
 import type { Env } from "./types";
 import { xiangqiEnding } from "./xiangqi";
@@ -154,7 +154,7 @@ type LadderCheckpointRow = { run_id: string; title: string; arm: string; seed: n
 
 /**
  * 每条在练的线给天梯机一份权重：已经上榜的最新一代还有哪一档没定级（不到 LADDER_MIN_GAMES 盘，
- * 或分数误差大于 LADDER_TARGET_PM），就继续给它；都定级了，或文件已失效，或上榜超过 LADDER_HOLD_MS，
+ * 或误差没缩到目标，见 preciseEnough），就继续给它；都定级了，或文件已失效，或上榜超过 LADDER_HOLD_MS，
  * 才换成最近一个评测完成、文件还在的权重。误差和网页用同一种算法，pool 是调用方已读出的选手和战绩。
  * 里程碑每 16 轮评测一次，来一个换一个的话每一代都定不了级。archived 是已归档、不再安排对局的线。
  */
@@ -168,42 +168,37 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
     db.prepare("SELECT id FROM training_runs WHERE game=?1 AND status='archived'").bind(game),
     db.prepare(`SELECT ${columns} FROM training_runs r JOIN eval_results e ON e.id=(${usable} ORDER BY x.milestone DESC LIMIT 1)
       WHERE r.game=?1 AND r.status='active'`).bind(game),
-    // 每条线已上榜的最高一代，各档里盘数最少的一档下了几盘，以及最早一档的上榜时间。
+    // 每条线已上榜的最高一代，和它最早一档的上榜时间。
     db.prepare(`WITH top AS (
         SELECT run_id, MAX(milestone) AS milestone FROM ladder_players
-        WHERE game=?1 AND run_id IS NOT NULL AND milestone IS NOT NULL GROUP BY run_id),
-      tiers AS (
-        SELECT p.run_id, MIN(p.created_at) AS entered_at,
-          MIN((SELECT COALESCE(SUM(q.wins+q.draws+q.losses),0) FROM ladder_pairs q WHERE q.game=?1 AND (q.first=p.id OR q.second=p.id))) AS fewest
-        FROM ladder_players p JOIN top t ON t.run_id=p.run_id AND t.milestone=p.milestone
-        WHERE p.game=?1 GROUP BY p.run_id)
-      SELECT ${columns}, s.entered_at, s.fewest
-      FROM top t JOIN tiers s ON s.run_id=t.run_id
+        WHERE game=?1 AND run_id IS NOT NULL AND milestone IS NOT NULL GROUP BY run_id)
+      SELECT ${columns},
+        (SELECT MIN(p.created_at) FROM ladder_players p WHERE p.game=?1 AND p.run_id=t.run_id AND p.milestone=t.milestone) AS entered_at
+      FROM top t
       JOIN training_runs r ON r.id=t.run_id AND r.game=?1 AND r.status='active'
       JOIN eval_results e ON e.id=(${usable} AND x.milestone=t.milestone ORDER BY x.id DESC LIMIT 1)`).bind(game),
   ]);
-  const held = new Map((onLadder.results as (LadderCheckpointRow & { entered_at: string; fewest: number })[]).map((h) => [h.run_id, h]));
-  type Held = LadderCheckpointRow & { entered_at: string; fewest: number };
-  const strip = ({ entered_at: _entered, fewest: _fewest, ...row }: Held): LadderCheckpointRow => row;
-  const decisions = (newest.results as LadderCheckpointRow[]).map((latest) => {
-    const h = held.get(latest.run_id);
-    if (!h || h.milestone >= latest.milestone || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) return { offer: latest };
-    if (h.fewest < LADDER_MIN_GAMES) return { offer: strip(h) };
-    return { offer: latest, unless: h };
-  });
-  let errors: Map<string, number> | undefined;
+  const held = new Map((onLadder.results as (LadderCheckpointRow & { entered_at: string })[]).map((h) => [h.run_id, h]));
+  let errors: ReturnType<typeof ladderErrors> | undefined;
+  let games: Map<string, number> | undefined;
   const offers: LadderCheckpointRow[] = [];
-  for (const d of decisions) {
-    if (!d.unless) {
-      offers.push(d.offer);
+  for (const latest of newest.results as LadderCheckpointRow[]) {
+    const h = held.get(latest.run_id);
+    if (!h || h.milestone >= latest.milestone || !(now - Date.parse(h.entered_at) < LADDER_HOLD_MS)) {
+      offers.push(latest);
       continue;
     }
     pool ??= await readRatingPool(db, game);
-    errors ??= ladderErrors(pool.players.map((p) => p.id), pool.pairs);
-    const h = d.unless;
+    if (!games) {
+      games = new Map();
+      for (const p of pool.pairs) for (const id of [p.first, p.second]) games.set(id, (games.get(id) ?? 0) + p.wins + p.draws + p.losses);
+    }
     const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone);
-    const rated = tiers.length > 0 && tiers.every((p) => (errors!.get(p.id) ?? Infinity) <= LADDER_TARGET_PM);
-    offers.push(rated ? d.offer : strip(h));
+    const counted = tiers.length > 0 && tiers.every((p) => (games!.get(p.id) ?? 0) >= LADDER_MIN_GAMES);
+    errors ??= counted ? ladderErrors(pool.players.map((p) => p.id), pool.pairs) : undefined;
+    const rated = counted && tiers.every((p) => preciseEnough(errors!.get(p.id)));
+    const { entered_at: _entered, ...row } = h;
+    offers.push(rated ? latest : row);
   }
   return {
     archived: (archived.results as { id: string }[]).map((r) => r.id),

@@ -1,9 +1,14 @@
 // 公开天梯的算分，网页和 Hub 共用一份：Hub 按它判断天元的一代何时定级、可以换下一代。
-import { ELO, fit, type Obs } from "./bradley-terry";
+import { ELO, fit, sigmoid, type Obs } from "./bradley-terry";
 import type { LadderPair } from "./domain";
 
-/** 一名选手的分数误差（约 95% 的半宽，相对全榜平均）缩到这么小，Hub 才换天元的下一代上榜。 */
+/** 一名选手的分数误差（约 95% 的半宽，相对全榜平均，即网页上的 ±）缩到这么小，Hub 才换天元的下一代上榜。 */
 export const LADDER_TARGET_PM = 50;
+/**
+ * 或者只由它自己的对局决定的那部分误差（把对手分数当作已知）缩到这么小。剩下的误差来自对手本身的分数，
+ * 这一代再多下也缩不掉：实力相近的对手各下满一组后，±50 可能要很多盘才到，或者到不了。
+ */
+export const LADDER_TARGET_OWN_PM = 40;
 
 /**
  * 只排和多数选手连得上的选手（没有共同对手的分数无从比较），按 ids 的顺序；
@@ -45,15 +50,28 @@ export function ladderObservations(ids: string[], pairs: Pick<LadderPair, "first
   return { ids: rated, index, obs };
 }
 
-/** 给每名连得上的选手算分数误差（Elo，约 95% 半宽，相对全榜平均）。连不上或不到两人时为空。 */
+/**
+ * 给每名连得上的选手算分数误差（Elo，约 95% 半宽）：board 相对全榜平均，和网页一致；
+ * own 只算这名选手自己的对局提供的信息 Σ nᵢⱼ·pᵢⱼ·(1−pᵢⱼ)。连不上或不到两人时为空。
+ */
 export function ladderErrors(ids: string[], pairs: Pick<LadderPair, "first" | "second" | "wins" | "draws" | "losses">[]) {
   const { ids: rated, obs } = ladderObservations(ids, pairs);
-  const errors = new Map<string, number>();
+  const errors = new Map<string, { board: number; own: number }>();
   if (rated.length < 2) return errors;
-  const { contrast } = fit(rated.length, rated.length, obs, 0);
-  rated.forEach((id, i) => errors.set(id, halfWidth(contrast, i, rated.length)));
+  const { scores, contrast } = fit(rated.length, rated.length, obs, 0);
+  const information = new Float64Array(rated.length);
+  for (const o of obs) {
+    const p = sigmoid(scores[o.first] - scores[o.second]);
+    information[o.first] += o.games * p * (1 - p);
+    information[o.second] += o.games * p * (1 - p);
+  }
+  rated.forEach((id, i) => errors.set(id, { board: halfWidth(contrast, i, rated.length), own: (2 * ELO) / Math.sqrt(information[i]) }));
   return errors;
 }
+
+/** 一档定级了：盘数够，误差缩到目标以内。 */
+export const preciseEnough = (e: { board: number; own: number } | undefined) =>
+  e !== undefined && (e.board <= LADDER_TARGET_PM || e.own <= LADDER_TARGET_OWN_PM);
 
 export const halfWidth = (contrast: (weight: (k: number) => number) => number, i: number, n: number) =>
   2 * Math.sqrt(contrast((k) => Number(k === i) - 1 / n)) * ELO;
