@@ -1,7 +1,7 @@
 import { type QueryKey, useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
-import { meQuery, overviewQuery, POLL_MS, roundGamesQuery, roundsQuery, runGamesQuery, runTimingQuery } from "./api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { meQuery, overviewQuery, POLL_MS, queryClient, roundGamesQuery, roundsQuery, runGamesQuery, runTimingQuery } from "./api";
 import { demoData, isDemoId } from "./demo";
 import { autoRefresh, demoMode, useStore } from "./store";
 import { fill } from "./training";
@@ -68,8 +68,20 @@ function useRunPart<T, K extends QueryKey>(options: UseQueryOptions<T, Error, T,
 
 export const useRunTiming = (id: string) =>
   useRunPart(runTimingQuery(id), import.meta.env.DEV && isDemoId(id) ? { data: demoData().timing[id] } : null, true);
-export const useRunGames = (id: string) =>
-  useRunPart(runGamesQuery(id), import.meta.env.DEV && isDemoId(id) ? { data: demoData().games[id] } : null, true);
+/**
+ * 整条线的样局只在评测完成时才会变，不按 30 秒轮询：
+ * done 是档案里已完成评测的标记（档案本身照常轮询），它变了才重取。
+ */
+export function useRunGames(id: string, done: string) {
+  const part = useRunPart(runGamesQuery(id), import.meta.env.DEV && isDemoId(id) ? { data: demoData().games[id] } : null, false);
+  const seen = useRef(done);
+  useEffect(() => {
+    if (seen.current === done) return;
+    seen.current = done;
+    void queryClient.invalidateQueries({ queryKey: runGamesQuery(id).queryKey, exact: true });
+  }, [id, done]);
+  return part;
+}
 /** 一轮评测完成后样局不再变，不轮询。 */
 export const useRoundGames = (id: string, milestone: number) =>
   useRunPart(roundGamesQuery(id, milestone), import.meta.env.DEV && isDemoId(id)

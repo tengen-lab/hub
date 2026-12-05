@@ -406,7 +406,8 @@ function Train({ d, demo }: { d: RunDetail; demo: boolean }) {
 
 /** 样局不在档案里，打开这一页才取。 */
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
-  const { data, error, isPending } = useRunGames(d.run.id);
+  const done = d.evals.filter((e) => e.status === "completed").map((e) => e.milestone).join(",");
+  const { data, error, isPending } = useRunGames(d.run.id, done);
   const rounds = useMemo(() => {
     const by = new Map<number, Kifu[]>();
     for (const it of collectKifu(data ? [{ run: d.run, games: data }] : [])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
