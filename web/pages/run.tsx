@@ -2,7 +2,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { api, ApiError, runQuery } from "../api";
+import { api, ApiError, ladderQuery, runQuery } from "../api";
 import { gameSpec } from "../boards";
 import { Chart, type ChartSpec } from "../components/chart";
 import { GameSummary } from "../components/game-summary";
@@ -13,7 +13,8 @@ import { demoData, isDemoId } from "../demo";
 import { int, parseJson, pct, roundText, STATUS } from "../format";
 import { useMe, useOverview, usePoll, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
-import { checkpointHistory, ladderPools } from "../ladder";
+import { type CheckpointHistory, checkpointHistory, ladderPools } from "../ladder";
+import { buildPublicBoard, outsidePoints } from "../public-ladder";
 import { demoMode, replay } from "../store";
 import {
   anchorText,
@@ -376,7 +377,19 @@ const TABS = [
 export type RunTab = (typeof TABS)[number][0];
 
 
-const Train = ({ d, demo }: { d: RunDetail; demo: boolean }) => <RunTraining d={d} history={useHistory(d, demo)} />;
+/** 公开天梯上这条线定级了的各代，平移到内部天梯分的刻度上，叠在训练页的天梯分图上。 */
+function useOutside(d: RunDetail, history: CheckpointHistory | null) {
+  const { data } = useQuery({ ...ladderQuery(d.run.game), staleTime: 60_000 });
+  return useMemo(() => {
+    const budget = history?.points[0]?.budget ?? null;
+    return outsidePoints(data ? buildPublicBoard(data) : null, d.run.id, budget, history?.points ?? []);
+  }, [data, d.run.id, history]);
+}
+
+function Train({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const history = useHistory(d, demo);
+  return <RunTraining d={d} history={history} outside={useOutside(d, history)} />;
+}
 
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
   const rounds = useMemo(() => {

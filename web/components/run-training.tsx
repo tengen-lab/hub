@@ -2,6 +2,7 @@
 import { type ReactNode, useMemo, useState } from "react";
 import { cnText, fmtP, int, parseJson, pct } from "../format";
 import type { CheckpointHistory } from "../ladder";
+import type { OutsidePoint } from "../public-ladder";
 import { splitLossIsSynthetic } from "../strength";
 import { useZoom } from "../hooks";
 import { bins, hourly, type Learning, reuse, within } from "../training";
@@ -69,7 +70,7 @@ function Kpis({ d, ms }: { d: RunDetail; ms: RoundMetric[] }) {
 // ---------------------------------------------------------------- 图
 
 const ABOUT: Record<string, string> = {
-  "t-ladder": "和历代权重混战排出的分数，最能说明有没有变强。浅色带是误差。",
+  "t-ladder": "和历代权重混战排出的分数，只和自己的旧版本比，涨幅会偏大，用来看有没有在进步。另一种颜色的点是同一代在公开天梯上对外部引擎的分数，最早一个点对齐到这条线；两者拉开多少，就是内部分数多涨了多少。浅色带和竖线是误差。",
   "t-loss": "猜着法和猜胜负的总误差。损失走平而天梯分还在涨，不用担心；两个都走平才要查。红点是一步都没更新的轮次。",
   "t-policy": "猜下一手的误差，越低越好。棋谱变难时会暂时回升。",
   "t-value": "猜胜负的误差，越低越好。棋风突然变化时会鼓起来，再学回去。",
@@ -119,7 +120,7 @@ const Swatches = ({ items }: { items: { name: string; cls: string; value: ReactN
   <span className="plot-key">{items.map((i) => <span key={i.name}><i className={`key ${i.cls}`} />{i.name} <b>{i.value}</b></span>)}</span>
 );
 
-export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointHistory | null }) {
+export function RunTraining({ d, history, outside = [] }: { d: RunDetail; history: CheckpointHistory | null; outside?: OutsidePoint[] }) {
   const [axis, setAxis] = useState<AxisKey>(() => parseJson<AxisKey>(localStorage.getItem(SAVED), "round"));
   const [at, setAt] = useState<number | null>(null);
   // 放大的范围记轮次，换横轴后还是同一段
@@ -182,10 +183,12 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
       };
     };
 
-    const ladder = (history?.points ?? []).flatMap((p) => {
+    const placed = <P extends { milestone: number }>(points: P[]) => points.flatMap((p) => {
       const i = ms.findIndex((m) => m.round >= p.milestone);
       return i < 0 || ms[0].round > p.milestone ? [] : [{ ...p, x: xs[i] }];
     });
+    const ladder = placed(history?.points ?? []);
+    const versus = ladder.length > 1 ? placed(outside) : [];
     const synthetic = splitLossIsSynthetic(ms);
     const total = ms.map((m) => m.loss_total);
     const times = reuse(ms);
@@ -224,15 +227,21 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
       },
       progress: fit([
         ladder.length > 1 ? {
-          id: "t-ladder", title: "天梯分", height: 200,
+          id: "t-ladder", title: versus.length ? "天梯分：内部 · 对外部引擎" : "天梯分", height: 200,
           spec: {
-            ...base, yFmt: int, series: [{ cls: "ink", dots: true, band: true, points: ladder.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm, open: !p.confident })) }],
-            tipTitle: (x: number) => `第${ladder.find((p) => p.x === x)?.milestone ?? ""}轮`,
+            ...base, yFmt: int, series: [
+              { cls: "ink", dots: true, band: true, points: ladder.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm, open: !p.confident })) },
+              ...(versus.length ? [{ cls: "s2", dots: true, points: versus.map((p) => ({ x: p.x, y: p.elo, lo: p.elo - p.pm, hi: p.elo + p.pm })) }] : []),
+            ],
+            tipTitle: (x: number) => `第${(ladder.find((p) => p.x === x) ?? versus.find((p) => p.x === x))?.milestone ?? ""}轮`,
           },
           read: (x: number) => {
             const i = ladder.findIndex((p) => p.x === x);
             const gain = i > 0 ? ladder[i].elo - ladder[i - 1].elo : null;
-            return <>{int(ladder[i].elo)}{gain !== null && <small>{signed(gain)}</small>}</>;
+            const own = i < 0 ? "—" : <>{int(ladder[i].elo)}{gain !== null && <small>{signed(gain)}</small>}</>;
+            const o = versus.find((p) => p.x === x);
+            if (!versus.length) return own;
+            return <Swatches items={[{ name: "内部", cls: "ink", value: own }, { name: "对外部引擎", cls: "s2", value: o ? int(o.elo) : "—" }]} />;
           },
         } : null,
         { ...one("t-loss", "总损失", total, f3, { alerts: idle })!, height: 200 },
@@ -264,7 +273,7 @@ export function RunTraining({ d, history }: { d: RunDetail; history: CheckpointH
         ])!, full: true } : null,
       ]),
     };
-  }, [ms, key, rounds, setRounds, history, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
+  }, [ms, key, rounds, setRounds, history, outside, d.notices, d.active_leases, d.recent_tasks, d.run.reuse, d.run.max_model_lag_rounds]);
 
   if (!plots) return <p className="quiet">学习节点完成第 1 轮后，这里会出现曲线。</p>;
   const draw = (list: Omit<Parameters<typeof Plot>[0], "cursor" | "about" | "onZoom">[]) =>

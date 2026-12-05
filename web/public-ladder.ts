@@ -3,7 +3,7 @@ import type { LadderPlayer, PublicLadder } from "./types";
 import { int } from "./format";
 import { ELO, fit } from "../src/bradley-terry";
 import { LADDER_MIN_GAMES } from "../src/domain";
-import { halfWidth, ladderObservations } from "../src/ladder-rating";
+import { halfWidth, ladderObservations, ratedPairs } from "../src/ladder-rating";
 
 /** 每个棋种固定一名 0 分选手，榜单增减选手时分数不会整体平移。 */
 const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
@@ -70,7 +70,9 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
       games: old.games + wins + draws + losses, wins: old.wins + wins, draws: old.draws + draws, losses: old.losses + losses,
     });
   };
-  for (const p of data.pairs) {
+  // 天元权重之间的对局不算分，也不列进战绩，和 Hub 判断换代一致。
+  const pairs = ratedPairs(data.players, data.pairs);
+  for (const p of pairs) {
     if (!records.has(p.first) || !records.has(p.second)) continue;
     add(p.first, p.second, p.wins, p.draws, p.losses);
     add(p.second, p.first, p.losses, p.draws, p.wins);
@@ -78,7 +80,7 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     spent.set(p.second, (spent.get(p.second) ?? 0) + p.second_ms);
   }
   // 只排和多数选手连得上的：没有共同对手的分数无从比较。和 Hub 判断换代用同一份观测。
-  const linked = ladderObservations(data.players.map((p) => p.id), data.pairs);
+  const linked = ladderObservations(data.players, data.pairs);
   if (linked.ids.length < 2) return null;
   const byId = new Map(data.players.map((p) => [p.id, p]));
   const ids = linked.ids.map((id) => byId.get(id)!);
@@ -132,7 +134,7 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     families,
     players: new Map(players.map((p) => [p.id, p])),
     zero: players[zero],
-    games: data.pairs.reduce((s, p) => s + p.wins + p.draws + p.losses, 0),
+    games: pairs.reduce((s, p) => s + p.wins + p.draws + p.losses, 0),
     low: Math.min(...shown.map((p) => p.elo)),
     high: Math.max(...shown.map((p) => p.elo)),
   };
@@ -161,3 +163,27 @@ export function thinkTime(ms: number): [string, string] {
 export const versionText = (p: LadderPlayer) => (p.milestone === null ? p.version : `第${p.milestone}轮`);
 /** 按分差预期的得分率。 */
 export const expected = (gap: number) => 1 / (1 + 10 ** (-gap / 400));
+
+/** 公开天梯上一条训练线已定级的一代，分数平移到内部天梯的刻度上。 */
+export interface OutsidePoint {
+  milestone: number;
+  elo: number;
+  pm: number;
+}
+
+/**
+ * 训练页的天梯分图上叠加的公开天梯分数：这条线定级了的各代，只取和内部评测同样计算量（evals budget）的那档。
+ * 两种分数的零点不同，把最早一代平移到内部分数上（那一代内部没有分数时用最近的一代），之后两条线拉开多少，
+ * 就是内部分数（只和自己的旧版本比）比对外部引擎的实际进步多涨了多少。
+ */
+export function outsidePoints(board: PublicBoard | null, runId: string, budget: number | null, inside: { milestone: number; elo: number }[]): OutsidePoint[] {
+  if (!board || budget === null || !inside.length) return [];
+  const rated = [...board.players.values()]
+    .filter((p) => p.run_id === runId && p.milestone !== null && p.search_limit === `evals ${budget}` && !p.provisional)
+    .sort((a, b) => a.milestone! - b.milestone!);
+  if (!rated.length) return [];
+  const first = rated[0].milestone!;
+  const near = inside.reduce((a, b) => (Math.abs(b.milestone - first) < Math.abs(a.milestone - first) ? b : a));
+  const shift = near.elo - rated[0].elo;
+  return rated.map((p) => ({ milestone: p.milestone!, elo: p.elo + shift, pm: p.pm }));
+}

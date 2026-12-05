@@ -3,7 +3,7 @@ import type { Identity } from "./auth";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
 import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
-import { ladderErrors, preciseEnough } from "./ladder-rating";
+import { ladderErrors, preciseEnough, ratedPairs, sameFamily } from "./ladder-rating";
 import { issueBlobDownloadUrl } from "./storage";
 import type { Env } from "./types";
 import { xiangqiEnding } from "./xiangqi";
@@ -193,11 +193,12 @@ export async function ladderCheckpoints(env: Env, origin: string, game: string, 
     pool ??= await readRatingPool(db, game);
     if (!games) {
       games = new Map();
-      for (const p of pool.pairs) for (const id of [p.first, p.second]) games.set(id, (games.get(id) ?? 0) + p.wins + p.draws + p.losses);
+      // 天元权重之间的对局不算分，也不算进定级要的盘数。
+      for (const p of ratedPairs(pool.players, pool.pairs)) for (const id of [p.first, p.second]) games.set(id, (games.get(id) ?? 0) + p.wins + p.draws + p.losses);
     }
     const tiers = pool.players.filter((p) => p.run_id === h.run_id && p.milestone === h.milestone);
     const counted = tiers.length > 0 && tiers.every((p) => (games!.get(p.id) ?? 0) >= LADDER_MIN_GAMES);
-    errors ??= counted ? ladderErrors(pool.players.map((p) => p.id), pool.pairs) : undefined;
+    errors ??= counted ? ladderErrors(pool.players, pool.pairs) : undefined;
     const rated = counted && tiers.every((p) => preciseEnough(errors!.get(p.id)));
     const { entered_at: _entered, ...row } = h;
     offers.push(rated ? latest : row);
@@ -538,6 +539,8 @@ export async function leaseLadderPairs(
       .map((p) => p.id),
   );
 
+  // 天元权重之间不安排对局，已有的也不拿来估分，和网页、换代判断一致。
+  const ours = sameFamily(allPlayers);
   const dirKey = (a: string, b: string) => JSON.stringify([a, b]);
   const uKey = (a: string, b: string) => JSON.stringify(a < b ? [a, b] : [b, a]);
   const maskMap = new Map<string, { lo: bigint; hi: bigint }>();
@@ -549,6 +552,7 @@ export async function leaseLadderPairs(
       lo: BigInt(row.openings_lo || "0"),
       hi: BigInt(row.openings_hi || "0"),
     });
+    if (ours(row.first, row.second)) continue;
     const uk = uKey(row.first, row.second);
     const cur = undirectedTotals.get(uk) ?? { score: 0, games: 0 };
     const n = row.wins + row.draws + row.losses;
@@ -563,6 +567,7 @@ export async function leaseLadderPairs(
   );
   const leasedCountByPair = new Map<string, number>();
   for (const l of activeLeasesRes.results) {
+    if (ours(l.first, l.second)) continue;
     const uk = uKey(l.first, l.second);
     leasedCountByPair.set(uk, (leasedCountByPair.get(uk) ?? 0) + 1);
   }
@@ -640,7 +645,7 @@ export async function leaseLadderPairs(
     for (let j = i + 1; j < eligibleList.length; j++) {
       const a = eligibleList[i];
       const b = eligibleList[j];
-      if (!findNextOpening(a, b)) continue;
+      if (ours(a, b) || !findNextOpening(a, b)) continue;
       const uk = uKey(a, b);
       const total = (undirectedTotals.get(uk)?.games ?? 0) + (leasedCountByPair.get(uk) ?? 0);
       let gain = 1;

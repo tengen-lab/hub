@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { gameRecord } from "./game-record";
-import { buildPublicBoard, limitText, rankText, thinkTime } from "./public-ladder";
+import { buildPublicBoard, limitText, outsidePoints, rankText, thinkTime } from "./public-ladder";
 import type { LadderPlayer, PublicLadder } from "./types";
 
 const player = (id: string, over: Partial<LadderPlayer> = {}): LadderPlayer => ({
@@ -86,5 +86,36 @@ describe("public ladder", () => {
     const record = { game_id: "x", opponent: "", rule: "standard", result: "loss", tengen_color: "black", moves: [1] };
     const { sides } = gameRecord({ game: "xiangqi", arm: "", milestone: 0, record, players: ["象眼", "悟空"] });
     expect(sides).toEqual([{ side: "红方", name: "象眼", won: false }, { side: "黑方", name: "悟空", won: true }]);
+  });
+
+  it("rates our weights on games against other engines only and leaves their games with each other off the board", () => {
+    const a = player("a@n1"), b = player("b@n1"), c = player("c@n1");
+    const data = ladder([[a, 0], [b, 200], [c, 400], [net(16), 100], [net(32), 300]], 200);
+    const crushed = { first: "net32", second: "net16", wins: 80, draws: 0, losses: 0, first_ms: 1, second_ms: 1 };
+    const fair = buildPublicBoard({ ...data, pairs: data.pairs.filter((x) => !(x.first.startsWith("net") && x.second.startsWith("net"))) })!;
+    const board = buildPublicBoard({ ...data, pairs: [...data.pairs, crushed] })!;
+    for (const id of ["net16", "net32"]) {
+      expect(board.players.get(id)!.elo).toBeCloseTo(fair.players.get(id)!.elo, 6);
+      expect(board.players.get(id)!.games).toBe(fair.players.get(id)!.games);
+    }
+    expect(board.players.get("net32")!.records.has("net16")).toBe(false);
+    expect(board.games).toBe(fair.games);
+  });
+
+  it("puts the rated generations of a run on the internal scale, aligned at the earliest one", () => {
+    const tier = (m: number, limit: string) => player(`net${m}@${limit}`, { engine: "run_a", name: "A", run_id: "run_a", milestone: m, search_limit: limit });
+    const engines: [LadderPlayer, number][] = [[player("a@n1"), 0], [player("b@n1"), 300], [player("c@n1"), 600]];
+    const board = buildPublicBoard(ladder([...engines, [tier(16, "evals 64"), 100], [tier(48, "evals 64"), 250], [tier(48, "evals 800"), 500]], 400))!;
+    // A generation still being rated stays off the chart.
+    const fresh = tier(64, "evals 64");
+    board.players.set(fresh.id, { ...board.players.get("net16@evals 64")!, ...fresh, provisional: true });
+    const inside = [{ milestone: 16, elo: 1000 }, { milestone: 32, elo: 1300 }, { milestone: 48, elo: 1600 }];
+    const points = outsidePoints(board, "run_a", 64, inside);
+    expect(points.map((x) => x.milestone)).toEqual([16, 48]);
+    expect(points[0].elo).toBeCloseTo(1000, 6);
+    expect(points[1].elo - points[0].elo).toBeCloseTo(board.players.get("net48@evals 64")!.elo - board.players.get("net16@evals 64")!.elo, 6);
+    expect(outsidePoints(board, "run_a", 800, inside).map((x) => x.milestone)).toEqual([48]);
+    expect(outsidePoints(board, "run_b", 64, inside)).toEqual([]);
+    expect(outsidePoints(null, "run_a", 64, inside)).toEqual([]);
   });
 });

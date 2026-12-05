@@ -207,6 +207,32 @@ it("stops dispatching pairs whose outcome is no longer in doubt once they have m
   expect(["a@n10-d@n10", "b@n10-d@n10", "c@n10-d@n10"].every((p) => pairs.has(p))).toBe(true);
 });
 
+it("never pairs two of our weights, not even ones that have not met", async () => {
+  const { ctx, key } = await setup();
+  const db = ctx.env.DB;
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare("DROP TRIGGER grant_active_upload"),
+    db.prepare("INSERT INTO training_runs (id, title, game, arm, seed, status, created_at, updated_at) VALUES ('live','Live','xiangqi','XQ_b6c512',17,'active',?1,?1)").bind(now),
+    db.prepare(`INSERT INTO uploads (id, run_id, lease_id, user_id, kind, round, size_bytes, sha256, status, created_at, grant_times, last_grant_at)
+      VALUES ('live/64','live','live/64','u','actor_model',64,1,'f','committed',?1,'[]',?1)`).bind(now),
+    db.prepare("INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, completed_at, created_at) VALUES ('live',64,'completed','live/64','f',?1,?1)").bind(now),
+    ...["a", "b"].map((e) => db.prepare(
+      `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+       VALUES (?1, 'xiangqi', ?2, ?2, '1', 'nodes 10', NULL, NULL, '{}', ?3)`).bind(`${e}@n10`, e, now)),
+    ...[64, 800].map((evals) => db.prepare(
+      `INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at)
+       VALUES (?1, 'xiangqi', 'live', 'Live', '64', ?2, 'live', 64, '{}', ?3)`).bind(`live:r64@e${evals}`, `evals ${evals}`, now)),
+    db.prepare("INSERT INTO ladder_pairs (game, first, second, wins, draws, losses, first_ms, second_ms) VALUES ('xiangqi', 'a@n10', 'b@n10', 50, 0, 50, 1, 1)"),
+  ]);
+  const lease = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key, body: { game: "xiangqi", node_id: "gpu", count: 16, max_openings: 4, available_engines: ["a", "b"], allow_networks: true, evals: [64, 800] },
+  })).json<any>();
+  const pairs = new Set(lease.leases.map((l: any) => [l.first, l.second].sort().join("-")));
+  expect(pairs.has("live:r64@e64-live:r64@e800")).toBe(false);
+  expect(["a@n10-live:r64@e64", "a@n10-live:r64@e800", "b@n10-live:r64@e64", "b@n10-live:r64@e800"].every((p) => pairs.has(p))).toBe(true);
+});
+
 it("lists our games against other engines, filtered in the path and scored from our side", async () => {
   const { ctx, post } = await setup();
   const db = ctx.env.DB;
