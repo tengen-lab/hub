@@ -10,8 +10,8 @@ import { collectKifu, type Kifu, KifuCard } from "../components/kifu";
 import { RunTraining } from "../components/run-training";
 import { RunUsage } from "../components/run-usage";
 import { demoData, isDemoId } from "../demo";
-import { int, parseJson, pct, roundText, STATUS } from "../format";
-import { useMe, useOverview, usePoll, useTitle } from "../hooks";
+import { int, pct, roundText, STATUS } from "../format";
+import { useMe, useOverview, usePoll, useRoundGames, useRunGames, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
 import { type CheckpointHistory, checkpointHistory, ladderPools } from "../ladder";
 import { buildPublicBoard, outsidePoints } from "../public-ladder";
@@ -24,7 +24,7 @@ import {
   type StrengthSummary,
   summarize,
 } from "../strength";
-import type { RunDetail, SampleGame } from "../types";
+import type { RunDetail } from "../types";
 import { ActionButton, DataTable, DemoChip, Measure, PagePending, Seg, Stamp, Status } from "../ui";
 
 const wdl = (m: RatedPoint["match"], sep = " / ") =>
@@ -134,7 +134,9 @@ function Evaluation({
   const i = points.indexOf(p);
   const e = d.evals.find((x) => x.milestone === p.milestone)!;
   const m = p.match;
-  const samples = parseJson<SampleGame[]>(e.sample_games_json, []);
+  // 样局不在档案里，选中这一轮才取
+  const games = useRoundGames(d.run.id, e.milestone);
+  const samples = games.data?.rounds.flatMap((r) => r.games) ?? [];
   const others = summary.groups.flatMap((g) => {
     const q = g !== summary.group && g.points.find((x) => x.milestone === p.milestone);
     return q ? [{ key: g.key, q }] : [];
@@ -195,7 +197,11 @@ function Evaluation({
             ),
         )}
       </dl>
-      {samples.length > 0 && (
+      {games.error && !games.data ? (
+        <p className="quiet">棋谱加载失败：{games.error.message}</p>
+      ) : games.isPending ? (
+        <p className="quiet">正在加载棋谱…</p>
+      ) : samples.length > 0 && (
         <ul className="ev-games">
           {samples.map((record, n) => {
             const item = { game: d.run.game, record, arm: d.run.arm, milestone: e.milestone, at: e.completed_at, demo };
@@ -398,12 +404,15 @@ function Train({ d, demo }: { d: RunDetail; demo: boolean }) {
   return <RunTraining d={d} history={history} outside={useOutside(d, history)} />;
 }
 
+/** 样局不在档案里，打开这一页才取。 */
 function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
+  const { data, error, isPending } = useRunGames(d.run.id);
   const rounds = useMemo(() => {
     const by = new Map<number, Kifu[]>();
-    for (const it of collectKifu([d])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
+    for (const it of collectKifu(data ? [{ run: d.run, games: data }] : [])) by.set(it.milestone, [...(by.get(it.milestone) ?? []), it]);
     return by;
-  }, [d]);
+  }, [d.run, data]);
+  if (!data) return isPending ? <PagePending inline /> : <p className="quiet loading">棋谱加载失败：{error?.message}</p>;
   if (!rounds.size) return <p className="quiet">还没有棋谱。</p>;
   return [...rounds].map(([milestone, items]) => (
     <section className="round-games" key={milestone}>

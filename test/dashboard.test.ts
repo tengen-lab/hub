@@ -41,7 +41,9 @@ it("keeps lifetime totals when a run is archived and removes its public entries"
 
   const archived = await (await ctx.request("/api/v1/runs/old")).json<any>();
   expect(archived.run.status).toBe("archived");
-  expect(JSON.parse(archived.evals[0].sample_games_json)[0].game_id).toBe("old-game");
+  expect(archived.evals[0]).not.toHaveProperty("sample_games_json");
+  const games = await (await ctx.request("/api/v1/runs/old/games")).json<any>();
+  expect(games.rounds).toEqual([{ milestone: 624, completed_at: "2026-10-03", games: [{ game_id: "old-game" }] }]);
   expect(archived.notices[0].body).toBe("Archived note");
   const current = await (await ctx.request("/api/v1/runs/current")).json<any>();
   expect(current.notices[0].body).toBe("Automatic restart");
@@ -61,8 +63,14 @@ it("leaves the Pikafish tier that does not search out of public results and game
   expect(overview.runs[0].ratings.map((e: any) => e.matches.map((m: any) => m.anchor_budget))).toEqual([[10], []]);
   expect(overview.latest_sample).toMatchObject({ milestone: 16, record: { game_id: "n10" } });
   const detail = await (await ctx.request("/api/v1/runs/r")).json<any>();
-  const evals = detail.evals.toSorted((a: any, b: any) => a.milestone - b.milestone);
-  expect(evals.map((e: any) => JSON.parse(e.sample_games_json).map((g: any) => g.game_id))).toEqual([["n10"], []]);
+  expect(detail.evals.every((e: any) => !("sample_games_json" in e))).toBe(true);
+  const games = await (await ctx.request("/api/v1/runs/r/games")).json<any>();
+  expect(games.rounds.map((e: any) => [e.milestone, e.games.map((g: any) => g.game_id)])).toEqual([[16, ["n10"]], [32, []]]);
+  const one = await (await ctx.request("/api/v1/runs/r/games/16")).json<any>();
+  expect(one.rounds.map((e: any) => e.games.map((g: any) => g.game_id))).toEqual([["n10"]]);
+  expect((await (await ctx.request("/api/v1/runs/r/games/48")).json<any>()).rounds).toEqual([]);
+  expect((await ctx.request("/api/v1/runs/nope/games")).status).toBe(404);
+  expect((await ctx.request("/api/v1/runs/nope/games/16")).status).toBe(404);
 });
 
 it("sums measured self-play rates only for online actors on the run they are playing", async () => {

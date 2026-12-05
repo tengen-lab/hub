@@ -18,6 +18,6 @@ export async function cachedPublic(request: Request, render: () => Promise<Respo
 
 export async function invalidateRatings(origin: string, runId: string) {
   const cache=await caches.open("hub-public-v3");
-  await Promise.all(["/api/v1/dashboard/overview", `/api/v1/runs/${runId}`].map((path) =>
+  await Promise.all(["/api/v1/dashboard/overview", `/api/v1/runs/${runId}`, `/api/v1/runs/${runId}/games`].map((path) =>
     cache.delete(new URL(path,origin).href)));
 }

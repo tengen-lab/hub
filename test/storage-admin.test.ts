@@ -244,8 +244,9 @@ it("lets an admin delete a published historical weight while keeping its rating 
     status: "completed",
     checkpoint_key: null,
     win_rate: 1,
-    sample_games_json: JSON.stringify(sample),
   });
+  const games = (await (await ctx.request(`/api/v1/runs/${run.id}/games/2`)).json()) as any;
+  expect(games.rounds[0].games).toEqual(sample);
 });
 
 it("preserves every R2 object across hourly sweeps and daily inventories after the upload registry is lost", async () => {

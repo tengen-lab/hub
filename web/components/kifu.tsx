@@ -1,10 +1,9 @@
 // 棋谱卡片：棋谱库和训练线档案共用。
 import { useMemo } from "react";
 import { buildTimeline } from "../boards";
-import { parseJson } from "../format";
 import { endingText, gameRecord, ON_BOARD } from "../game-record";
 import { replay } from "../store";
-import type { RunDetail, SampleGame } from "../types";
+import type { RunDetail, RunGames, SampleGame } from "../types";
 import { DemoChip, Measure } from "../ui";
 import { Board } from "./board";
 
@@ -18,22 +17,21 @@ export interface Kifu {
   n: number;
 }
 
-export function collectKifu(details: RunDetail[]): Kifu[] {
-  return details
-    .flatMap((d) =>
-      d.evals
-        .filter((e) => e.status === "completed")
-        .flatMap((e) =>
-          parseJson<SampleGame[]>(e.sample_games_json, []).map((record, i) => ({
-            game: d.run.game,
-            title: d.run.title,
-            arm: d.run.arm,
-            milestone: e.milestone,
-            at: e.completed_at,
-            record,
-            n: i + 1,
-          })),
-        ),
+/** 样局另取（RunGames），训练线的名字和棋种从档案里来。 */
+export function collectKifu(sets: { run: Pick<RunDetail["run"], "game" | "title" | "arm">; games: RunGames }[]): Kifu[] {
+  return sets
+    .flatMap(({ run, games }) =>
+      games.rounds.flatMap((e) =>
+        e.games.map((record, i) => ({
+          game: run.game,
+          title: run.title,
+          arm: run.arm,
+          milestone: e.milestone,
+          at: e.completed_at,
+          record,
+          n: i + 1,
+        })),
+      ),
     )
     .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""));
 }

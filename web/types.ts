@@ -1,4 +1,4 @@
-// 接口返回的数据形状。与 src/index.ts 的 getDashboardOverview / getRunDetail / /api/v1/me 对应。
+// 接口返回的数据形状。与 src/index.ts 的 getDashboardOverview / getRunDetail / getRunTiming / getRunGames / /api/v1/me 对应。
 import type { GameCatalogEntry } from "../src/games";
 import type { EvalMatch } from "../src/strength";
 import type {
@@ -157,8 +157,9 @@ export interface Overview {
   } | null;
 }
 
+/** 档案接口里的一轮：只有训练页要用的学习指标和局面来源。 */
 export interface RoundMetric {
-  telemetry?: ReturnType<typeof import("../src/telemetry").overviewTelemetry>;
+  telemetry?: ReturnType<typeof import("../src/telemetry").trainingTelemetry>;
   round: number;
   evals_added: number;
   total_evals: number;
@@ -178,8 +179,25 @@ export interface RoundMetric {
 export interface EvalRow extends Rating {
   checkpoint_key?: string | null;
   id: number;
-  sample_games_json: string | null;
   evaluator_owner: string | null;
+}
+
+type Phases = NonNullable<ReturnType<typeof import("../src/telemetry").overviewTelemetry>>["phases"];
+
+/** 放大曲线图时取到的一轮，比档案里的多每轮用时，训练页和资源页共用。 */
+export interface ZoomMetric extends RoundMetric {
+  telemetry?: (NonNullable<RoundMetric["telemetry"]> & { phases: Phases }) | null;
+}
+
+/** 资源页另取：每轮用时，和每台机器每种角色最近一次测到的速度。 */
+export interface RunTiming {
+  rounds: { round: number; phases: NonNullable<Phases> }[];
+  rates: { node_id: string; role: WorkerRole; rate: number }[];
+}
+
+/** 评测留下的样局，按轮次。棋谱页取整条线，棋力页取选中的一轮。 */
+export interface RunGames {
+  rounds: { milestone: number; completed_at: string | null; games: SampleGame[] }[];
 }
 
 export interface ShardRow {
@@ -236,7 +254,6 @@ export interface RunDetail {
   recent_shards: ShardRow[];
   active_leases: LeaseRow[];
   recent_tasks?: FinishedTask[];
-  evaluation_machines?: ({ round: number } & ReturnType<typeof import("../src/telemetry").machineTiming>)[];
   notices: Notice[];
   usage: {
     lease_seconds: number;

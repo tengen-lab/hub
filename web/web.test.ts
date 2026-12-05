@@ -88,15 +88,16 @@ describe("board replay follows engine/crates/tengen-games", () => {
   });
 
   it("ships demo games that replay completely", () => {
-    const { details } = demoData();
+    const { details, games } = demoData();
     for (const d of Object.values(details)) {
       expect(d.run.id.startsWith("demo-")).toBe(true);
-      for (const e of d.evals) {
-        for (const g of JSON.parse(e.sample_games_json ?? "[]")) {
+      for (const e of games[d.run.id].rounds) {
+        for (const g of e.games) {
           expect(buildTimeline(d.run.game, g)!.broken).toBeNull();
         }
       }
     }
+    expect(Object.values(games).flatMap((g) => g.rounds.flatMap((r) => r.games)).length).toBeGreaterThan(0);
   });
 });
 

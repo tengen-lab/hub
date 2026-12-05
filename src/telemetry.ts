@@ -337,6 +337,14 @@ export function overviewTelemetry(raw: string | null) {
   };
 }
 
+/** 档案接口只带训练页用的部分：学习指标和各台对弈机交来的局面数。每轮用时和机器速度只有资源页用，另取。 */
+export function trainingTelemetry(t: ReturnType<typeof overviewTelemetry>) {
+  if (!t) return null;
+  const rows: Record<string, number> = {};
+  for (const m of t.machines) if (m.role === "actor") rows[m.node_id] = (rows[m.node_id] ?? 0) + m.rows;
+  return { learning: t.learning, rows };
+}
+
 export function machineTiming(task: TaskTelemetry, role: "learner" | "evaluator") {
   const t = task.timings;
   const work = role === "learner" ? t?.train : t?.run;

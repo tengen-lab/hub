@@ -162,7 +162,7 @@ export function Games() {
       <div className="page-head"><h1>棋谱库</h1></div>
       {import.meta.env.DEV && demo ? (
         <ul className="kifus">
-          {collectKifu(overview!.runs.map((r) => demoData().details[r.id])).slice(0, 60).map((it) => <KifuCard key={it.record.game_id} it={it} demo />)}
+          {collectKifu(overview!.runs.map((r) => ({ run: r, games: demoData().games[r.id] }))).slice(0, 60).map((it) => <KifuCard key={it.record.game_id} it={it} demo />)}
         </ul>
       ) : games.length ? <Library games={games} /> : overview ? (
         <div className="empty">

@@ -40,7 +40,7 @@ const routeTree = root.addChildren([
     getParentRoute: () => root,
     path: "/runs/$id",
     component: lazyRouteComponent(() => import("./pages/run"), "RunPage"),
-    loader: ({ params }) => runLoader(params.id),
+    loader: ({ params, location }) => runLoader(params.id, (location.search as { tab?: string }).tab),
     validateSearch: (s: Record<string, unknown>): { tab?: "train" | "games" | "usage" } =>
       s.tab === "train" || s.tab === "games" || s.tab === "usage" ? { tab: s.tab } : {},
   }),

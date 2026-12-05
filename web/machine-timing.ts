@@ -1,5 +1,5 @@
 // 每台机器最近在做什么：一台一条泳道，一段是一个任务。纯函数。
-import type { FinishedTask, LeaseRow, RunDetail, WorkerRole } from "./types";
+import type { FinishedTask, LeaseRow, RunDetail, RunTiming, WorkerRole } from "./types";
 
 export type TaskKind = "learn" | "play" | "eval";
 export interface LaneTask {
@@ -32,7 +32,8 @@ function describe(t: FinishedTask | LeaseRow): { kind: TaskKind; text: string } 
   return { kind: "learn", text: t.task_kind === "import" ? "导入存档" : `学习第${t.model_round}轮` };
 }
 
-export function machineLanes(d: RunDetail, now: number): Lane[] {
+/** rates 是资源页另取的各台机器最近一次测到的速度，还没取到时传空表。 */
+export function machineLanes(d: Pick<RunDetail, "recent_tasks" | "active_leases">, rates: RunTiming["rates"], now: number): Lane[] {
   const start = now - WINDOW_MS;
   const lanes = new Map<string, Lane>();
   const add = (t: FinishedTask | LeaseRow, to: number, open: boolean, wasted: boolean) => {
@@ -45,11 +46,10 @@ export function machineLanes(d: RunDetail, now: number): Lane[] {
   };
   for (const t of d.recent_tasks ?? []) add(t, Math.min(now, Date.parse(t.completed_at)), false, Boolean(t.wasted));
   for (const t of d.active_leases.toReversed()) add(t, now, true, false);
-  const seen = [...d.metrics.flatMap((m) => m.telemetry?.machines ?? []), ...(d.evaluation_machines ?? [])];
   for (const lane of lanes.values()) {
     const live = d.active_leases.find((l) => l.node_id === lane.id);
     const ran = live ? (Date.parse(live.heartbeat_at) - Date.parse(live.leased_at)) / 1000 : 0;
-    lane.rate = (lane.role === "actor" && live?.last_sps) || (lane.role === "evaluator" && live && ran > 0 && live.last_games_done / ran) || (seen.findLast((n) => n.node_id === lane.id && n.role === lane.role && n.rate !== null)?.rate ?? null);
+    lane.rate = (lane.role === "actor" && live?.last_sps) || (lane.role === "evaluator" && live && ran > 0 && live.last_games_done / ran) || (rates.find((n) => n.node_id === lane.id && n.role === lane.role)?.rate ?? null);
     lane.tasks.sort((a, b) => a.from - b.from);
     let busy = 0;
     let end = lane.tasks[0].from;

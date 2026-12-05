@@ -2,9 +2,9 @@
 import { type ReactNode, useMemo, useState } from "react";
 import { cn, fmtP, hours, int, money, ROLE, timeOf } from "../format";
 import { type Lane, type LaneTask, machineLanes, WINDOW_MS } from "../machine-timing";
-import type { RunDetail } from "../types";
-import { Ago, Facts, Measure, numeric, Status, Table } from "../ui";
-import { useZoom } from "../hooks";
+import type { RunDetail, RunTiming, ZoomMetric } from "../types";
+import { Ago, Facts, Measure, numeric, PagePending, Status, Table } from "../ui";
+import { useRunTiming, useZoom } from "../hooks";
 import { within } from "../training";
 import { Chart, ZoomOut } from "./chart";
 import { Kpi, Strip } from "./kpi";
@@ -23,8 +23,11 @@ const Key = ({ items }: { items: (readonly [string, string])[] }) => (
 
 // ---------------------------------------------------------------- 结论
 
-function RoundTime({ d }: { d: RunDetail }) {
-  const rounds = d.metrics.flatMap((m) => m.telemetry?.phases ?? []).slice(-RECENT_ROUNDS);
+type Timed = RunTiming["rounds"][number];
+const NO_ROUNDS: Timed[] = [];
+
+function RoundTime({ timing }: { timing?: RunTiming }) {
+  const rounds = (timing?.rounds ?? NO_ROUNDS).map((m) => m.phases).slice(-RECENT_ROUNDS);
   if (!rounds.length) return null;
   const parts = STAGES.map(([k, name, cls]) => {
     const value = rounds.reduce((a, p) => a + (p[k] ?? 0), 0) / rounds.length;
@@ -84,9 +87,11 @@ function Cost({ d }: { d: RunDetail }) {
 
 // ---------------------------------------------------------------- 时间花在哪
 
-function RoundTiming({ d }: { d: RunDetail }) {
-  const { rounds: zoom, setRounds: setZoom, metrics } = useZoom(d);
-  const all = metrics.filter((m) => m.telemetry?.phases);
+/** 放大时从放大接口的一轮里取出每轮用时 */
+const timed = (m: ZoomMetric): Timed | null => (m.telemetry?.phases ? { round: m.round, phases: m.telemetry.phases } : null);
+
+function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
+  const { rounds: zoom, setRounds: setZoom, metrics: all } = useZoom(d.run.id, timing?.rounds ?? NO_ROUNDS, timed);
   const points = within(all, zoom);
   if (!points.length) return null;
   const bases = points.map(() => 0);
@@ -102,7 +107,7 @@ function RoundTiming({ d }: { d: RunDetail }) {
         notes: d.notices.flatMap((n) => (n.round !== null && rounds.has(n.round) ? [{ x: n.round, text: n.body }] : [])),
         series: STAGES.map(([k, , cls]) => ({
           cls, bars: true, points: points.map((m, i) => {
-            const value = m.telemetry!.phases![k];
+            const value = m.phases[k];
             const base = bases[i];
             bases[i] += value ?? 0;
             return { x: m.round, base, y: value === null ? null : bases[i] };
@@ -110,7 +115,7 @@ function RoundTiming({ d }: { d: RunDetail }) {
         })),
         tipTitle: (x) => `第${x}轮`,
         tip: (x) => {
-          const phases = points.find((m) => m.round === x)!.telemetry!.phases!;
+          const { phases } = points.find((m) => m.round === x)!;
           return STAGES.map(([k, name, cls]) => ({ cls, name, value: phases[k] === null ? "—" : <Measure value={seconds(phases[k])} unit="秒" /> }));
         },
       }} />
@@ -127,11 +132,11 @@ const speed = ({ role, rate }: Lane): ReactNode =>
     : <Measure value={num3(rate * 60)} unit="盘/分" />;
 const clock = (t: number) => timeOf(new Date(t).toISOString());
 
-function Machines({ d }: { d: RunDetail }) {
+function Machines({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
   const { lanes, now } = useMemo(() => {
     const now = Date.now();
-    return { lanes: machineLanes(d, now), now };
-  }, [d]);
+    return { lanes: machineLanes(d, timing?.rates ?? [], now), now };
+  }, [d, timing]);
   const [hover, setHover] = useState<{ lane: Lane; task: LaneTask } | null>(null);
   if (!lanes.length) return null;
   const start = now - WINDOW_MS;
@@ -290,12 +295,18 @@ function Details({ d }: { d: RunDetail }) {
   );
 }
 
-export const RunUsage = ({ d }: { d: RunDetail }) => (
-  <div className="res">
-    <dl className="kpis"><RoundTime d={d} /><Stock d={d} /><Hours d={d} /><Cost d={d} /></dl>
-    <RoundTiming d={d} />
-    <Machines d={d} />
-    <div className="res-two"><ByGpu d={d} /><Output d={d} /></div>
-    <Details d={d} />
-  </div>
-);
+/** 每轮用时和机器速度不在档案里，打开这一页才取；取不到时其余部分照常显示。 */
+export function RunUsage({ d }: { d: RunDetail }) {
+  const { data: timing, error, isPending } = useRunTiming(d.run.id);
+  if (isPending) return <PagePending inline />;
+  return (
+    <div className="res">
+      {error && !timing && <p className="quiet">每轮用时加载失败：{error.message}</p>}
+      <dl className="kpis"><RoundTime timing={timing} /><Stock d={d} /><Hours d={d} /><Cost d={d} /></dl>
+      <RoundTiming d={d} timing={timing} />
+      <Machines d={d} timing={timing} />
+      <div className="res-two"><ByGpu d={d} /><Output d={d} /></div>
+      <Details d={d} />
+    </div>
+  );
+}

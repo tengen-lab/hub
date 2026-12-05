@@ -213,7 +213,22 @@ it("exports per-round and per-task observations and keeps private fields off the
   expect(csv).toContain('""self_check_outliers"":66');
   expect(csv).toContain('""inference"":7.5');
   expect(csv).toContain('""avg_inference_batch"":16');
-  const pub = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
+  const archive = await (await ctx.request(`/api/v1/runs/${run.id}`)).json() as any;
+  // 档案只带训练页要用的部分；每轮用时和机器速度在 /timing
+  expect(archive.metrics.at(-1).telemetry).toEqual({ learning: expect.objectContaining({ grad_norm: 0.4, lr: 0.01, steps: 4 }), rows: { [actor.nodeId]: expect.any(Number) } });
+  expect(archive).not.toHaveProperty("evaluation_machines");
+  const timingRes = await ctx.request(`/api/v1/runs/${run.id}/timing`);
+  expect(timingRes.status).toBe(200);
+  const timing = await timingRes.clone().json() as any;
+  expect(timing.rounds.at(-1)).toEqual({ round: archive.metrics.at(-1).round, phases: { wait: expect.any(Number), train: 12, verify: 4, transfer: 3, other: 1 } });
+  expect(timing.rates).toEqual(expect.arrayContaining([
+    { node_id: learner.nodeId, role: "learner", rate: 4 / 12 },
+    expect.objectContaining({ node_id: actor.nodeId, role: "actor" }),
+  ]));
+  const zoom = await (await ctx.request(`/api/v1/runs/${run.id}/metrics/1/9`)).json() as any;
+  expect(zoom.metrics.at(-1).telemetry).toMatchObject({ rows: archive.metrics.at(-1).telemetry.rows, phases: { train: 12 } });
+  expect((await ctx.request("/api/v1/runs/run_nope/timing")).status).toBe(404);
+  const pub = [JSON.stringify(archive), await timingRes.text(), await (await ctx.request(`/api/v1/runs/${run.id}/games`)).text()].join("\n");
   for (const privateText of [
     "private-device",
     "ort-webgpu",
@@ -377,7 +392,7 @@ it("keeps evaluator and verifier observations for the same milestone without pub
       )
     ).status,
   ).toBe(200);
-  const detail = await (await ctx.request(`/api/v1/runs/${run.id}`)).text();
+  const detail = (await Promise.all(["", "/timing", "/games"].map(async (p) => (await ctx.request(`/api/v1/runs/${run.id}${p}`)).text()))).join("\n");
   expect(detail).not.toMatch(
     /private-(evaluator|verifier)|verify_telemetry|eval_telemetry/,
   );

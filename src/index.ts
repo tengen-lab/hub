@@ -34,7 +34,7 @@ import {
   type Identity,
   profilePermissions,
 } from "./auth";
-import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
+import { getDashboardOverview, getRunDetail, getRunGames, getRunMetrics, getRunTiming } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
 import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
@@ -140,6 +140,19 @@ app.get("/api/v1/runs/:id/metrics/:from{\\d{1,9}}/:to{\\d{1,9}}", async (c) => {
   const part = await getRunMetrics(c.env, id, Number(from), Number(to));
   return part ? c.json(part) : c.json({ error: "Run not found" }, 404);
 });
+
+app.get("/api/v1/runs/:id/timing", async (c) => {
+  const timing = await getRunTiming(c.env, c.req.param("id"));
+  return timing ? c.json(timing) : c.json({ error: "Run not found" }, 404);
+});
+
+for (const path of ["/api/v1/runs/:id/games", "/api/v1/runs/:id/games/:milestone{\\d{1,9}}"]) {
+  app.get(path, async (c) => {
+    const { id, milestone } = c.req.param() as { id: string; milestone?: string };
+    const games = await getRunGames(c.env, id, milestone === undefined ? undefined : Number(milestone));
+    return games ? c.json(games) : c.json({ error: "Run not found" }, 404);
+  });
+}
 
 app.get("/api/v1/runs/:id{.*}", async (c) => {
   const runId = c.req.param("id");

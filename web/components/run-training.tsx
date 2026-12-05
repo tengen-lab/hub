@@ -6,7 +6,7 @@ import type { OutsidePoint } from "../public-ladder";
 import { splitLossIsSynthetic } from "../strength";
 import { useZoom } from "../hooks";
 import { bins, hourly, type Learning, reuse, within } from "../training";
-import type { RoundMetric, RunDetail } from "../types";
+import type { RoundMetric, RunDetail, ZoomMetric } from "../types";
 import { DataTable, Measure, Seg } from "../ui";
 import { Chart, type ChartPoint, type ChartSeries, type ChartSpec, clip, ema, type Span, tickCn, ZoomOut } from "./chart";
 import { Kpi } from "./kpi";
@@ -120,11 +120,13 @@ const Swatches = ({ items }: { items: { name: string; cls: string; value: ReactN
   <span className="plot-key">{items.map((i) => <span key={i.name}><i className={`key ${i.cls}`} />{i.name} <b>{i.value}</b></span>)}</span>
 );
 
+const asMetric = (m: ZoomMetric): RoundMetric => m;
+
 export function RunTraining({ d, history, outside = [] }: { d: RunDetail; history: CheckpointHistory | null; outside?: OutsidePoint[] }) {
   const [axis, setAxis] = useState<AxisKey>(() => parseJson<AxisKey>(localStorage.getItem(SAVED), "round"));
   const [at, setAt] = useState<number | null>(null);
   // 放大的范围记轮次，换横轴后还是同一段
-  const { rounds, setRounds, metrics: ms } = useZoom(d);
+  const { rounds, setRounds, metrics: ms } = useZoom(d.run.id, d.metrics, asMetric);
   const key: AxisKey = axis in AXES && !(axis === "pflops" && !ms.at(-1)?.total_flops) ? axis : "round";
   const cursor = { at, set: setAt };
 
@@ -201,8 +203,8 @@ export function RunTraining({ d, history, outside = [] }: { d: RunDetail; histor
     const [p10, p90] = [learn("game_length_p10"), learn("game_length_p90")];
     const names = new Map([...d.active_leases, ...(d.recent_tasks ?? [])].map((l) => [l.node_id, l.node_name]));
     const sources = new Map<string, number>();
-    const rowsOf = (m: RoundMetric, id: string) => m.telemetry?.machines.reduce((a, n) => a + (n.role === "actor" && n.node_id === id && "rows" in n ? n.rows : 0), 0) ?? 0;
-    for (const m of ms) for (const n of m.telemetry?.machines ?? []) if (n.role === "actor" && "rows" in n) sources.set(n.node_id, (sources.get(n.node_id) ?? 0) + n.rows);
+    const rowsOf = (m: RoundMetric, id: string) => m.telemetry?.rows[id] ?? 0;
+    for (const m of ms) for (const [id, n] of Object.entries(m.telemetry?.rows ?? {})) sources.set(id, (sources.get(id) ?? 0) + n);
     const COLORS = ["s1", "s2", "transfer", "train"];
     const ranked = [...sources].sort((a, b) => b[1] - a[1]).map(([id]) => id);
     const shown = ranked.filter((id) => names.has(id)).slice(0, COLORS.length);

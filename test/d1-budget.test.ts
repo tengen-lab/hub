@@ -122,7 +122,7 @@ it("bounds cold public, admin and hourly reads against 300,000 historical busine
   await db.prepare(seq(5000)+`INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,flops_added,total_flops,
     loss_total,loss_policy,loss_value,wall_sec,shards_ingested,created_at) SELECT ?1,i,1,i,1,1,1,i,1,1,1,1,2,?2 FROM q`).bind(run.id,now).run();
   ctx.env.DB=m.db;
-  for(const [name,path] of [["overview","/api/v1/dashboard/overview"],["run",`/api/v1/runs/${run.id}`],["rounds",`/api/v1/runs/${run.id}/metrics/2000/2400`],["wide rounds",`/api/v1/runs/${run.id}/metrics/1000/4000`],["admin","/api/v1/admin/state"]]) {
+  for(const [name,path] of [["overview","/api/v1/dashboard/overview"],["run",`/api/v1/runs/${run.id}`],["rounds",`/api/v1/runs/${run.id}/metrics/2000/2400`],["wide rounds",`/api/v1/runs/${run.id}/metrics/1000/4000`],["timing",`/api/v1/runs/${run.id}/timing`],["games",`/api/v1/runs/${run.id}/games`],["admin","/api/v1/admin/state"]]) {
     const stats=await m.measure(name,()=>ctx.request(path,{cookie:admin.cookie}));
     expect(stats.result.status).toBe(200);expect.soft(stats.read,name).toBeLessThanOrEqual(2000);
     if(name!=="admin") {

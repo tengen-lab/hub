@@ -1,4 +1,4 @@
-import { actorBackend, machineTiming, overviewTelemetry } from "./telemetry";
+import { actorBackend, machineTiming, overviewTelemetry, trainingTelemetry } from "./telemetry";
 import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 // 公开只读接口的数据：首页总览与单条训练线档案。
@@ -175,12 +175,78 @@ export async function getDashboardOverview(env: Env) {
   };
 }
 
-const publicMetric = ({ telemetry_json, ...m }: Record<string, unknown>) => ({ ...m, telemetry: overviewTelemetry(telemetry_json as string | null) });
+/** 档案里的一轮：训练页的图要用的学习指标和局面来源，不带每轮用时和机器速度。 */
+const archiveMetric = ({ telemetry_json, ...m }: Record<string, unknown>) =>
+  ({ ...m, telemetry: trainingTelemetry(overviewTelemetry(telemetry_json as string | null)) });
 
-/** 放大曲线图时取某一段的每一轮。 */
+/** 放大曲线图时取某一段的每一轮。训练页和资源页都用，所以另带每轮用时。 */
 export async function getRunMetrics(env: Env, runId: string, from: number, to: number) {
   const run = await env.DB.prepare("SELECT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?1) AS imported FROM training_runs WHERE id=?1").bind(runId).first<{ imported: number }>();
-  return run && { metrics: (await sampledMetrics(env.DB, runId, Boolean(run.imported), [from, to])).map(publicMetric) };
+  return run && { metrics: (await sampledMetrics(env.DB, runId, Boolean(run.imported), [from, to])).map(({ telemetry_json, ...m }) => {
+    const t = overviewTelemetry(telemetry_json as string | null);
+    return { ...m, telemetry: t && { ...trainingTelemetry(t)!, phases: t.phases } };
+  }) };
+}
+
+type MetricRow = Record<string, unknown>;
+/** 最近 10 轮里评测机的速度，按评测完成时所在的轮次归位。 */
+function evaluationMachines(currentRound: number, metrics: MetricRow[], evals: MetricRow[]) {
+  const recentRounds = metrics.filter(m => Number(m.round) > currentRound - 10);
+  const previous = metrics.filter(m => Number(m.round) <= currentRound - 10).at(-1);
+  return evals.flatMap(e => {
+    if (typeof e.eval_telemetry !== "string") return [];
+    const completed = typeof e.evaluated_at === "string" ? e.evaluated_at : typeof e.completed_at === "string" ? e.completed_at : null;
+    if (completed && previous && completed <= String(previous.created_at)) return [];
+    const round = completed
+      ? Number(recentRounds.find(m => String(m.created_at) >= completed)?.round ?? currentRound)
+      : Number(e.milestone);
+    return round > currentRound - 10 ? [{ round, ...machineTiming(JSON.parse(e.eval_telemetry), "evaluator") }] : [];
+  });
+}
+
+/**
+ * 资源页另取的每轮用时和机器速度，档案接口不带。
+ * 轮次自己抽样，不和档案接口按轮次拼：两边缓存和轮询各自进行，抽到的轮次可能不同。
+ * 机器速度只留每台机器每种角色最近一次测到的，泳道图只用这个。
+ */
+export async function getRunTiming(env: Env, runId: string) {
+  const run = await env.DB.prepare("SELECT current_round, EXISTS(SELECT 1 FROM run_imports WHERE run_id=?1) AS imported FROM training_runs WHERE id=?1")
+    .bind(runId).first<{ current_round: number; imported: number }>();
+  if (!run) return null;
+  const [metrics, evals] = await Promise.all([
+    sampledMetrics(env.DB, runId, Boolean(run.imported)),
+    env.DB.prepare(
+      `SELECT e.milestone, e.completed_at, e.eval_telemetry, report.created_at AS evaluated_at
+       FROM eval_results e LEFT JOIN uploads report ON report.id = e.report_key
+       WHERE e.run_id = ? AND e.eval_telemetry IS NOT NULL AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
+       ORDER BY e.milestone ASC`,
+    ).bind(runId).all(),
+  ]);
+  const telemetry = metrics.map(m => ({ round: Number(m.round), t: overviewTelemetry(m.telemetry_json as string | null) }));
+  const rates = new Map<string, { node_id: string; role: "learner" | "actor" | "evaluator"; rate: number }>();
+  for (const n of [...telemetry.flatMap(({ t }) => t?.machines ?? []), ...evaluationMachines(run.current_round, metrics, evals.results)])
+    if (n.rate !== null) rates.set(`${n.node_id}\0${n.role}`, { node_id: n.node_id, role: n.role, rate: n.rate });
+  return {
+    rounds: telemetry.flatMap(({ round, t }) => (t?.phases ? [{ round, phases: t.phases }] : [])),
+    rates: [...rates.values()],
+  };
+}
+
+/** 评测留下的样局，棋谱页取整条线，棋力页取选中的一轮。被剔除的对手不列。 */
+export async function getRunGames(env: Env, runId: string, milestone?: number) {
+  const run = await env.DB.prepare("SELECT 1 FROM training_runs WHERE id=?").bind(runId).first();
+  if (!run) return null;
+  const rows = await env.DB.prepare(
+    `SELECT milestone, completed_at, sample_games_json FROM eval_results
+     WHERE run_id = ?1 AND status = 'completed' AND (?2 IS NULL OR milestone = ?2) ORDER BY milestone ASC, id ASC`,
+  ).bind(runId, milestone ?? null).all<{ milestone: number; completed_at: string | null; sample_games_json: string | null }>();
+  return {
+    rounds: rows.results.map(r => ({
+      milestone: r.milestone,
+      completed_at: r.completed_at,
+      games: JSON.parse(samplesForRow(r.sample_games_json) ?? "[]") as Record<string, unknown>[],
+    })),
+  };
 }
 
 const RECENT_TASKS_MS = 30 * 60_000;
@@ -288,27 +354,16 @@ export async function getRunDetail(env: Env, runId: string) {
   const { cost, byGpu } = estimateCostFromGpus(settings, [...byGpuMap.values()]);
 
   const { session_id: _session, ...publicRun } = run;
-  const recentRounds = metricsRes.filter(m => Number(m.round) > run.current_round - 10);
-  const previous = metricsRes.filter(m => Number(m.round) <= run.current_round - 10).at(-1);
-  const evaluation_machines = evalsRes.results.flatMap(e => {
-    if (typeof e.eval_telemetry !== "string") return [];
-    const completed = typeof e.evaluated_at === "string" ? e.evaluated_at : typeof e.completed_at === "string" ? e.completed_at : null;
-    if (completed && previous && completed <= String(previous.created_at)) return [];
-    const round = completed
-      ? Number(recentRounds.find(m => String(m.created_at) >= completed)?.round ?? run.current_round)
-      : Number(e.milestone);
-    return round > run.current_round - 10 ? [{ round, ...machineTiming(JSON.parse(e.eval_telemetry), "evaluator") }] : [];
-  });
+  // 样局棋谱和每轮用时另有接口，按标签取（getRunGames、getRunTiming）
   return {
     run: publicRun,
-    metrics: metricsRes.map(publicMetric),
-    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,...e}) => e.status === "completed"
-      ? { ...e, sample_games_json: samplesForRow(e.sample_games_json), matches: matchesForRow(e) }
+    metrics: metricsRes.map(archiveMetric),
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,sample_games_json:_samples,...e}) => e.status === "completed"
+      ? { ...e, matches: matchesForRow({ ...e, sample_games_json: _samples }) }
       : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     recent_tasks: finishedRes.results ?? [],
-    evaluation_machines,
     notices: noticesRes.results ?? [],
     supply: (await runSupply(env.DB, run, Date.now())).supply,
     usage: { lease_seconds: leaseSeconds, breakdown: usage, by_gpu: byGpu, cost },

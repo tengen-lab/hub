@@ -433,9 +433,10 @@ describe("evaluation verification", () => {
     expect(await db.prepare("SELECT id FROM eval_results WHERE run_id=? AND milestone=13 AND attempt=2").bind(run.id).first()).toBeNull();
     expect((await overview(ctx)).leaderboard[0].eval_matches_contributed).toBe(160);
     expect((await detail(ctx, run.id)).evals.at(-1)).toMatchObject({
-      status: "completed", sample_games_json: JSON.stringify([{ ...games[0], ending: "rules" }]),
+      status: "completed",
       matches: internal_rows.map(row => ({ kind: "internal", games: row.games, opponent_milestone: row.opponent_milestone })),
     });
+    expect((await (await ctx.request(`/api/v1/runs/${run.id}/games/13`)).json() as any).rounds[0].games).toEqual([{ ...games[0], ending: "rules" }]);
     expect((await overview(ctx)).latest_sample).toMatchObject({ milestone: 13, record: games[0] });
   });
 

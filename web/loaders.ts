@@ -11,7 +11,9 @@ import {
   overviewQuery,
   PUBLIC_LADDER_GAME,
   queryClient,
+  runGamesQuery,
   runQuery,
+  runTimingQuery,
 } from "./api";
 import { isDemoId } from "./demo";
 import { demoMode } from "./store";
@@ -47,12 +49,15 @@ export async function overviewLoader() {
   await warm(overviewQuery);
 }
 
-export async function runLoader(id: string) {
+export async function runLoader(id: string, tab?: string) {
   if (demo() || isDemoId(id)) return;
+  // 资源页的每轮用时、棋谱页的样局不在档案里；链接直接指向这两页时顺手开始取，不等
+  if (tab === "usage") void get(runTimingQuery(id));
+  if (tab === "games") void get(runGamesQuery(id));
   // 档案页的公开天梯名次也要先到，不然它会在档案出现之后再把一行顶出来
   const known = queryClient.getQueryData(overviewQuery.queryKey)?.runs.find((r) => r.id === id)?.game;
   const run = warm(runQuery(id));
-  // 首页已有这条线：档案接口数据大（约 1.5 MB，压缩后约 270 KB），不等它，页面先用首页的数据画出档案头
+  // 首页已有这条线：档案接口仍有几百 KB，不等它，页面先用首页的数据画出档案头
   if (known) return void warm(ladderQuery(known));
   const game = (await run)?.run.game;
   if (game) await warm(ladderQuery(game));

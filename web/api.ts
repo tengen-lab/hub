@@ -1,6 +1,6 @@
 // 请求、错误文案与 TanStack Query 查询定义。
 import { keepPreviousData, MutationCache, QueryClient, queryOptions } from "@tanstack/react-query";
-import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail } from "./types";
+import type { AdminState, AuthMeta, GameLibrary, LadderGame, Me, Overview, PublicLadder, RunDetail, RunGames, RunTiming, ZoomMetric } from "./types";
 
 export const POLL_MS = 30_000;
 
@@ -180,8 +180,34 @@ export const runQuery = (id: string) =>
 export const roundsQuery = (id: string, from: number, to: number) =>
   queryOptions({
     queryKey: ["run-rounds", id, from, to],
-    queryFn: () => api<Pick<RunDetail, "metrics">>(`/api/v1/runs/${encodeURIComponent(id)}/metrics/${from}/${to}`),
+    queryFn: () => api<{ metrics: ZoomMetric[] }>(`/api/v1/runs/${encodeURIComponent(id)}/metrics/${from}/${to}`),
     placeholderData: keepPreviousData,
+  });
+
+/** 每轮用时和机器速度，只有资源页用，打开资源页才取。 */
+export const runTimingQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["run", id, "timing"],
+    queryFn: () => api<RunTiming>(`/api/v1/runs/${encodeURIComponent(id)}/timing`),
+  });
+
+/** 整条线的评测样局，打开棋谱页才取。 */
+export const runGamesQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["run", id, "games"],
+    queryFn: () => api<RunGames>(`/api/v1/runs/${encodeURIComponent(id)}/games`),
+  });
+
+/** 棋力页选中的那一轮的样局。整条线的已经取过就直接用。 */
+export const roundGamesQuery = (id: string, milestone: number) =>
+  queryOptions({
+    queryKey: ["run", id, "games", milestone],
+    queryFn: () => api<RunGames>(`/api/v1/runs/${encodeURIComponent(id)}/games/${milestone}`),
+    initialData: () => {
+      const all = queryClient.getQueryData<RunGames>(["run", id, "games"]);
+      return all && { rounds: all.rounds.filter((r) => r.milestone === milestone) };
+    },
+    initialDataUpdatedAt: () => queryClient.getQueryState(["run", id, "games"])?.dataUpdatedAt,
   });
 
 export const adminQuery = queryOptions({

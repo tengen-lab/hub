@@ -1,5 +1,5 @@
 // 示例实况预览的数据。全部是编造的演示数据，只在用户主动打开预览时使用，
-// 绝不与真实接口的返回混排。结构与 GET /api/v1/dashboard/overview、/api/v1/runs/:id 一致。
+// 绝不与真实接口的返回混排。结构与 GET /api/v1/dashboard/overview、/api/v1/runs/:id 及其 /timing、/games 一致。
 
 import { DEMO_GAMES, type DemoGameKey } from "./demo-games";
 import type {
@@ -14,6 +14,8 @@ import type {
   RatedRun,
   RoundMetric,
   RunDetail,
+  RunGames,
+  RunTiming,
   SampleGame,
   WorkerRole,
 } from "./types";
@@ -67,6 +69,10 @@ interface RunConf {
 export interface DemoData {
   overview: Overview;
   details: Record<string, RunDetail>;
+  /** 资源页另取的每轮用时和机器速度 */
+  timing: Record<string, RunTiming>;
+  /** 棋谱页、棋力页另取的样局 */
+  games: Record<string, RunGames>;
 }
 
 function rng(seed: number) {
@@ -88,6 +94,8 @@ export function demoData(): DemoData {
   const now = Date.now();
   const iso = (hoursAgo: number) => new Date(now - hoursAgo * 3600e3).toISOString();
   const details: Record<string, RunDetail> = {};
+  const timing: Record<string, RunTiming> = {};
+  const gamesOf: Record<string, RunGames> = {};
 
   function record(key: DemoGameKey, id: string, n: number): SampleGame {
     return { game_id: `${id}_g${n}`, opponent: "示例对手（脚本）", ...DEMO_GAMES[key] };
@@ -99,6 +107,7 @@ export function demoData(): DemoData {
     const endH = c.endH || 0.3;
     const hourAt = (round: number) => startedH - ((startedH - endH) * round) / c.round;
     const metrics: RoundMetric[] = [];
+    const timed: RunTiming["rounds"] = [];
     let evals = 0;
     let games = 0;
     let rows = 0;
@@ -136,14 +145,11 @@ export function demoData(): DemoData {
         shards_ingested: Math.max(1, c.shards + Math.round(gauss(r) * 0.8)),
         created_at: iso(hourAt(i)),
         ...(c.id === "demo-gm15" && i > c.round - 10 ? { telemetry: {
-          phases: { wait: 0, verify: 12, train: 57, transfer: 8, other: 2 },
           learning: { grad_norm: 0.8 + r() * 0.3, lr: 2.5e-4, weight_norm: 400 + i / 10, steps: 128, avg_game_length: 60 + r() * 4, max_deviation_ratio: 0.1, model_age: 1 + r() },
-          machines: [
-            { node_id: "node_demo1", role: "learner", rate: 24, busy_pct: 100, wait_sec: 0, wait_reason: null },
-            { node_id: "node_demo2", role: "actor", rows: 8000, rate: 9820, busy_pct: 78 + i % 7, wait_sec: 4 + i % 7, wait_reason: "enough_workers" },
-          ],
+          rows: { node_demo2: 8000 },
         } } : {}),
       });
+      if (c.id === "demo-gm15" && i > c.round - 10) timed.push({ round: i, phases: { wait: 0, verify: 12, train: 57, transfer: 8, other: 2 } });
     }
 
     const evalRows: EvalRow[] = [];
@@ -193,9 +199,9 @@ export function demoData(): DemoData {
         status: pendingNow ? "running" : "completed",
         completed_at: pendingNow ? null : iso(Math.max(0.2, hourAt(m) - 0.6)),
         evaluator_owner: pendingNow ? null : c.evaluator,
-        sample_games_json: JSON.stringify(samples),
         matches,
       });
+      if (!pendingNow) (gamesOf[c.id] ??= { rounds: [] }).rounds.push({ milestone: m, completed_at: evalRows.at(-1)!.completed_at, games: samples });
     }
 
     const last = metrics[metrics.length - 1];
@@ -242,6 +248,11 @@ export function demoData(): DemoData {
       .sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1));
     const gpuSec = c.gpuHours * 3600;
     const live = c.status === "active";
+    gamesOf[c.id] ??= { rounds: [] };
+    timing[c.id] = {
+      rounds: timed,
+      rates: timed.length ? [{ node_id: "node_demo1", role: "learner", rate: 24 }, { node_id: "node_demo2", role: "actor", rate: 9820 }] : [],
+    };
     details[c.id] = {
       run,
       metrics,
@@ -806,6 +817,6 @@ export function demoData(): DemoData {
       record: record("go1", "demo-go9_m128", 1),
     },
   };
-  cache = { overview, details };
+  cache = { overview, details, timing, games: gamesOf };
   return cache;
 }
