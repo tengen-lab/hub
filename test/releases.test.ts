@@ -83,10 +83,11 @@ it("only serves safe versioned filenames from the releases bucket", async () => 
   await env.RELEASES.put("v1/client+gpu.tar", "ok");
   expect(await content(await request(fixed.replace("+", "%2B")))).toBe("ok");
   for (const path of ["v1/artifact-only", "v1/missing", "v1/nested/file", "v1/a%2Fb", "v1/%2E%2E%2Flatest",
-    "v1/a%5Cb", "v1/a%20b", "v1/%00", "v1/%zz", "v1/", "v0/client", "v01/client", "v1.1/client"]) {
+    "v1/a%5Cb", "v1/a%20b", "v1/%00", "v1/%zz", "v1/", "v0/client", "v01/client", "v1.1/client",
+    "v0.0.0/client", "v0.01.0/client", "v1.2.3-rc1/client", "v1.2.3.4/client"]) {
     expect((await request(`/releases/download/${path}`)).status, path).toBe(404);
   }
-  for (const pointer of ["", "0", "v1/install.sh", "1\n2", "../v1"]) {
+  for (const pointer of ["", "0", "v0", "0.0.0", "v0.0.0", "0.1", "v0.01.0", "v1/install.sh", "1\n2", "../v1"]) {
     await env.RELEASES.put("latest", pointer);
     expect((await request(floating)).status).toBe(404);
   }
@@ -94,4 +95,30 @@ it("only serves safe versioned filenames from the releases bucket", async () => 
     expect((await request(fixed, { method })).status).toBe(405);
   }
   expect(await (await env.RELEASES.get("v1/client+gpu.tar"))!.text()).toBe("ok");
+});
+
+it("serves SemVer releases alongside legacy numeric versions", async () => {
+  const { env, request } = createTestEnv();
+  const cache = await caches.open("hub-releases");
+  const pointer = new URL("/releases/latest", ORIGIN).href;
+  await env.RELEASES.put("v16/install.sh", "installer 16");
+  await env.RELEASES.put("v0.17.0/install.sh", "installer 0.17.0");
+  await env.RELEASES.put("v0.17.0/engine-0.17.0.tar.zst", "engine 0.17.0");
+  await env.RELEASES.put("v1.0.0/install.sh", "installer 1.0.0");
+
+  await env.RELEASES.put("latest", "16\n");
+  expect(await (await request("/install.sh")).text()).toBe("installer 16");
+
+  await env.RELEASES.put("latest", "0.17.0\n");
+  await cache.delete(pointer);
+  expect(await (await request("/install.sh")).text()).toBe("installer 0.17.0");
+
+  const fixedSemver = await request("/releases/download/v0.17.0/engine-0.17.0.tar.zst");
+  expect(fixedSemver.status).toBe(200);
+  expect(fixedSemver.headers.get("Cache-Control")).toBe(immutable);
+  expect(await content(fixedSemver)).toBe("engine 0.17.0");
+
+  await env.RELEASES.put("latest", "v1.0.0\n");
+  await cache.delete(pointer);
+  expect(await (await request("/install.sh")).text()).toBe("installer 1.0.0");
 });

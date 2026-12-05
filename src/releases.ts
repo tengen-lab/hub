@@ -1,7 +1,15 @@
 const latestTtl = "public, max-age=60";
 const versionTtl = "public, max-age=31536000, immutable";
 const maxCacheBytes = 512_000_000;
+const legacyVersionRe = /^[1-9][0-9]*$/;
+const semverRe = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const notFound = () => new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+
+function parseReleaseVersion(raw: string): string | null {
+  if (legacyVersionRe.test(raw)) return raw;
+  if (semverRe.test(raw) && raw !== "0.0.0") return raw;
+  return null;
+}
 
 async function latestVersion(bucket: R2Bucket, cache: Cache, origin: string) {
   const key = new URL("/releases/latest", origin).href;
@@ -13,8 +21,9 @@ async function latestVersion(bucket: R2Bucket, cache: Cache, origin: string) {
     await pointer.body.cancel();
     return null;
   }
-  const version = (await pointer.text()).trim();
-  if (!/^[1-9][0-9]*$/.test(version)) return null;
+  const raw = (await pointer.text()).trim();
+  const version = parseReleaseVersion(raw.startsWith("v") ? raw.slice(1) : raw);
+  if (!version) return null;
   await cache.put(key, new Response(version, { headers: { "Cache-Control": latestTtl } }));
   return version;
 }
@@ -33,9 +42,10 @@ export async function downloadRelease(request: Request, bucket: R2Bucket, ctx: P
   }
   const url = new URL(request.url);
   const path = url.pathname === "/install.sh" ? "/releases/latest/download/install.sh" : url.pathname;
-  const match = /^\/releases\/(?:download\/v([1-9][0-9]*)|latest\/download)\/([^/]+)$/.exec(path);
+  const match = /^\/releases\/(?:download\/v([^/]+)|latest\/download)\/([^/]+)$/.exec(path);
   if (!match) return notFound();
-  const fixedVersion = match[1];
+  const fixedVersion = match[1] === undefined ? null : parseReleaseVersion(match[1]);
+  if (match[1] !== undefined && !fixedVersion) return notFound();
   let filename: string;
   try { filename = decodeURIComponent(match[2]); } catch { return notFound(); }
   if (/[^A-Za-z0-9._+-]/.test(filename) || filename === "." || filename === "..") return notFound();

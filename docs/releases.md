@@ -6,13 +6,13 @@
 
 ```text
 latest
-v1/install.sh
-v1/<安装包文件名>
-v2/install.sh
-v2/<安装包文件名>
+v16/install.sh
+v16/<安装包文件名>
+v0.17.0/install.sh
+v0.17.0/<安装包文件名>
 ```
 
-`latest` 是纯文本正整数，例如 `2`，可带结尾换行。对应目录是 `v2/`。文件名使用英文字母、数字、点、下划线、加号和连字符。
+`latest` 是纯文本版本号，支持语义化版本（例如 `0.17.0`，可带可选 `v` 前缀与结尾换行）以及历史正整数版本（例如 `16`）。对应目录是 `v0.17.0/` 或 `v16/`。文件名使用英文字母、数字、点、下划线、加号和连字符。
 
 ## 发布顺序
 
@@ -20,14 +20,14 @@ v2/<安装包文件名>
 2. 选一个新版本号，把安装脚本、安装包和该版本需要的其他文件全部上传到版本目录，并将同一版本发布到 GitHub 作为备用。已发布的版本路径永久对应原文件，修订文件时使用新版本号。
 3. 从 `/releases/download/v<版本号>/<文件名>` 下载并核对文件，再更新 `latest`。接入页在首次发布前显示“安装包准备中”。
 
-以下命令以第 2 版为例。在待发布文件的目录里把 `$package` 设为安装包文件名。
+以下命令以 `0.17.0` 为例。在待发布文件的目录里把 `$package` 设为安装包文件名。
 
 ```sh
-npx wrangler r2 object put "tengen-releases/v2/$package" --file "$package" --remote
-npx wrangler r2 object put tengen-releases/v2/install.sh --file install.sh --remote
-curl -fI https://tengen.atoma.one/releases/download/v2/install.sh
+npx wrangler r2 object put "tengen-releases/v0.17.0/$package" --file "$package" --remote
+npx wrangler r2 object put tengen-releases/v0.17.0/install.sh --file install.sh --remote
+curl -fI https://tengen.atoma.one/releases/download/v0.17.0/install.sh
 # 核对该版本所有文件后切换
-printf '2\n' | npx wrangler r2 object put tengen-releases/latest --pipe --remote
+printf '0.17.0\n' | npx wrangler r2 object put tengen-releases/latest --pipe --remote
 ```
 
 本地联调使用 `--local` 上传到本地桶，配合 `npm run dev` 访问相同路径。
