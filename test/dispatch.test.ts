@@ -102,8 +102,8 @@ it("prefers the faster available learner for a cold session", async () => {
 it("replays completion without a second grant and never renews an expired lease", async () => {
   const { ctx, learner }=await setup();
   const l=(await take(ctx,learner,["learner"])).lease;
-  expect(l.heartbeat_interval_sec).toBe(120);
-  expect(Math.abs(Date.parse(l.expires_at)-Date.now()-600000)).toBeLessThan(2000);
+  expect(l.heartbeat_interval_sec).toBe(45);
+  expect(Math.abs(Date.parse(l.expires_at)-Date.now()-180000)).toBeLessThan(2000);
   await prepareRound(ctx,learner,l);
   const body={node_id:learner.nodeId,report:{kind:"learn_done",rows_added:0,samples_trained:0,session_id:l.sessionId,shard_verdicts:[]},
     next:{node_id:learner.nodeId,roles:["actor"],games:[],live_sessions:learner.sessions}};

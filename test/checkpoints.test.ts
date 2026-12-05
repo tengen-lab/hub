@@ -139,10 +139,10 @@ describe("resident learning and artifact retention", () => {
     expect(await remaining(ctx, "actor_model")).toContain(3);
     if (mode === "offline") {
       await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = ? WHERE id = ?")
-        .bind(new Date(Date.now() - 9 * 60_000).toISOString(), learner.nodeId).run();
+        .bind(new Date(Date.now() - 3 * 60_000).toISOString(), learner.nodeId).run();
       expect(await lease(ctx, peer, "learner")).toBeNull();
       await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL,last_seen_at = ? WHERE id = ?")
-        .bind(new Date(Date.now() - 11 * 60_000).toISOString(), learner.nodeId).run();
+        .bind(new Date(Date.now() - 4 * 60_000).toISOString(), learner.nodeId).run();
     } else if (mode === "quarantined") {
       await ctx.request(`/api/v1/admin/nodes/${learner.nodeId}/quarantine`, { cookie: admin.cookie, body: { quarantined: true } });
     } else {

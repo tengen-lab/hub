@@ -41,7 +41,10 @@ export async function runSupply(
       .bind(run.id),
     db
       .prepare(
-        "SELECT leased_at FROM task_leases WHERE run_id=? AND role='learner' AND status='leased' AND model_round IS NOT NULL AND expires_at>? LIMIT 1",
+        `SELECT leased_at FROM task_leases
+         WHERE run_id=? AND role='learner' AND status='leased'
+           AND COALESCE(task_kind, json_extract(payload_json, '$.kind')) = 'learn_round'
+           AND expires_at>? LIMIT 1`,
       )
       .bind(run.id, at),
   ]);
@@ -142,5 +145,6 @@ export async function runSupply(
     estimatedRows,
     evalsPerRow,
     sustainedRowsPerSec,
+    isLearning: learning.results.length > 0,
   };
 }

@@ -38,7 +38,7 @@ import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
-import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
+import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import { downloadRelease } from "./releases";
@@ -415,6 +415,13 @@ app.post("/api/v1/tasks/:id/fail", async (c) => {
   const body = await readJson<{ node_id: string; error: string }>(c.req.raw);
   if (!body?.node_id) return c.json({ error: "node_id required" }, 400);
   const res = await failLease(c.env, c.get("identity"), c.req.param("id"), body);
+  return Response.json(res.body, { status: res.status });
+});
+
+app.post("/api/v1/sessions/release", async (c) => {
+  const body = await readJson<{ node_id?: string; run_ids?: string[] }>(c.req.raw);
+  if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
+  const res = await releaseSessions(c.env, c.get("identity"), { node_id: body.node_id, run_ids: body.run_ids });
   return Response.json(res.body, { status: res.status });
 });
 

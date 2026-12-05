@@ -1,4 +1,4 @@
-import { onlineSince } from "./timing";
+import { sessionOnlineSince } from "./timing";
 import type { TrainingRunRow } from "./types";
 
 export interface LiveSession { run_id: string; epoch: number; round: number; session_id: string }
@@ -41,6 +41,6 @@ export async function rollbackIfUnavailable(db: D1Database, run: TrainingRunRow,
            AND n.status <> 'quarantined' AND p.approval_status = 'approved' AND (p.role = 'admin' OR p.can_learn)
            AND p.verification_reason IS NULL)
      RETURNING *`,
-  ).bind(now, run.id, run.epoch, run.current_round, onlineSince(Date.parse(now))).first<TrainingRunRow>();
+  ).bind(now, run.id, run.epoch, run.current_round, sessionOnlineSince(Date.parse(now))).first<TrainingRunRow>();
   return updated;
 }
