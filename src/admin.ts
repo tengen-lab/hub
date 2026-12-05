@@ -518,3 +518,20 @@ export async function releaseVerifiedAccount(env: Env, admin: Identity, id: stri
   ]);
   return edit.meta.changes ? Response.json({ ok: true }) : Response.json({ error: "account_not_held" }, { status: 409 });
 }
+
+const NODE_ROLES = ["actor", "evaluator", "learner"];
+
+/** 限制一台机器能做哪些活（roles 为允许的角色，null 取消限制）。不改机器自己申报的角色，只在派任务时取交集。 */
+export async function handleAdminNodeRoles(env: Env, admin: Identity, nodeId: string, body: unknown) {
+  const roles = (body as { roles?: unknown } | null)?.roles;
+  if (roles !== null && (!Array.isArray(roles) || !roles.every((r) => NODE_ROLES.includes(r as string)) || new Set(roles).size !== roles.length)) {
+    return Response.json({ error: `roles must be null or distinct values from ${NODE_ROLES.join(", ")}` }, { status: 400 });
+  }
+  const value = roles === null ? null : JSON.stringify(roles);
+  const [res] = await env.DB.batch([
+    env.DB.prepare("UPDATE worker_nodes SET admin_roles_json=?1 WHERE id=?2").bind(value, nodeId),
+    auditStatement(env.DB, admin, "admin.node.roles", "worker_node", nodeId, { roles }, true),
+  ]);
+  if (!res.meta.changes) return Response.json({ error: "Node not found" }, { status: 404 });
+  return Response.json({ ok: true, node_id: nodeId, roles });
+}

@@ -49,6 +49,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 解除普通账号校验限制 | `POST /api/v1/admin/users/:id/verification/release` | 空对象。清零账号与名下所有节点的证据，适用于触发节点已删除的情况 |
 | 建邀请码 | `POST /api/v1/admin/invites` | `note`、`max_uses`（默认 5）、`grants_learn`（默认否）、`code`（不填则自动生成） |
 | 隔离、解除隔离节点 | `POST /api/v1/admin/nodes/:id/quarantine` | `quarantined`：`true` 或 `false` |
+| 限制一台机器做哪些活 | `PATCH /api/v1/admin/nodes/:id/roles` | `roles`：允许的角色（`actor`、`evaluator`、`learner` 中不重复的几个），`null` 取消限制。不改机器自己申报的角色，派任务时只取两者交集；公开天梯不是角色，不受影响。写入操作记录。平时不用设，评测派给谁由下面的代价规则决定 |
 | 看、改天元在公开天梯上的档位 | `GET`、`PUT /api/v1/admin/ladder/:game/tiers` | `PUT` 传 `evals`：1 到 8 个不重复的每步评估次数（1..100000），例如 `{"evals":[129,1025]}`。这是该棋种天元每一代的档位，立即生效：改之前进榜、还没定级的那一代马上让位（已下的盘和分数保留，不再加盘），最近评测完的一代按新档位进榜。只追加不改旧值，`history` 列出每次设置及生效时间，写入操作记录。没设过时天梯机按自己的 `--evals` 下 |
 | 触发天梯棋谱归档 | `POST /api/v1/admin/ladder/archive` | `game`、`max_games`（默认 500，范围 1..500）、`retention_days`（默认 14，范围 1..3650）均可选。把尚未归档的 `ladder_games` 按月写入 R2 不可变 `.jsonl.gz` 分片，刷新各配对精选保留局，清理超过保留期的非精选明细，并记录操作审计 |
 
@@ -97,7 +98,9 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 
 常规训练线建好就是 `active`，有节点在线会立刻开始派任务。
 
-评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。同一条线使用同一种驱动。
+评测只派给装了对应引擎的节点：五子棋要 Rapfi，象棋要 Pikafish，9 路围棋要 KataGo。没有这样的节点时，评测会一直排着，训练不受影响。
+
+能接的机器里，评测派给代价最小的那台（`src/planner.ts` 的 `evalCosts`）：代价 = 做完要多久 × 这段时间让出的其他工作占集群的份额。做完要多久用该机器同棋种近 7 天评测实测的每秒评估次数，没测过的按同型号显卡，再没有按已知机器的中位数。让出的工作：自对弈按它占全体自对弈产出的比例，公开天梯按它占在下天梯机器数的比例，两者同等看待；只做评测的机器代价为 0。来领评测的机器发现有一台空闲或只在做自对弈、代价至少低 15% 的机器时，就把评测留给那台；双方都不让出工作时，让给至少快 15% 且正空着的那台。评测排了 15 分钟还没人接，谁来领谁做。随机落子的试跑客户端（`rust-rollout`）只能领 `mini` 规格的训练线。同一条线使用同一种驱动。
 
 ## 出错时
 

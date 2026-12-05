@@ -15,7 +15,7 @@ import {
   handleAdminCreateInvite,
   handleAdminCreateNotice,
   handleAdminCreateRun,
-  handleAdminNodeQuarantine,
+  handleAdminNodeQuarantine, handleAdminNodeRoles,
   handleAdminPatchRun,
   handleAdminSettingsPatch,
   releaseVerificationGate, releaseVerifiedAccount, retryEvaluation,
@@ -585,6 +585,9 @@ app.post("/api/v1/admin/nodes/:id/quarantine", async (c) => {
   const body = await readJson<{ quarantined?: boolean }>(c.req.raw);
   return handleAdminNodeQuarantine(c.env, c.get("identity"), c.req.param("id"), body?.quarantined ?? true);
 });
+
+app.patch("/api/v1/admin/nodes/:id/roles", async (c) =>
+  handleAdminNodeRoles(c.env, c.get("identity"), c.req.param("id"), await readJson(c.req.raw)));
 
 // ---------------------------------------------------------------- 其余
 

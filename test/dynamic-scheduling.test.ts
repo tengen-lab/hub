@@ -320,6 +320,31 @@ describe("dynamic cluster planner (unit)", () => {
     expect(immuneToSpike.maxConcurrency).toBe(1);
   });
 
+  it("gives an evaluation to the machine that loses the least other work for the shortest time", () => {
+    // A slow 1080 Ti that only evaluates and plays the public ladder, next to L4s doing self-play and evaluating 3x faster.
+    const ladder = makeNode({ id: "1080ti", gpu_name: "NVIDIA GeForce GTX 1080 Ti", roles: ["evaluator"], can_play_external: true, eval_rate: 600, ladder: true });
+    const l4 = (id: string) => makeNode({ id, gpu_name: "NVIDIA L4", roles: ["actor", "evaluator"], can_play_external: true,
+      actor_rows_per_sec: 104.2, eval_rate: 1900, busy: true, active_role: "actor" });
+    const learnerNode = makeNode({ id: "4070tis", gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER", roles: ["learner", "actor"], learner_seconds: 52 });
+    const plan = (requesting: ClusterNode, nodes: ClusterNode[], pendingSec = 0) => planEvaluation({
+      requestingNode: requesting, allNodes: nodes, runStatus: "active", activeEvalCount: 0, pendingEvalCount: 1,
+      rowsPerRound: 16384, roundSeconds: 92, priors, reservedLearnerId: "4070tis", pendingSec, ladderNodeCount: 1,
+    });
+    const cluster = [ladder, l4("l4-1"), l4("l4-2"), learnerNode];
+    // Half of the ladder for 3x as long costs more than a quarter of self-play: the ladder machine yields, the L4 does not.
+    expect(plan(ladder, cluster).shouldYield).toBe(true);
+    expect(plan({ ...cluster[1], busy: false, active_role: null }, cluster).shouldYield).toBe(false);
+    // Without an L4 the ladder machine evaluates itself.
+    expect(plan(ladder, [ladder, learnerNode]).shouldYield).toBe(false);
+    // An evaluation nobody took for 15 minutes goes to whoever asks.
+    expect(plan(ladder, cluster, 900).shouldYield).toBe(false);
+    // Two machines with nothing else to do: the clearly faster idle one takes it.
+    const spare = makeNode({ id: "spare-l4", gpu_name: "NVIDIA L4", roles: ["evaluator"], can_play_external: true, eval_rate: 1900 });
+    const plain = { ...ladder, ladder: false };
+    expect(plan(plain, [plain, spare, learnerNode]).shouldYield).toBe(true);
+    expect(plan(spare, [plain, spare, learnerNode]).shouldYield).toBe(false);
+  });
+
   it("sizes big-VRAM learner gap shards cleanly without wasteful 3s micro-shards", () => {
     // A100: targetEvals = 262144 in 27.3s (~9602 evals/s).
     const targetEvals = 262144;

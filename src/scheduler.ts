@@ -32,6 +32,7 @@ import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
+import { activeLadderNodes } from "./public-ladder";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -247,12 +248,13 @@ type NodeRow = {
   current_completed_at: string | null;
   current_run_id: string | null;
   current_release_session: number | string | null;
+  admin_roles_json: string | null;
 };
 async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:WorkerRole[]):Promise<
   {denied:{status:number;body:Record<string,unknown>}} | {node:NodeRow;capabilities:Record<string,unknown>}> {
   const deny=(status:number,error:string,detail:Record<string,unknown>={})=>({denied:{status,body:{error,...detail}}});
   if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
-  const node=await env.DB.prepare(`SELECT n.id,n.status,n.gpu_name,n.capabilities_json,n.current_lease_id,n.idle_next_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
+  const node=await env.DB.prepare(`SELECT n.id,n.status,n.gpu_name,n.capabilities_json,n.current_lease_id,n.idle_next_json,n.admin_roles_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
     l.completed_at AS current_completed_at, l.run_id AS current_run_id, l.payload_json->>'$.release_session' AS current_release_session,
     (SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
     FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
@@ -402,6 +404,9 @@ export async function leaseNextTask(
   const access=await eligibleNode(env,identity,body.node_id,body.roles);
   if("denied" in access)return access.denied;
   const {node,capabilities}=access;
+  // 管理员限制了这台机器能做的活时，只按允许的角色派。
+  const adminRoles=node.admin_roles_json?safeJsonParse(node.admin_roles_json):null;
+  if(Array.isArray(adminRoles))body={...body,roles:body.roles.filter((r)=>adminRoles.includes(r))};
   const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
   const supportsHandover = clientVersion >= HANDOVER_MIN_CLIENT_VERSION;
   const now = new Date();
@@ -941,6 +946,7 @@ export async function leaseNextTask(
         milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
         report_key: string; report_size: number; report_sha256: string;
         opponents_json: string;
+        created_at: string;
         last_rejected_node: string | null;
         original_node_id: string | null;
       }>();
@@ -988,9 +994,29 @@ export async function leaseNextTask(
             (e.attempt === 1 || e.original_node_id !== n.id);
           return { ...n, can_evaluate_current: canRunForMilestone };
         });
+        // 评测代价要用各机器实测的评测速度（同棋种近 7 天）和谁在下公开天梯。
+        const [evalSpeeds, ladderNow] = await Promise.all([
+          env.DB.prepare(
+            `SELECT e.node_id, SUM(json_extract(e.eval_telemetry,'$.timings.evals')) AS evals,
+                    SUM(json_extract(e.eval_telemetry,'$.timings.run')) AS run
+             FROM eval_results e JOIN training_runs r ON r.id = e.run_id
+             WHERE r.game = ?1 AND e.completed_at >= ?2 AND e.eval_telemetry IS NOT NULL
+             GROUP BY e.node_id`,
+          ).bind(run.game, new Date(now.getTime() - 7 * 86400_000).toISOString())
+            .all<{ node_id: string; evals: number | null; run: number | null }>(),
+          activeLadderNodes(env.DB, nowIso),
+        ]);
+        const evalRate = new Map(evalSpeeds.results.filter((s) => s.node_id && s.evals && s.run && s.run > 0).map((s) => [s.node_id, s.evals! / s.run!]));
+        const ladderIds = new Set([...ladderNow.values()].map((l) => l.node_id));
+        for (const n of evalNodes) {
+          n.eval_rate = evalRate.get(n.id) ?? null;
+          n.ladder = ladderIds.has(n.id);
+        }
         const selfNode = evalNodes.find((n) => n.id === node.id);
         if (selfNode) {
           const evalPlan = planEvaluation({
+            ladderNodeCount: ladderIds.size,
+            pendingSec: Math.max(0, (now.getTime() - Date.parse(e.created_at)) / 1000),
             requestingNode: selfNode,
             allNodes: evalNodes,
             runStatus: run.status,
