@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { ladderQuery } from "../api";
-import { int } from "../format";
+import { int, roundName } from "../format";
 import type { CheckpointHistory, LadderRecord, NetEntry } from "../ladder";
 import { buildPublicBoard, expected, rankText, type Tally } from "../public-ladder";
 import { ruleShort } from "../strength";
@@ -31,7 +31,7 @@ function Gain({ g }: { g: Gap }) {
   const sure = Math.max(0, size - g.pm);
   const label = `${signed(g.diff)} ± ${int(g.pm)} 分`;
   return (
-    <Kpi title={<>比第{int(g.from.milestone)}轮</>} value={signed(g.diff)} unit="分">
+    <Kpi title={<>比{roundName(g.from.milestone)}</>} value={signed(g.diff)} unit="分">
       <span className={g.diff < 0 ? "kpi-gain down" : "kpi-gain"} role="img" aria-label={label} title={label}>
         <i style={{ width: `${(100 * sure) / (size + g.pm)}%` }} />
       </span>
@@ -101,14 +101,14 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
     yFmt: score,
     series: [{ cls: "ink", dots: true, band: true, points: shown.map((n) => ({ x: n.milestone, y: n.elo, lo: n.elo - n.pm, hi: n.elo + n.pm, open: !n.confident })) }],
     marks: [{ x: latest.milestone, kind: "ring", text: "最新" }],
-    tipTitle: (x) => `第${int(x)}轮`,
+    tipTitle: (x) => roundName(x),
     tip: (x) => {
       const at = points.findIndex((q) => q.milestone === x);
       const n = points[at];
       const prev = points[at - 1];
       return [
         { cls: "ink", name: "天梯分", value: `${score(n.elo)} ± ${int(n.pm)}` },
-        ...(prev ? [{ name: `比第${int(prev.milestone)}轮，± ${int(gap(n.id, prev.id))}`, value: signed(n.elo - prev.elo) }] : []),
+        ...(prev ? [{ name: `比${roundName(prev.milestone)}，± ${int(gap(n.id, prev.id))}`, value: signed(n.elo - prev.elo) }] : []),
         { name: "对局", value: <Measure value={int(n.games)} unit="盘" /> },
       ];
     },
@@ -116,7 +116,7 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
   return (
     <div className="gens">
       <div className="gens-head">
-        <h2><span className="num">第{int(p.milestone)}轮</span>{p === latest && <span className="tag">最新</span>}</h2>
+        <h2><span className="num">{roundName(p.milestone)}</span>{p === latest && <span className="tag">最新</span>}</h2>
         <p>
           {rule && <>{ruleShort(rule)} · </>}天梯分 <b className="num">{score(p.elo)}</b> ± {int(p.pm)} · <Measure value={int(p.games)} unit="盘" />
           {e?.completed_at && <> · <Stamp t={e.completed_at} /></>}
@@ -148,7 +148,7 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
           <VersusList
             action="选中"
             rows={rivals.map(({ n, r }) => ({
-              id: n.id, name: <>第{int(n.milestone)}轮</>, label: `第${n.milestone}轮`, t: tallyOf(r), expected: expected(p.elo - n.elo), onPick: () => onPick(n.milestone),
+              id: n.id, name: <>{roundName(n.milestone)}</>, label: `第${n.milestone}轮`, t: tallyOf(r), expected: expected(p.elo - n.elo), onPick: () => onPick(n.milestone),
             }))}
           />
         </section>
@@ -169,7 +169,7 @@ export function CheckpointStrength({ d, history, picked, onPick }: {
       <DataTable
         head={["轮次", "天梯分", "比上一代", "盘数"]}
         rows={points.map((n, k) => [
-          `第${int(n.milestone)}轮`,
+          roundName(n.milestone),
           `${score(n.elo)} ± ${int(n.pm)}`,
           k ? `${signed(n.elo - points[k - 1].elo)} ± ${int(gap(n.id, points[k - 1].id))}` : "—",
           int(n.games),

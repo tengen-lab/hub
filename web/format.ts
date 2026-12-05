@@ -46,10 +46,8 @@ export const stampText = (t: string) => shifted(t, 8).slice(5, 16).replace("T", 
 export const utcText = (t: string) => `${new Date(t).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 export const timeOf = (t: string) => shifted(t, 8).slice(11, 16);
 export const dayOf = (t: string) => shifted(t, 8).slice(0, 10);
-export const gameStampText = (t: string) => {
-  const stamp = stampText(t);
-  return `${Number(stamp.slice(0, 2))}月${Number(stamp.slice(3, 5))}日 ${stamp.slice(6)}`;
-};
+/** 轮次是编号，不加千分位：第2176轮 */
+export const roundName = (n: number) => `第${n}轮`;
 
 export function agoText(t: string, now = Date.now()) {
   const s = Math.max(0, (now - new Date(t).getTime()) / 1000);

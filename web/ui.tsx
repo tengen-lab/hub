@@ -6,7 +6,7 @@ import { toast, useNow } from "./store";
 // ---------------------------------------------------------------- 棋局结束方式
 
 /** 结束方式的描边小标签，跟在胜负印章后面读：棋盘上分出胜负用墨色，判负用赭黄，认输淡灰。 */
-export const EndingTag = ({ kind, text }: { kind: "board" | "foul" | "resign" | null; text: string }) =>
+export const EndingTag = ({ kind, text }: { kind: "board" | "foul" | "resign" | "draw" | null; text: string }) =>
   kind && text ? <i className="end-tag" data-kind={kind}>{text}</i> : null;
 
 // ---------------------------------------------------------------- 时间

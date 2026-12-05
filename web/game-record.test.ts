@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { gameStampText } from "./format";
+import { stampText } from "./format";
 import { gameRecord } from "./game-record";
 
 const item = {
@@ -18,7 +18,7 @@ it("names both sides and marks the engine that won a red-side loss", () => {
     result: "",
     rule: "",
   });
-  expect(gameStampText("2026-12-04T08:19:00Z")).toBe("12月4日 16:19");
+  expect(stampText("2026-12-04T08:19:00Z")).toBe("12-04 16:19");
 });
 
 it("names an older checkpoint and marks a win from the second side", () => {

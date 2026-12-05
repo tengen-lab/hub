@@ -10,7 +10,7 @@ import { collectKifu, type Kifu, KifuCard } from "../components/kifu";
 import { RunTraining } from "../components/run-training";
 import { RunUsage } from "../components/run-usage";
 import { demoData, isDemoId } from "../demo";
-import { int, pct, roundText, STATUS } from "../format";
+import { int, pct, roundText, STATUS, roundName } from "../format";
 import { useMe, useOverview, usePoll, useRoundGames, useRunGames, useTitle } from "../hooks";
 import { CheckpointStrength } from "../components/checkpoint-strength";
 import { type CheckpointHistory, checkpointHistory, ladderPools } from "../ladder";
@@ -430,7 +430,7 @@ function Games({ d, demo }: { d: RunDetail; demo: boolean }) {
     <>
       {rounds.map(([milestone, items]) => (
         <section className="round-games" key={milestone}>
-          <h3><span className="num">第{int(milestone)}轮</span><Stamp t={items[0].at} /></h3>
+          <h3><span className="num">{roundName(milestone)}</span><Stamp t={items[0].at} /></h3>
           <ul className="kifus">
             {items.map((it) => <KifuCard key={it.record.game_id} it={it} demo={demo} />)}
           </ul>

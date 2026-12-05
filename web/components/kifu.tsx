@@ -6,6 +6,7 @@ import { replay } from "../store";
 import type { RunDetail, RunGames, SampleGame } from "../types";
 import { DemoChip, EndingTag, Measure } from "../ui";
 import { Board } from "./board";
+import { SideMark } from "./side-mark";
 
 export interface Kifu {
   game: string;
@@ -63,7 +64,7 @@ export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
           {demo && <DemoChip />}
         </h3>
         {them.budget && <p>每步<Measure value={them.budget.value} unit={them.budget.unit} /></p>}
-        <p className="lib-meta">执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>      </div>
+        <p className="lib-meta"><SideMark game={it.game} first={us === 0} />执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>      </div>
     </li>
   );
 }

@@ -5,15 +5,16 @@ import { useMemo } from "react";
 import { type LibraryFilter, libraryFilter, libraryGames, libraryQuery } from "../api";
 import { buildTimeline, gameSpec, sideName } from "../boards";
 import { Board } from "../components/board";
+import { SideMark } from "../components/side-mark";
 import { collectKifu, KifuCard } from "../components/kifu";
 import { demoData } from "../demo";
 import { endingKind, endingText } from "../game-record";
-import { gameStampText, int, pct, utcText } from "../format";
+import { int, pct, roundName } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { limitText, scoreOf, sum, tallyText } from "../public-ladder";
 import { replay } from "../store";
 import type { GameLibrary, LibraryGame, ReplayItem } from "../types";
-import { EndingTag, Measure, PagePending, Seg } from "../ui";
+import { EndingTag, Measure, Stamp, PagePending, Seg } from "../ui";
 
 const RESULT = { win: "胜", draw: "和", loss: "负" } as const;
 const resultOf = (g: LibraryGame) => (g.score === 1 ? "win" : g.score === 0 ? "loss" : "draw");
@@ -45,10 +46,10 @@ function GameCard({ game, g }: { game: string; g: LibraryGame }) {
         <span className="lib-text">
           <span className="lib-title"><i className={`lib-result ${result}`}>{RESULT[result]}</i><b>{round ? `第${round}轮` : g.opponent}</b><EndingTag kind={endingKind(g.ending)} text={ending} /></span>
           {g.search_limit && <span className="unit-text">{limitText(g.search_limit)}</span>}
-          <span><span className="num">第{int(g.milestone)}轮</span> 执{sideName(game, g.first).replace("方", "")}{!round && g.arm && <small>{g.arm}</small>}</span>          <span className="lib-meta">
+          <span><span className="num">{roundName(g.milestone)}</span> <SideMark game={game} first={g.first} />执{sideName(game, g.first).replace("方", "")}{!round && g.arm && <small>{g.arm}</small>}</span>          <span className="lib-meta">
             <Measure value={String(g.moves.length)} unit="手" />{g.opening !== null && <> · 开局 {g.opening + 1}</>}
           </span>
-          <time className="lib-meta num" dateTime={g.at} title={utcText(g.at)}>{gameStampText(g.at)}</time>
+          <span className="lib-meta"><Stamp t={g.at} /></span>
         </span>
       </button>
     </li>

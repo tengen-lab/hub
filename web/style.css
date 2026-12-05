@@ -1816,39 +1816,61 @@ input[type="radio"] {
   font-size: 14px;
   color: var(--ink-2);
 }
+/* 进度：一笔墨线走到当前一手，把手是一枚棋子 */
 #th-range {
   -webkit-appearance: none;
   appearance: none;
+  width: 100%;
   margin: 0;
   border: 0;
   padding: 0;
   background: none;
-  min-height: 26px;
+  min-height: 30px;
   cursor: pointer;
+  outline: none;
 }
 #th-range::-webkit-slider-runnable-track {
-  height: 3px;
-  background: linear-gradient(90deg, var(--ink) var(--p, 0%), var(--rule-2) var(--p, 0%));
+  height: 4px;
+  border-radius: 2px;
+  background:
+    linear-gradient(90deg, var(--ink) var(--p, 0%), transparent var(--p, 0%)) 0 0 / 100% 4px no-repeat,
+    linear-gradient(var(--rule-2), var(--rule-2)) 0 50% / 100% 1px no-repeat;
 }
 #th-range::-moz-range-track {
-  height: 3px;
-  background: linear-gradient(90deg, var(--ink) var(--p, 0%), var(--rule-2) var(--p, 0%));
+  height: 4px;
+  border-radius: 2px;
+  background:
+    linear-gradient(90deg, var(--ink) var(--p, 0%), transparent var(--p, 0%)) 0 0 / 100% 4px no-repeat,
+    linear-gradient(var(--rule-2), var(--rule-2)) 0 50% / 100% 1px no-repeat;
 }
 #th-range::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
+  margin-top: -8px;
   border-radius: 50%;
-  background: var(--ink);
-  border: 2px solid var(--paper-2);
-  margin-top: -7.5px;
+  border: 0;
+  background: radial-gradient(circle at 36% 30%, color-mix(in srgb, var(--ink) 62%, var(--paper)), var(--ink) 62%);
+  box-shadow: 1px 2px 3px rgb(0 0 0 / 0.3);
+  transition: transform 0.15s var(--ease-drop, ease-out);
 }
 #th-range::-moz-range-thumb {
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  background: var(--ink);
-  border: 2px solid var(--paper-2);
+  border: 0;
+  background: radial-gradient(circle at 36% 30%, color-mix(in srgb, var(--ink) 62%, var(--paper)), var(--ink) 62%);
+  box-shadow: 1px 2px 3px rgb(0 0 0 / 0.3);
+}
+#th-range:hover::-webkit-slider-thumb,
+#th-range:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+#th-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px var(--paper-2), 0 0 0 5px var(--cinnabar);
+}
+#th-range:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px var(--paper-2), 0 0 0 5px var(--cinnabar);
 }
 .th-side {
   padding: 20px 22px 16px;
@@ -2341,12 +2363,47 @@ input[type="radio"] {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 0 0.6em;
+  align-items: center;
+  min-height: 30px;
 }
-.game-summary dt,
 .game-meta {
   color: var(--ink-3);
 }
+.gs-arm {
+  color: var(--ink-3);
+}
+.gs-sep {
+  margin: 0 0.45em;
+  color: var(--rule-2);
+}
+.gs-round {
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.game-summary .lib-result {
+  margin-inline-start: 0.6em;
+}
+.game-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 0;
+  margin-top: 6px;
+}
+.gm-part {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.gm-dot {
+  margin: 0 0.5em;
+  color: var(--rule-2);
+}
 .game-summary dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   overflow-wrap: anywhere;
 }
 .game-meta {
@@ -2355,13 +2412,40 @@ input[type="radio"] {
 .game-meta time {
   white-space: nowrap;
 }
-.game-win {
-  margin-inline-start: 0.5em;
-  padding-inline: 0.3em;
-  color: var(--celadon);
-  border: 1px solid currentColor;
-  font-size: 0.92em;
-  white-space: nowrap;
+/* 执哪一方：缩小的棋子或棋子。和棋盘上的子同一套颜色 */
+.side-mark {
+  --size: 18px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--size);
+  height: var(--size);
+  margin-inline-end: 0.35em;
+  border-radius: 50%;
+  vertical-align: -4px;
+  font: 600 calc(var(--size) * 0.6) / 1 var(--serif);
+  font-style: normal;
+  box-shadow: 0.5px 1px 1.5px rgb(0 0 0 / 0.3);
+}
+.game-summary dt .side-mark {
+  --size: 26px;
+  margin: 0;
+}
+.side-mark.piece {
+  background: var(--disc);
+  border: 1px solid var(--disc-edge);
+}
+.side-mark.piece.red {
+  color: #ad2c18;
+}
+.side-mark.piece.black {
+  color: #24211c;
+}
+.side-mark.stone.black {
+  background: radial-gradient(circle at 36% 30%, #5a5752, #24221f 45%, #0c0b0a);
+}
+.side-mark.stone.white {
+  background: radial-gradient(circle at 36% 30%, #fffefa, #f1ede1 60%, #cfc8b6);
 }
 
 /* ---------- 天梯：横着的梯级是外部引擎（白子），往上爬的是天元（黑子） ---------- */
@@ -3592,6 +3676,7 @@ input[type="radio"] {
 .end-tag[data-kind="foul"] {
   color: var(--ochre);
 }
+.end-tag[data-kind="draw"],
 .end-tag[data-kind="resign"] {
   color: var(--ink-3);
   border-color: var(--rule-2);

@@ -6,7 +6,7 @@ import { Board } from "../components/board";
 import { GameSummary } from "../components/game-summary";
 import { NoticeList } from "../components/notices";
 import { Spark } from "../components/rating";
-import { cn, fmtP, int, money, pct, ROLE, roundText } from "../format";
+import { cn, fmtP, int, money, pct, ROLE, roundText, roundName } from "../format";
 import { useOverview, useTitle } from "../hooks";
 import { buildLadder, checkpointHistory, ladderPools, type CheckpointHistory, type Ladder } from "../ladder";
 import { replay } from "../store";
@@ -150,7 +150,7 @@ function Headline({ summary, history }: { summary: StrengthSummary; history: Che
   const gain = current && first ? Math.round(current.elo - first.elo) : 0;
   if (current && first) return (
     <div className="run-strength">
-      <p className="run-vs">第{int(current.milestone)}轮比第{int(first.milestone)}轮{gain < 0 ? "弱" : "强"}</p>
+      <p className="run-vs">{roundName(current.milestone)}比{roundName(first.milestone)}{gain < 0 ? "弱" : "强"}</p>
       <p className="run-win num"><Measure value={<b>{int(Math.abs(gain))}</b>} unit="分" /></p>
       <p className="run-elo"><Link to="/ladder">看天元在业内的排名</Link></p>
     </div>
