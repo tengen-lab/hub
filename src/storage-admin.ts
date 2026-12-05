@@ -17,7 +17,8 @@ interface FilePlan {
 const listedFiles = `WITH ids(id) AS (
   SELECT id FROM uploads WHERE kind='actor_model' AND status='committed' UNION ALL
   SELECT id FROM uploads WHERE kind='resume' AND status='committed' UNION ALL
-  SELECT id FROM uploads INDEXED BY abandoned_uploads WHERE status IN ('issued','superseded') AND kind IN ('actor_model','resume')
+  SELECT id FROM uploads WHERE kind='replay_chunk' AND status='committed' UNION ALL
+  SELECT id FROM uploads INDEXED BY abandoned_uploads WHERE status IN ('issued','superseded') AND kind IN ('actor_model','resume','replay_chunk')
 ) SELECT f.id,f.run_id,f.kind,f.round,f.created_at,f.status,f.size_bytes,f.stored_bytes,f.protection,f.breaks_resume
   FROM ids CROSS JOIN storage_files f ON ids.id=f.id ORDER BY f.run_id,f.round DESC,f.kind`;
 

@@ -15,7 +15,7 @@ function learned(l: Lease) {
 }
 
 describe("resident learning and artifact retention", () => {
-  it("requests one resume at ten minutes and retires timed saves by the same rules as milestones", async () => {
+  it("requests one resume at twenty minutes and retires timed saves by the same rules as milestones", async () => {
     const { ctx, run, learner, actor } = await setup({ milestone_interval: 4 });
     await learnRound(ctx, learner);
     const now = Date.now();
@@ -29,8 +29,8 @@ describe("resident learning and artifact retention", () => {
         ]);
       };
       for (const [round, previous, ageMs, due] of [
-        [2, 1, 599_999, false], [3, 1, 600_000, true], [4, 3, 600_000, true],
-        [5, 4, 600_000, true], [6, 5, 600_000, true],
+        [2, 1, 1_199_999, false], [3, 1, 1_200_000, true], [4, 3, 1_200_000, true],
+        [5, 4, 1_200_000, true], [6, 5, 1_200_000, true],
       ] as const) {
         await age(previous, ageMs);
         await playShard(ctx, actor);
@@ -57,7 +57,7 @@ describe("resident learning and artifact retention", () => {
     await playShard(ctx, actor);
     expect((await learnRound(ctx, learner)).payload.upload_resume).toBe(false);
     await ctx.env.DB.prepare("UPDATE round_metrics SET created_at=? WHERE run_id=? AND round=1")
-      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+      .bind(new Date(Date.now() - 21 * 60_000).toISOString(), run.id).run();
     learner.sessions = [];
     const replay = await learnRound(ctx, learner);
     expect(replay.payload).toMatchObject({ run: { epoch: 1 }, target_round: 2, upload_resume: true, resume_download: { filename: "round_1_resume.pt" } });
@@ -94,9 +94,9 @@ describe("resident learning and artifact retention", () => {
       expect(verify.payload.checkpoint_download.sha256).toBe(ev.payload.checkpoint_download.sha256);
       expect((await complete(ctx, learner, verify.lease_id, { kind: "verify_eval_done", milestone: round, outcome: "accepted", log_e: null, reason: null, wall_sec: 1 })).status).toBe(200);
     }
-    expect(archives).toEqual([1, 3, 6, 9, 12, 15, 16, 18, 21, 24, 27, 30, 32, 33, 36, 39, 40]);
+    expect(archives).toEqual([1, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 40]);
     expect(milestones).toHaveLength(14);
-    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(40 + 17 + 39 + 14);
+    expect((await ctx.env.ARTIFACT_BUCKET.list()).objects).toHaveLength(40 + 15 + 39 + 14);
     expect(await sweepArtifacts(ctx.env, Date.now() + 3600_000)).toBe(0);
     await sweepArtifacts(ctx.env, Date.now() + 3 * 3600_000);
     expect(await remaining(ctx, "resume")).toEqual([36, 39, 40]);
@@ -368,7 +368,7 @@ describe("resident learning and artifact retention", () => {
     // Commit 3 more async resumes (4 total) and verify the 4th oldest resume gets retired_at set.
     for (const round of [3, 4, 5]) {
       await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
-        .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+        .bind(new Date(Date.now() - 21 * 60_000).toISOString(), run.id).run();
       await playShard(ctx, actor);
       const step = await asyncRound();
       expect(step.l.payload).toMatchObject({ target_round: round, upload_resume: true });
@@ -532,7 +532,7 @@ describe("resident learning and artifact retention", () => {
     await upload(ctx, learner, r2.lease_id, "resume", "resume_r2_issued");
     await playShard(ctx, actor);
     await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
-      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+      .bind(new Date(Date.now() - 21 * 60_000).toISOString(), run.id).run();
     const r3 = await asyncStep(); // round 3 (upload_resume = true), resume not yet uploaded
 
     // Mark round 2's actor_model as deleting=1 and round 3's actor_model as status='deleted'.
@@ -601,7 +601,7 @@ describe("resident learning and artifact retention", () => {
     await learnRound(ctx, learner); // round 1 sync (latest_resume_round = 1)
     await playShard(ctx, actor);
     await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
-      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+      .bind(new Date(Date.now() - 21 * 60_000).toISOString(), run.id).run();
     const r2 = await asyncStep(); // round 2 async (upload_resume = true)
     expect(r2.payload.upload_resume).toBe(true);
 
@@ -634,7 +634,7 @@ describe("resident learning and artifact retention", () => {
     // Advance round 6 with a newer resume so latest_resume_round becomes 6.
     await playShard(ctx, actor);
     await ctx.env.DB.prepare("UPDATE training_runs SET resume_requested_at=? WHERE id=?")
-      .bind(new Date(Date.now() - 11 * 60_000).toISOString(), run.id).run();
+      .bind(new Date(Date.now() - 21 * 60_000).toISOString(), run.id).run();
     const r6 = await asyncStep();
     expect(r6.payload.upload_resume).toBe(true);
     await upload(ctx, learner, r6.lease_id, "resume", "delayed_resume_6");
@@ -671,7 +671,7 @@ describe("resident learning and artifact retention", () => {
     let raced = false;
     ctx.env.DB.prepare = ((sql: string) => {
       const stmt = rawPrepare(sql);
-      if (!raced && sql.includes("FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'")) {
+      if (!raced && sql.includes("FROM uploads WHERE lease_id = ? AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'issued'")) {
         const origBind = stmt.bind.bind(stmt);
         stmt.bind = ((...vals: unknown[]) => {
           const bound = origBind(...vals);

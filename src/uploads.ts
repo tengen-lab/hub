@@ -3,7 +3,7 @@ import type { Identity } from "./auth";
 import { issueBlobUpload } from "./storage";
 import type { Env, WorkerRole } from "./types";
 
-export type ArtifactKind = "shard" | "report" | "actor_model" | "resume";
+export type ArtifactKind = "shard" | "report" | "actor_model" | "resume" | "replay_chunk";
 
 const MB = 1024 * 1024;
 const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: string; ext: string }> = {
@@ -12,6 +12,7 @@ const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: str
   actor_model: { role: "learner", maxBytes: 1024 * MB, dir: "models", ext: "pt.zst" },
   // 单次 PUT 的上限是 5 GiB
   resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.zst" },
+  replay_chunk: { role: "learner", maxBytes: 1024 * MB, dir: "chunks", ext: "rc.zst" },
 };
 /** 按每次签发链接的声明大小计入账号过去 24 小时的额度。 */
 const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 500 * 1024 * MB };
@@ -62,7 +63,7 @@ export async function requestUpload(
   const kind = body.kind as ArtifactKind;
   if (lease.status !== "leased") {
     const delayedResume =
-      kind === "resume" &&
+      (kind === "resume" || kind === "replay_chunk") &&
       lease.task_kind === "learn_round" &&
       lease.status === "completed" &&
       Boolean(lease.upload_resume);
@@ -94,7 +95,7 @@ export async function requestUpload(
   }
 
   if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind) || KINDS[kind].role !== lease.role || lease.task_kind === "verify_eval" ||
-      (kind === "resume" && !lease.upload_resume)) {
+      ((kind === "resume" || kind === "replay_chunk") && !lease.upload_resume)) {
     return fail(400, "artifact_kind_not_expected");
   }
   const size = body.size_bytes;
@@ -113,20 +114,27 @@ export async function requestUpload(
   let objectKey: string;
   try {
     // 登记文件和额度时，数据库同时检查租约、版本与配额，见 docs/d1-triggers.md。
-    const [, , registered] = await db.batch<{ object_key: string }>([
+    const batch: D1PreparedStatement[] = [
       db.prepare(`UPDATE uploads SET grant_times=(SELECT json_group_array(value) FROM json_each(grant_times) WHERE value>?1)
         WHERE user_id=?2 AND json_array_length(grant_times)>0 AND json_extract(grant_times,'$[0]')<=?1`)
         .bind(Date.parse(now)-ABANDONED_MS,identity.id),
-      db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'")
-        .bind(lease.id, kind, sha256),
+    ];
+    if (kind !== "replay_chunk") {
+      batch.push(
+        db.prepare("UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND kind <> 'replay_chunk' AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'")
+          .bind(lease.id, kind, sha256),
+      );
+    }
+    batch.push(
       db.prepare(
         `INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, created_at, grant_times, last_grant_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?9, json_array(?10), ?9)
          ON CONFLICT (id) DO UPDATE SET status = 'issued', last_grant_at=excluded.last_grant_at, grant_times=json_insert(uploads.grant_times,'$[#]',?10)
          RETURNING object_key`,
       ).bind(key, lease.id, lease.run_id, identity.id, kind, round, sha256, size, now, Date.parse(now)),
-    ]);
-    objectKey = registered.results[0].object_key;
+    );
+    const results = await db.batch<{ object_key: string }>(batch);
+    objectKey = results[results.length - 1].results[0].object_key;
   } catch (err) {
     const message = String(err);
     if (message.includes("daily_upload_quota_exceeded")) return fail(429, "daily_upload_quota_exceeded", { quota_bytes: quota });
@@ -149,7 +157,7 @@ export async function checkUploads(
   required: ArtifactKind[],
 ): Promise<{ error: Record<string, unknown> } | { files: Map<ArtifactKind, UploadRow>; commit: D1PreparedStatement }> {
   const { results } = await env.DB.prepare(
-    `SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'`,
+    `SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'issued'`,
   )
     .bind(lease.id)
     .all<UploadRow>();
@@ -171,6 +179,72 @@ export async function checkUploads(
   };
 }
 
+
+export async function resolveReplayChunks(
+  env: Env,
+  lease: LeaseRef,
+  rawShas: unknown,
+): Promise<{ error: Record<string, unknown> } | { keys: string[]; newlyIssuedIds: string[] }> {
+  if (rawShas === undefined || rawShas === null) return { keys: [], newlyIssuedIds: [] };
+  if (!Array.isArray(rawShas) || rawShas.length > 64) {
+    return { error: { error: "invalid_replay_chunks" } };
+  }
+  const shas: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawShas) {
+    if (typeof raw !== "string") return { error: { error: "invalid_replay_chunks" } };
+    const sha = raw.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha) || seen.has(sha)) {
+      return { error: { error: "invalid_replay_chunks" } };
+    }
+    seen.add(sha);
+    shas.push(sha);
+  }
+  if (!shas.length) return { keys: [], newlyIssuedIds: [] };
+
+  const { results } = await env.DB.prepare(
+    `SELECT id, lease_id, object_key, sha256, size_bytes, status
+     FROM uploads
+     WHERE run_id = ? AND kind = 'replay_chunk'
+       AND status IN ('issued', 'committed')
+       AND invalidated = 0 AND deleting = 0
+       AND sha256 IN (SELECT value FROM json_each(?))
+     ORDER BY CASE WHEN status = 'committed' THEN 0 ELSE 1 END, round DESC`,
+  )
+    .bind(lease.run_id, JSON.stringify(shas))
+    .all<{
+      id: string;
+      lease_id: string;
+      object_key: string;
+      sha256: string;
+      size_bytes: number;
+      status: string;
+    }>();
+
+  const chosen = new Map<string, (typeof results)[number]>();
+  for (const row of results) {
+    if (row.status === "issued" && row.lease_id !== lease.id) continue;
+    if (!chosen.has(row.sha256)) chosen.set(row.sha256, row);
+  }
+
+  const keys: string[] = [];
+  const newlyIssuedIds: string[] = [];
+  for (const sha of shas) {
+    const row = chosen.get(sha);
+    if (!row) return { error: { error: "missing_artifact", kind: "replay_chunk", sha256: sha } };
+    if (row.status === "issued") {
+      const head = await env.ARTIFACT_BUCKET.head(row.object_key);
+      if (!head) return { error: { error: "missing_artifact", kind: "replay_chunk", sha256: sha } };
+      if (head.size !== row.size_bytes) {
+        await env.ARTIFACT_BUCKET.delete(row.object_key);
+        return { error: { error: "artifact_size_mismatch", kind: "replay_chunk", sha256: sha } };
+      }
+      newlyIssuedIds.push(row.id);
+    }
+    keys.push(row.object_key);
+  }
+  return { keys, newlyIssuedIds };
+}
 
 export interface Deletion { id: string; object_key: string; bytes: number }
 
@@ -212,7 +286,7 @@ export async function sweepArtifacts(env: Env, now=Date.now()): Promise<number> 
     SELECT u.id FROM due c CROSS JOIN uploads u ON u.id=c.id JOIN training_runs r ON r.id=u.run_id
       JOIN storage_files f ON f.id=u.id LEFT JOIN selfplay_shards s ON s.id=u.lease_id
       WHERE f.protection IS NULL AND NOT f.breaks_resume AND (u.status IN ('issued','superseded') OR
-        (u.kind='shard' AND s.status IN ('consumed','quarantined') AND s.settled_at<?2) OR u.kind='resume' OR
+        (u.kind='shard' AND s.status IN ('consumed','quarantined') AND s.settled_at<?2) OR u.kind IN ('resume','replay_chunk') OR
         (u.kind='actor_model' AND (u.invalidated OR u.round<=r.current_round-r.max_model_lag_rounds-2) AND (u.milestone_at IS NULL OR r.retention_dirty=0))) LIMIT 500`;
     await claimUploads(db,candidates,[before(ABANDONED_MS),before(SHARD_KEEP_MS),new Date(now).toISOString()],false,"hourly").run();
     const files=(await db.prepare("SELECT id,object_key,COALESCE(stored_bytes,0) AS bytes FROM uploads WHERE deleting=1 LIMIT 500").all<Deletion>()).results;

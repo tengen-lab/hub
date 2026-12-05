@@ -12,7 +12,7 @@ import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
-import { checkUploads, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
+import { checkUploads, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
@@ -27,6 +27,57 @@ const expireLease = "UPDATE task_leases SET status='expired',payload_json='{}',c
 export async function sweepExpiredLeases(db: D1Database): Promise<void> {
   const now = new Date().toISOString();
   await db.prepare(expireLease + "user_id IN (SELECT user_id FROM user_profiles) AND expires_at<=?").bind(now,now).run();
+}
+
+export interface AccountPeer {
+  node_id: string;
+  node_name: string;
+  addrs: string[];
+}
+
+function validPeerAddrs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const addr = item.trim();
+    if (!addr || addr.length > 96 || /\s/.test(addr) || addr.includes("://") || addr.includes("/")) continue;
+    // Accept IPv4:port, [IPv6]:port, or hostname:port
+    const m = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):(\d{1,5})$/.exec(addr);
+    if (!m) continue;
+    const port = Number(m[1]);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
+    if (!out.includes(addr)) out.push(addr);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export async function listAccountPeers(
+  db: D1Database,
+  userId: string,
+  excludeNodeId?: string | null,
+): Promise<AccountPeer[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT id, node_name, capabilities_json
+       FROM worker_nodes
+       WHERE user_id = ? AND status <> 'quarantined' AND last_seen_at >= ?
+       ORDER BY last_seen_at DESC
+       LIMIT 32`,
+    )
+    .bind(userId, onlineSince())
+    .all<{ id: string; node_name: string; capabilities_json: string }>();
+  const peers: AccountPeer[] = [];
+  for (const row of results) {
+    if (excludeNodeId && row.id === excludeNodeId) continue;
+    const caps = safeJsonParse(row.capabilities_json);
+    const addrs = validPeerAddrs(caps.p2p_addrs);
+    if (addrs.length > 0) {
+      peers.push({ node_id: row.id, node_name: row.node_name, addrs });
+    }
+  }
+  return peers;
 }
 
 export async function registerNode(
@@ -96,6 +147,7 @@ export async function registerNode(
     });
   }
 
+  const peers = await listAccountPeers(env.DB, identity.id, nodeId!);
   return {
     node_id: nodeId!,
     owner_user_id: identity.id,
@@ -104,6 +156,7 @@ export async function registerNode(
     can_learn: identity.profile.can_learn === 1 || identity.profile.role === "admin",
     can_evaluate: identity.profile.can_evaluate === 1 || identity.profile.role === "admin",
     allowed_roles: identity.profile.verification_reason ? [] : identity.allowedRoles,
+    peers,
   };
 }
 
@@ -224,6 +277,7 @@ type DispatchPayload = {
   verify_models?: { url: string }[];
   model_download?: { url: string };
   resume_download?: { url: string } | null;
+  resume_replay_chunks?: { url: string; sha256: string; size_bytes: number; filename: string }[];
   checkpoint_download?: { url: string };
   opponents?: { milestone: number; pairs?: number; checkpoint_download: { url: string; sha256: string; size_bytes: number; filename: string } }[];
   report_download?: { url: string; sha256: string; size_bytes: number };
@@ -234,7 +288,7 @@ type DispatchPayload = {
 
 async function leasedTask(env: Env, origin: string, id: string, run: string, expires: string, issued: string, payload: DispatchPayload) {
   const downloads = [payload.model_download, payload.resume_download, payload.checkpoint_download, payload.report_download,
-    ...(payload.shards ?? []), ...(payload.verify_models ?? []), ...(payload.opponents ?? []).map(o => o.checkpoint_download)];
+    ...(payload.shards ?? []), ...(payload.verify_models ?? []), ...(payload.resume_replay_chunks ?? []), ...(payload.opponents ?? []).map(o => o.checkpoint_download)];
   const issuedAt = new Date(issued);
   await Promise.all(downloads.map(async file => {
     if (file) file.url = await issueBlobDownloadUrl(env, origin, file.url, issuedAt);
@@ -629,7 +683,7 @@ export async function leaseNextTask(
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
-          let uploadResume = isMilestone || targetRound === 1 || targetRound % 16 === 0;
+          let uploadResume = isMilestone || targetRound === 1;
           if (!uploadResume) {
             if (run.resume_requested_at) {
               uploadResume = Date.now() - Date.parse(run.resume_requested_at) >= RESUME_INTERVAL_MS;
@@ -666,6 +720,24 @@ export async function leaseNextTask(
              ORDER BY round`,
           ).bind(run.id, minModelRound, run.current_round, JSON.stringify(rounds))
             .all<{ round: number; object_key: string; sha256: string; size_bytes: number }>();
+          const resumeReplayChunks = !hasLocal && run.latest_resume_key
+            ? (
+                await env.DB.prepare(
+                  `SELECT c.seq, u.object_key, u.sha256, u.size_bytes
+                   FROM resume_replay_chunks c
+                   JOIN uploads u ON u.id = c.chunk_key
+                   WHERE c.resume_key = ? AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
+                   ORDER BY c.seq ASC`,
+                )
+                  .bind(run.latest_resume_key)
+                  .all<{ seq: number; object_key: string; sha256: string; size_bytes: number }>()
+              ).results.map((ch) => ({
+                url: reference(ch.object_key),
+                sha256: ch.sha256,
+                size_bytes: ch.size_bytes,
+                filename: `chunk_${ch.seq}_${ch.sha256.slice(0, 12)}.rc`,
+              }))
+            : [];
           const payload = {
             kind: "learn_round" as const,
             run: toRunSummary(run),
@@ -686,6 +758,7 @@ export async function leaseNextTask(
                   filename: `round_${run.current_round}_resume.pt`,
                 }
               : null,
+            ...(resumeReplayChunks.length ? { resume_replay_chunks: resumeReplayChunks } : {}),
             is_milestone: isMilestone,
             config_overrides: overrides,
           };
@@ -797,8 +870,7 @@ export async function prefetchLearnInputs(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (
     identity.profile.approval_status !== "approved" ||
-    Boolean(identity.profile.verification_reason) ||
-    !identity.allowedRoles.includes("learner")
+    Boolean(identity.profile.verification_reason)
   ) {
     return { status: 403, body: { error: "forbidden" } };
   }
@@ -832,12 +904,69 @@ export async function prefetchLearnInputs(
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
   }
+  if (!identity.allowedRoles.includes(lease.role)) {
+    return { status: 403, body: { error: "forbidden" } };
+  }
   if (lease.node_status === "quarantined") {
     return { status: 403, body: { error: "node_quarantined" } };
   }
   const capabilities = safeJsonParse(lease.capabilities_json);
   const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
   const now = new Date();
+
+  if (lease.role === "actor") {
+    if (
+      clientVersion < lease.minimum ||
+      lease.status !== "leased" ||
+      lease.expires_at <= now.toISOString() ||
+      lease.kind !== "self_play_batch"
+    ) {
+      return { status: 200, body: { shards: [], verify_models: [], actor_model: null } };
+    }
+    const run = await env.DB.prepare(
+      `SELECT id, status, epoch, current_round, target_rounds,
+              latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size
+       FROM training_runs WHERE id = ?`,
+    )
+      .bind(lease.run_id)
+      .first<{
+        id: string;
+        status: string;
+        epoch: number;
+        current_round: number;
+        target_rounds: number;
+        latest_actor_model_key: string | null;
+        latest_actor_model_sha256: string | null;
+        latest_actor_model_size: number | null;
+      }>();
+    if (
+      !run ||
+      run.status !== "active" ||
+      run.epoch !== lease.lease_epoch ||
+      !run.latest_actor_model_key ||
+      !run.latest_actor_model_sha256 ||
+      !run.latest_actor_model_size ||
+      run.current_round <= (lease.model_round ?? 0) ||
+      (run.target_rounds > 0 && run.current_round >= run.target_rounds)
+    ) {
+      return { status: 200, body: { shards: [], verify_models: [], actor_model: null } };
+    }
+    return {
+      status: 200,
+      body: {
+        shards: [],
+        verify_models: [],
+        actor_model: {
+          round: run.current_round,
+          url: await issueBlobDownloadUrl(env, origin, run.latest_actor_model_key, now),
+          sha256: run.latest_actor_model_sha256,
+          size_bytes: run.latest_actor_model_size,
+          filename: `model_r${run.current_round}.pt`,
+        },
+      },
+    };
+  }
+
   if (
     clientVersion < lease.minimum ||
     lease.status !== "leased" ||
@@ -1208,6 +1337,10 @@ export async function completeLease(
     if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
     const resumeArt = payload.upload_resume ? up.files.get("resume") : undefined;
+    const syncChunks = resumeArt && rep.replay_chunks !== undefined
+      ? await resolveReplayChunks(env, lease, rep.replay_chunks)
+      : { keys: [] as string[], newlyIssuedIds: [] as string[] };
+    if ("error" in syncChunks) return unavailableArtifact(db, lease.id, syncChunks.error);
     const sessionId = rep.session_id;
     if (typeof sessionId !== "string" || !sessionId.length || (payload.session_id !== null && payload.session_id !== sessionId)) {
       return { status: 400, body: { error: "invalid_session_id" } };
@@ -1326,8 +1459,45 @@ export async function completeLease(
     }
     stmts.push(db.prepare(`UPDATE uploads SET retired_at=? WHERE run_id=? AND status='committed' AND kind='actor_model'
       AND round<=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
-    if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
-      AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
+    if (resumeArt) {
+      if (syncChunks.newlyIssuedIds.length > 0) {
+        stmts.push(
+          db.prepare(
+            `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?1
+             WHERE id IN (SELECT value FROM json_each(?2))`,
+          ).bind(nowIso, JSON.stringify(syncChunks.newlyIssuedIds)),
+        );
+      }
+      if (syncChunks.keys.length > 0) {
+        stmts.push(
+          db.prepare(
+            `UPDATE uploads SET retired_at = NULL
+             WHERE id IN (SELECT value FROM json_each(?1)) AND deleting = 0 AND retired_at IS NOT NULL`,
+          ).bind(JSON.stringify(syncChunks.keys)),
+          db.prepare(
+            `INSERT OR REPLACE INTO resume_replay_chunks (resume_key, seq, chunk_key)
+             SELECT ?1, CAST(j.key AS INTEGER), j.value FROM json_each(?2) j`,
+          ).bind(resumeArt.object_key, JSON.stringify(syncChunks.keys)),
+        );
+      }
+      stmts.push(
+        db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
+          AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso, run.id),
+      );
+      if (syncChunks.keys.length > 0) {
+        stmts.push(
+          db.prepare(
+            `UPDATE uploads SET retired_at = ?1
+             WHERE run_id = ?2 AND kind = 'replay_chunk' AND status = 'committed' AND retired_at IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM resume_replay_chunks c
+                 JOIN uploads r ON r.id = c.resume_key
+                 WHERE c.chunk_key = uploads.id AND r.status = 'committed' AND r.retired_at IS NULL
+               )`,
+          ).bind(nowIso, run.id),
+        );
+      }
+    }
     const extraReceipt = payload.upload_resume ? { upload_resume: true, epoch: run.epoch } : {};
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) }, timingsJson, selfCheck, body.next, undefined, extraReceipt);
   }
@@ -1340,6 +1510,7 @@ export async function commitResume(
   identity: Identity,
   leaseId: string,
   nodeId: string,
+  rawReplayChunks?: unknown,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const lease = await env.DB.prepare(
     `SELECT id, run_id, role, model_round, milestone, status, task_kind, payload_json
@@ -1361,7 +1532,7 @@ export async function commitResume(
 
   const [committed, runRes] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(
-      `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
+      `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
     ).bind(lease.id),
     env.DB.prepare(
       `SELECT r.id, r.epoch, r.session_node, r.status, r.verification_pause_reason, r.latest_resume_round,
@@ -1410,7 +1581,7 @@ export async function commitResume(
   const checkAlreadyCommitted = async () => {
     const [again, latest] = await env.DB.batch<Record<string, unknown>>([
       env.DB.prepare(
-        `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
+        `SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1`,
       ).bind(lease.id),
       env.DB.prepare(`SELECT latest_resume_round FROM training_runs WHERE id = ?`).bind(run.id),
     ]);
@@ -1428,11 +1599,17 @@ export async function commitResume(
     if (raced) return raced;
     return { status: 400, body: up.error };
   }
+  const chunkCheck = await resolveReplayChunks(env, lease, rawReplayChunks);
+  if ("error" in chunkCheck) {
+    const raced = await checkAlreadyCommitted();
+    if (raced) return raced;
+    return { status: 400, body: chunkCheck.error };
+  }
   const resumeArt = up.files.get("resume")!;
   const nowIso = new Date().toISOString();
   let updatedRunChanges = 0;
   try {
-    const [, updatedRun] = await env.DB.batch([
+    const batch: D1PreparedStatement[] = [
       env.DB.prepare(
         `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?1
          WHERE id = ?2 AND EXISTS (
@@ -1477,12 +1654,49 @@ export async function commitResume(
         leaseEpoch,
         nodeId,
       ),
+    ];
+    if (chunkCheck.newlyIssuedIds.length > 0) {
+      batch.push(
+        env.DB.prepare(
+          `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?1
+           WHERE id IN (SELECT value FROM json_each(?2))
+             AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?3 AND latest_resume_key = ?4)`,
+        ).bind(nowIso, JSON.stringify(chunkCheck.newlyIssuedIds), run.id, resumeArt.object_key),
+      );
+    }
+    if (chunkCheck.keys.length > 0) {
+      batch.push(
+        env.DB.prepare(
+          `UPDATE uploads SET retired_at = NULL
+           WHERE id IN (SELECT value FROM json_each(?1)) AND deleting = 0 AND retired_at IS NOT NULL
+             AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?2 AND latest_resume_key = ?3)`,
+        ).bind(JSON.stringify(chunkCheck.keys), run.id, resumeArt.object_key),
+        env.DB.prepare(
+          `INSERT OR REPLACE INTO resume_replay_chunks (resume_key, seq, chunk_key)
+           SELECT ?1, CAST(j.key AS INTEGER), j.value FROM json_each(?2) j
+           WHERE EXISTS (SELECT 1 FROM training_runs WHERE id = ?3 AND latest_resume_key = ?1)`,
+        ).bind(resumeArt.object_key, JSON.stringify(chunkCheck.keys), run.id),
+      );
+    }
+    batch.push(
       env.DB.prepare(
         `UPDATE uploads SET retired_at = ?1
          WHERE id IN (SELECT id FROM uploads WHERE run_id = ?2 AND kind = 'resume' AND status = 'committed' ORDER BY round DESC LIMIT -1 OFFSET 3)
-           AND retired_at IS NULL AND changes() > 0`,
-      ).bind(nowIso, run.id),
-    ]);
+           AND retired_at IS NULL
+           AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?2 AND latest_resume_key = ?3)`,
+      ).bind(nowIso, run.id, resumeArt.object_key),
+      env.DB.prepare(
+        `UPDATE uploads SET retired_at = ?1
+         WHERE run_id = ?2 AND kind = 'replay_chunk' AND status = 'committed' AND retired_at IS NULL
+           AND EXISTS (SELECT 1 FROM training_runs WHERE id = ?2 AND latest_resume_key = ?3)
+           AND NOT EXISTS (
+             SELECT 1 FROM resume_replay_chunks c
+             JOIN uploads r ON r.id = c.resume_key
+             WHERE c.chunk_key = uploads.id AND r.status = 'committed' AND r.retired_at IS NULL
+           )`,
+      ).bind(nowIso, run.id, resumeArt.object_key),
+    );
+    const [, updatedRun] = await env.DB.batch(batch);
     updatedRunChanges = updatedRun.meta.changes;
   } catch (err) {
     if (String(err).includes("artifact_registration_changed")) {

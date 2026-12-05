@@ -222,7 +222,7 @@ it.each(["import first", "join first"])("preserves independent import work on a 
 it.each(["missing", "old"])("saves the next round when the imported checkpoint's metric is %s", async (metric) => {
   const metrics = metric === "missing"
     ? [{ ...point(429), created_at: new Date().toISOString() }]
-    : [{ ...point(430), created_at: new Date(Date.now() - 11 * 60_000).toISOString() }];
+    : [{ ...point(430), created_at: new Date(Date.now() - 21 * 60_000).toISOString() }];
   const { ctx, admin, run, actor, learner, claim, finish, patch } = await fixture({ ...totals, metrics });
   expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, {
     cookie: admin.cookie, method: "PATCH", body: { status: "paused" },

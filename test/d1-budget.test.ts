@@ -183,15 +183,15 @@ it("uses uploads_current and actor_versions indexes with bounded reads on delaye
       .join(" | ");
 
   const supersedePlan = await plan(
-    "UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'",
+    "UPDATE uploads SET status = 'superseded' WHERE lease_id = ? AND kind = ? AND kind <> 'replay_chunk' AND sha256 <> ? AND status IN ('issued', 'committed') AND status = 'issued'",
     r1.lease_id, "resume", "a".repeat(64),
   );
   const checkUploadsPlan = await plan(
-    "SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND status IN ('issued', 'committed') AND status = 'issued'",
+    "SELECT id, kind, object_key, sha256, size_bytes FROM uploads WHERE lease_id = ? AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'issued'",
     r1.lease_id,
   );
   const committedResumePlan = await plan(
-    "SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1",
+    "SELECT 1 AS ok FROM uploads WHERE lease_id = ? AND kind = 'resume' AND kind <> 'replay_chunk' AND status IN ('issued', 'committed') AND status = 'committed' LIMIT 1",
     r1.lease_id,
   );
   const liveActorPlan = await plan(
@@ -313,7 +313,7 @@ it("serves read-only learner prefetch via pending_shards and actor_versions inde
     body: { node_id: actor.nodeId },
   });
   expect(actorOwn.status).toBe(200);
-  expect(await actorOwn.json()).toEqual({ shards: [], verify_models: [] });
+  expect(await actorOwn.json()).toEqual({ shards: [], verify_models: [], actor_model: null });
   const wrongOwner = await ctx.request(`/api/v1/tasks/${activeLearn.lease_id}/prefetch`, {
     key: learner.key,
     body: { node_id: actor.nodeId },

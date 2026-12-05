@@ -38,7 +38,7 @@ import { getDashboardOverview, getRunDetail, getRunMetrics } from "./dashboard";
 import { getLibrary } from "./library";
 import { canRunLadder, getLadderGames, getPublicLadder, ladderCheckpoints, saveLadderResults } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
-import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, prefetchLearnInputs, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
+import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import { downloadRelease } from "./releases";
@@ -301,6 +301,17 @@ const workerOnly = createMiddleware<HubEnv>(async (c, next) => {
 app.use("/api/v1/nodes/*", workerOnly);
 app.use("/api/v1/tasks/*", workerOnly);
 
+app.get("/api/v1/nodes/peers", async (c) => {
+  const identity = c.get("identity");
+  if (identity.profile.approval_status !== "approved" || Boolean(identity.profile.verification_reason)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const excludeNodeId = c.req.query("node_id") || null;
+  const peers = await listAccountPeers(c.env.DB, identity.id, excludeNodeId);
+  requestLog.getStore()!.quiet = true;
+  return c.json({ peers });
+});
+
 app.post("/api/v1/nodes/register", async (c) => {
   const body = await readJson<{
     node_name: string;
@@ -369,9 +380,9 @@ app.post("/api/v1/tasks/:id/uploads", async (c) =>
 );
 
 app.post("/api/v1/tasks/:id/resume", async (c) => {
-  const body = await readJson<{ node_id?: string }>(c.req.raw);
+  const body = await readJson<{ node_id?: string; replay_chunks?: unknown }>(c.req.raw);
   if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
-  const res = await commitResume(c.env, c.get("identity"), c.req.param("id"), body.node_id);
+  const res = await commitResume(c.env, c.get("identity"), c.req.param("id"), body.node_id, body.replay_chunks);
   return Response.json(res.body, { status: res.status });
 });
 
