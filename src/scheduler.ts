@@ -14,7 +14,7 @@ import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvi
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
-const DELTA_MIN_CLIENT_VERSION = 10;
+const DELTA_MIN_CLIENT_VERSION = 11;
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */

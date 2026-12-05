@@ -141,7 +141,7 @@ export async function requestUpload(
         base_delta: string | null;
         minimum: number | null;
       }>();
-    if ((anchor?.minimum ?? 0) < 10) {
+    if ((anchor?.minimum ?? 0) < 11) {
       return fail(400, "delta_not_allowed");
     }
     if (

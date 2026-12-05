@@ -336,10 +336,10 @@ it("bounds D1 reads/writes for actor prefetch, account peers, replay chunks, and
   const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 100 });
   const raw = ctx.env.DB, m = meter(raw);
   await raw.prepare(
-    `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10, '$.p2p_addrs', json('["192.168.1.50:41780"]'))
+    `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 11, '$.p2p_addrs', json('["192.168.1.50:41780"]'))
      WHERE id IN (?, ?)`,
   ).bind(learner.nodeId, actor.nodeId).run();
-  await raw.prepare(`UPDATE service_settings SET min_client_version = 10 WHERE id = 1`).run();
+  await raw.prepare(`UPDATE service_settings SET min_client_version = 11 WHERE id = 1`).run();
 
   // Populate 2,000 historical uploads rows to catch any accidental full table scan.
   const now = new Date().toISOString();

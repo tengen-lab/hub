@@ -21,7 +21,7 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
   it("commits multi-chunk async resumes, reuses committed chunks, serves cold-start downloads, and sweeps unreferenced chunks", async () => {
     const { ctx, run, learner, actor } = await setup({ milestone_interval: 1 });
     await ctx.env.DB.prepare(
-      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id = ?`,
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 11) WHERE id = ?`,
     ).bind(learner.nodeId).run();
 
     // Round 1: async learn_done without resume, then delayed upload of 2 replay_chunks + state resume.
@@ -257,9 +257,9 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
   it("gates anchor-round delta weights on min_client_version>=10, propagates delta_base, and protects anchors until deltas sweep", async () => {
     const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 100, max_model_lag_rounds: 2 });
 
-    // Upgrade both nodes to client_version 10 so they support delta weights.
+    // Upgrade both nodes to client_version 11 so they support delta weights.
     await ctx.env.DB.prepare(
-      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id IN (?, ?)`,
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 11) WHERE id IN (?, ?)`,
     ).bind(learner.nodeId, actor.nodeId).run();
 
     // Round 1 (full anchor) with default min_client_version=3 -> round 2 must NOT offer delta_base yet.
@@ -273,11 +273,11 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
     expect((await complete(ctx, learner, r1.lease_id, learned(r1))).status).toBe(200);
     learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-d1" }];
 
-    // Bump min_client_version to 10 so cluster is delta-ready.
+    // Bump min_client_version to 11 so cluster is delta-ready.
     expect((await ctx.request("/api/v1/admin/settings", {
       method: "PATCH",
       cookie: admin.cookie,
-      body: { min_client_version: 10 },
+      body: { min_client_version: 11 },
     })).status).toBe(200);
 
     // Produce a shard on round 1 first, then hold an active round-1 actor lease while learner advances to round 2.
@@ -426,13 +426,13 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
     expect(runState).toEqual({ epoch: 1, current_round: 0, latest_actor_is_delta: 0, latest_actor_anchor_key: null });
   });
 
-  it("gates chunked_resume on min_client_version>=10 and blocks cold-start chunked leases to legacy v9 learners", async () => {
+  it("gates chunked_resume on min_client_version>=11 and blocks cold-start chunked leases to legacy v10 learners", async () => {
     const { ctx, run, admin, learner, actor } = await setup({ milestone_interval: 1 });
     await ctx.env.DB.prepare(
-      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id IN (?, ?)`,
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 11) WHERE id IN (?, ?)`,
     ).bind(learner.nodeId, actor.nodeId).run();
 
-    // With min_client_version=3 (default), chunked_resume is NOT advertised to prevent v9 silent replay loss.
+    // With min_client_version=3 (default), chunked_resume is NOT advertised to prevent legacy silent replay loss.
     const r1Pre = (await lease(ctx, learner, "learner"))!;
     expect(r1Pre.payload.chunked_resume).toBeUndefined();
     r1Pre.sessionId = "sess-cr1";
@@ -440,11 +440,11 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
     expect((await complete(ctx, learner, r1Pre.lease_id, learned(r1Pre))).status).toBe(200);
     learner.sessions = [{ run_id: run.id, epoch: 0, round: 1, session_id: "sess-cr1" }];
 
-    // Bump min_client_version to 10 -> chunked_resume becomes true.
+    // Bump min_client_version to 11 -> chunked_resume becomes true.
     expect((await ctx.request("/api/v1/admin/settings", {
       method: "PATCH",
       cookie: admin.cookie,
-      body: { min_client_version: 10 },
+      body: { min_client_version: 11 },
     })).status).toBe(200);
     await playShard(ctx, actor);
     const r2 = (await lease(ctx, learner, "learner"))!;
@@ -452,22 +452,22 @@ describe("incremental replay chunks, actor prefetch, and same-account P2P peers"
     r2.sessionId = "sess-cr1";
     await upload(ctx, learner, r2.lease_id, "actor_model", "actor_cr2");
     expect((await complete(ctx, learner, r2.lease_id, learned(r2))).status).toBe(200);
-    const cSha = await sha256("chunk-v10-only");
-    await upload(ctx, learner, r2.lease_id, "replay_chunk", "chunk-v10-only");
-    await upload(ctx, learner, r2.lease_id, "resume", "resume-v10-only");
+    const cSha = await sha256("chunk-v11-only");
+    await upload(ctx, learner, r2.lease_id, "replay_chunk", "chunk-v11-only");
+    await upload(ctx, learner, r2.lease_id, "resume", "resume-v11-only");
     expect((await ctx.request(`/api/v1/tasks/${r2.lease_id}/resume`, {
       key: learner.key,
       body: { node_id: learner.nodeId, replay_chunks: [cSha] },
     })).status).toBe(200);
 
-    // If admin temporarily lowers min_client_version back to 9, a v9 cold-start learner must NOT receive the chunked run.
+    // If admin temporarily lowers min_client_version back to 10, a v10 cold-start learner must NOT receive the chunked run.
     expect((await ctx.request("/api/v1/admin/settings", {
       method: "PATCH",
       cookie: admin.cookie,
-      body: { min_client_version: 9 },
+      body: { min_client_version: 10 },
     })).status).toBe(200);
     await ctx.env.DB.prepare(
-      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 9) WHERE id = ?`,
+      `UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 10) WHERE id = ?`,
     ).bind(learner.nodeId).run();
     learner.sessions = [];
     await playShard(ctx, actor);
