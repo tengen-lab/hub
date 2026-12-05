@@ -713,4 +713,243 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
       fetchSpy.mockRestore();
     }
   });
+
+  it("hot-patches active runs in place without epoch rollback while preserving in-flight shard overrides", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    const learnerKey = (await (await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "l" } })).json() as any).key;
+    const learnerId = (await (await ctx.request("/api/v1/nodes/register", {
+      key: learnerKey, body: { node_name: "learner-a", machine_fingerprint: "fp-la", roles: ["learner"], capabilities: { client_version: 10 } },
+    })).json() as any).node_id;
+    const legacyLearnerId = (await (await ctx.request("/api/v1/nodes/register", {
+      key: learnerKey, body: { node_name: "learner-v9", machine_fingerprint: "fp-lv9", roles: ["learner"], capabilities: { client_version: 9 } },
+    })).json() as any).node_id;
+    const actorId = (await (await ctx.request("/api/v1/nodes/register", {
+      key: learnerKey, body: { node_name: "actor-a", machine_fingerprint: "fp-aa", roles: ["actor"], capabilities: { client_version: 10 } },
+    })).json() as any).node_id;
+    const actorId2 = (await (await ctx.request("/api/v1/nodes/register", {
+      key: learnerKey, body: { node_name: "actor-b", machine_fingerprint: "fp-ab", roles: ["actor"], capabilities: { client_version: 10 } },
+    })).json() as any).node_id;
+
+    const run = (await (await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: {
+        title: "HotPatch", game: "xiangqi", arm: "XQ_b6c512",
+        samples_per_round: 65536, reuse: 4, milestone_interval: 100, target_rounds: 0, max_model_lag_rounds: 32,
+        config_overrides: { n_evals_full: 32, root_buf_cap: 250000 },
+      },
+    })).json() as any).run;
+
+    const leaseTask = async (nodeId: string, role: string, sessions: any[] = []) => {
+      const res = await ctx.request("/api/v1/tasks/lease", {
+        key: learnerKey, body: { node_id: nodeId, roles: [role], games: [], live_sessions: sessions },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json() as any).lease;
+    };
+
+    // Guard against hot-patching a live v9 learner session or an active initial v9 learn lease.
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id='v9_sess', session_node=? WHERE id=?").bind(legacyLearnerId, run.id).run();
+    const v9Guard = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie, method: "PATCH", body: { samples_per_round: 32768 },
+    });
+    expect(v9Guard.status).toBe(409);
+    expect(await v9Guard.json()).toEqual({ error: "learner_client_upgrade_required" });
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id=NULL, session_node=NULL WHERE id=?").bind(run.id).run();
+
+    // First in-flight v9 learn lease (before session_id is recorded) also blocks hot-patching.
+    const v9FirstLearn = await leaseTask(legacyLearnerId, "learner");
+    const v9LeaseGuard = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie, method: "PATCH", body: { max_model_lag_rounds: 8 },
+    });
+    expect(v9LeaseGuard.status).toBe(409);
+    expect(await v9LeaseGuard.json()).toEqual({ error: "learner_client_upgrade_required" });
+    await ctx.env.DB.prepare("UPDATE task_leases SET status='expired', payload_json='{}' WHERE id=?").bind(v9FirstLearn.lease_id).run();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL WHERE id=?").bind(legacyLearnerId).run();
+
+    // Advance round 0 -> 1 so a live v10 session exists and resume_requested_at is settled/recent.
+    const l1 = await leaseTask(learnerId, "learner");
+    const sessId = "sess_warm_1";
+    const sess = [{ run_id: run.id, epoch: 0, round: 1, session_id: sessId }];
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, l1.lease_id, "actor_model", "m1");
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, l1.lease_id, "resume", "res1");
+    expect((await ctx.request(`/api/v1/tasks/${l1.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: learnerId,
+        report: { kind: "learn_done", session_id: sessId, shard_verdicts: [], rows_added: 0, samples_trained: 0 },
+      },
+    })).status).toBe(200);
+
+    // Lease an in-flight actor shard under old overrides BEFORE hot-patching.
+    const oldActorLease = await leaseTask(actorId, "actor");
+    expect(oldActorLease.payload.config_overrides).toEqual({ n_evals_full: 32, root_buf_cap: 250000 });
+
+    // Validation & target_rounds boundary checks on PATCH /api/v1/admin/runs/:id
+    for (const bad of [
+      { unknown_field: 1 },
+      { samples_per_round: 0 },
+      { samples_per_round: 511 },
+      { reuse: 0 },
+      { target_rounds: -1 },
+      { max_model_lag_rounds: -1 },
+      { config_overrides: { root_buf_cap: 8 } },
+    ]) {
+      expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: bad })).status).toBe(400);
+    }
+    const doneTarget = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie, method: "PATCH", body: { target_rounds: 1 },
+    });
+    expect(doneTarget.status).toBe(409);
+    expect(await doneTarget.json()).toEqual({ error: "target_rounds_already_reached" });
+
+    // verify_eval (role='learner') must NOT be counted as an in-flight learn_round against target_rounds = 2.
+    await ctx.env.DB.prepare(
+      "INSERT INTO task_leases (id, run_id, node_id, user_id, role, task_kind, status, milestone, payload_json, leased_at, heartbeat_at, expires_at, driver) VALUES ('l_ve', ?, ?, ?, 'learner', 'verify_eval', 'leased', 1, '{\"kind\":\"verify_eval\"}', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z', '2099-12-05T00:00:00Z', 'pytorch')",
+    ).bind(run.id, learnerId, (await ctx.env.DB.prepare("SELECT user_id FROM worker_nodes WHERE id=?").bind(learnerId).first<string>("user_id"))!).run();
+    const okTarget = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie, method: "PATCH", body: { target_rounds: 2 },
+    });
+    expect(okTarget.status).toBe(200);
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { target_rounds: 0 } });
+    await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id='l_ve'").run();
+
+    // Lease a learn_round BEFORE hot-patching (round 1 -> 2 with upload_resume=false, samples=65536).
+    const bootstrapPreShard = await leaseTask(actorId2, "actor");
+    await upload(ctx, { key: learnerKey, nodeId: actorId2 }, bootstrapPreShard.lease_id, "shard", "sh_r2");
+    await ctx.request(`/api/v1/tasks/${bootstrapPreShard.lease_id}/complete`, {
+      key: learnerKey,
+      body: { node_id: actorId2, report: { kind: "self_play_done", epoch: 0, model_rounds: [1], evals_spent: 100, games_count: 1, rows_count: 20000 } },
+    });
+    const inFlightLearn = await leaseTask(learnerId, "learner", sess);
+    expect(inFlightLearn.payload.upload_resume).toBe(false);
+    // Simulate upload_resume=true and leased_at before patch to prove learn_done preserves config_patched_at's 1970 marker.
+    await ctx.env.DB.prepare("UPDATE task_leases SET leased_at='2020-01-01T00:00:00.000Z', payload_json=json_set(payload_json, '$.upload_resume', json('true')) WHERE id=?")
+      .bind(inFlightLearn.lease_id).run();
+
+    // Hot-patch run parameters + config_overrides while BOTH actor and learner are in flight.
+    const patchRes = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: {
+        samples_per_round: 32768,
+        reuse: 2,
+        target_rounds: 500,
+        max_model_lag_rounds: 16,
+        config_overrides: { root_buf_cap: 0, n_evals_full: 64 },
+      },
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Setting target_rounds <= current_round + 1 while round 2 learner is active is rejected cleanly.
+    expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { target_rounds: 2 } })).status).toBe(409);
+
+    // Complete the pre-patch learn_round with its old 65536 sample budget (> new 32768) -> must succeed (H1) and keep resume_requested_at at 1970 (H4).
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, inFlightLearn.lease_id, "actor_model", "m2");
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, inFlightLearn.lease_id, "resume", "res2");
+    const rInFlight = await ctx.request(`/api/v1/tasks/${inFlightLearn.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: learnerId,
+        report: {
+          kind: "learn_done", session_id: sessId, rows_added: 20000, samples_trained: 65536,
+          shard_verdicts: [{ shard_id: bootstrapPreShard.lease_id, outcome: "ingested", games_skipped: 0, reason: null, log_e: null, evals_verified: 100, games_verified: 1, outcomes: [{ model_round: 1, rule: "standard", first_wins: 0, draws: 1, second_wins: 0 }] }],
+        },
+      },
+    });
+    expect(rInFlight.status, await rInFlight.clone().text()).toBe(200);
+
+    const updated = await ctx.env.DB.prepare("SELECT epoch, session_id, samples_per_round, reuse, target_rounds, max_model_lag_rounds, resume_requested_at, config_overrides_json FROM training_runs WHERE id=?")
+      .bind(run.id).first<any>();
+    expect(updated).toMatchObject({
+      epoch: 0,
+      session_id: sessId,
+      samples_per_round: 32768,
+      reuse: 2,
+      target_rounds: 500,
+      max_model_lag_rounds: 16,
+      resume_requested_at: "1970-01-01T00:00:00.000Z",
+    });
+    expect(JSON.parse(updated.config_overrides_json)).toEqual({ n_evals_full: 64, root_buf_cap: 0 });
+
+    // Complete the pre-patch actor shard AFTER the hot-patch.
+    await upload(ctx, { key: learnerKey, nodeId: actorId }, oldActorLease.lease_id, "shard", "sh_old");
+    expect((await ctx.request(`/api/v1/tasks/${oldActorLease.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: actorId,
+        report: {
+          kind: "self_play_done", epoch: 0, model_rounds: [1],
+          evals_spent: oldActorLease.payload.target_evals, games_count: 10, rows_count: 20000,
+        },
+      },
+    })).status).toBe(200);
+
+    // New actor lease sees the NEW overrides.
+    const newActorLease = await leaseTask(actorId, "actor");
+    expect(newActorLease.payload.config_overrides).toEqual({ n_evals_full: 64, root_buf_cap: 0 });
+    await upload(ctx, { key: learnerKey, nodeId: actorId }, newActorLease.lease_id, "shard", "sh_new");
+    expect((await ctx.request(`/api/v1/tasks/${newActorLease.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: actorId,
+        report: {
+          kind: "self_play_done", epoch: 0, model_rounds: [2],
+          evals_spent: newActorLease.payload.target_evals, games_count: 10, rows_count: 20000,
+        },
+      },
+    })).status).toBe(200);
+
+    // Next learn_round preserves warm session_id, triggers upload_resume=true, carries NEW run overrides,
+    // AND attaches the original overrides on the already-pending shard (plus verify via prefetch).
+    const sess2 = [{ run_id: run.id, epoch: 0, round: 2, session_id: sessId }];
+    const l3 = await leaseTask(learnerId, "learner", sess2);
+    expect(l3.payload.session_id).toBe(sessId);
+    expect(l3.payload.upload_resume).toBe(true);
+    expect(l3.payload.config_overrides).toEqual({ n_evals_full: 64, root_buf_cap: 0 });
+    expect(l3.payload.run).toMatchObject({ samples_per_round: 32768, reuse: 2, target_rounds: 500, max_model_lag_rounds: 16 });
+    const sh1 = l3.payload.shards.find((s: any) => s.shard_id === oldActorLease.lease_id);
+    const sh2 = l3.payload.shards.find((s: any) => s.shard_id === newActorLease.lease_id);
+    expect(sh1.config_overrides).toEqual({ n_evals_full: 32, root_buf_cap: 250000 });
+    expect(sh2.config_overrides).toEqual({ n_evals_full: 64, root_buf_cap: 0 });
+
+    // Confirm prefetch also includes per-shard config_overrides for queued pending shards.
+    const preActor = await leaseTask(actorId, "actor");
+    await upload(ctx, { key: learnerKey, nodeId: actorId }, preActor.lease_id, "shard", "sh_pre");
+    await ctx.request(`/api/v1/tasks/${preActor.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: actorId,
+        report: { kind: "self_play_done", epoch: 0, model_rounds: [2], evals_spent: preActor.payload.target_evals, games_count: 5, rows_count: 1000 },
+      },
+    });
+    const pf = await ctx.request(`/api/v1/tasks/${l3.lease_id}/prefetch`, {
+      key: learnerKey, body: { node_id: learnerId },
+    });
+    expect(pf.status).toBe(200);
+    const pfJson = (await pf.json()) as any;
+    expect(pfJson.shards).toHaveLength(1);
+    expect(pfJson.shards[0].shard_id).toBe(preActor.lease_id);
+    expect(pfJson.shards[0].config_overrides).toEqual({ n_evals_full: 64, root_buf_cap: 0 });
+
+    // Completing round 3 with lag=0 retires actor_model rounds <= 1 (verifying H6 range retirement).
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { max_model_lag_rounds: 0 } });
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, l3.lease_id, "actor_model", "m3");
+    await upload(ctx, { key: learnerKey, nodeId: learnerId }, l3.lease_id, "resume", "res3");
+    expect((await ctx.request(`/api/v1/tasks/${l3.lease_id}/complete`, {
+      key: learnerKey,
+      body: {
+        node_id: learnerId,
+        report: {
+          kind: "learn_done", session_id: sessId, rows_added: 40000, samples_trained: 32768,
+          shard_verdicts: l3.payload.shards.map((s: any) => ({
+            shard_id: s.shard_id, outcome: "ingested", games_skipped: 0, reason: null, log_e: null, evals_verified: s.evals_spent, games_verified: s.games_count,
+            outcomes: [{ model_round: s.model_round, rule: "standard", first_wins: s.games_count, draws: 0, second_wins: 0 }],
+          })),
+        },
+      },
+    })).status).toBe(200);
+    const retired = await ctx.env.DB.prepare("SELECT round FROM uploads WHERE run_id=? AND kind='actor_model' AND retired_at IS NOT NULL ORDER BY round").bind(run.id).all<any>();
+    expect(retired.results.map((r) => r.round)).toEqual([1]);
+  });
 });

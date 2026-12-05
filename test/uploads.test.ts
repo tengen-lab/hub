@@ -131,8 +131,8 @@ describe("artifact uploads", () => {
     const l = (await lease(ctx, learner, "learner"))!;
     await upload(ctx, learner, l.lease_id, "resume", "seed");
     await ctx.env.DB.prepare("UPDATE uploads SET size_bytes=?, grant_times=json_array(?) WHERE kind='resume'")
-      .bind(100 * 1024 ** 3,Date.now()).run();
-    await ctx.env.DB.prepare("UPDATE user_profiles SET upload_bytes=? WHERE role='admin'").bind(100 * 1024 ** 3).run();
+      .bind(500 * 1024 ** 3,Date.now()).run();
+    await ctx.env.DB.prepare("UPDATE user_profiles SET upload_bytes=? WHERE role='admin'").bind(500 * 1024 ** 3).run();
     expect((await requestUpload(ctx, learner, l.lease_id, "actor_model", "a")).status).toBe(429);
     await ctx.env.DB.prepare("UPDATE uploads SET grant_times=json_array(1)").run();
     expect((await requestUpload(ctx, learner, l.lease_id, "actor_model", "a")).status).toBe(201);

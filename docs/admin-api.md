@@ -40,7 +40,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 看操作记录 | `GET /api/v1/admin/audit` | `limit` 1 到 200，默认 50；翻页用 `before=<上一页最后一条的 id>`。系统停用节点的操作为 `system.node.quarantine`，详情中 `source` 为 `system` |
 | 审批、停用用户 | `POST /api/v1/admin/users/:id/approve` | `approval_status`：`pending`、`approved`、`rejected`、`suspended`；`can_learn`、`can_evaluate` 可选 |
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
-| 暂停、恢复、归档、调优先级或评测间隔 | `PATCH /api/v1/admin/runs/:id` | `status` 可取 `active`、`paused`、`completed`、`archived`。`priority` 为整数，数值大的先派。`milestone_interval` 为正整数，从后续派出的学习任务起生效。修改会写入操作记录 |
+| 暂停、恢复、归档、热改参数或评测间隔 | `PATCH /api/v1/admin/runs/:id` | `status` 可取 `active`、`paused`、`completed`、`archived`。`priority` 为整数，数值大的先派。`milestone_interval`、`samples_per_round`、`reuse` 为正整数，`target_rounds`、`max_model_lag_rounds` 为非负整数。`config_overrides` 为对象，按补丁合并到现有覆盖项（字段传 `null` 删除）。改动会保留当前训练线批次与会话不回退，并在改动覆盖项或样本预算时促使下一轮保存续训存档；修改会写入操作记录 |
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
 | 准入方式、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`gpu_rates`：按显卡型号（支持精确或子串匹配）映射每小时单价的对象，如 `{"NVIDIA A100-SXM4-40GB":8,"NVIDIA L4":2.5}`；`gpu_hour_rate`：未匹配卡型的兜底每小时单价，`null` 表示不兜底；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
 | 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |

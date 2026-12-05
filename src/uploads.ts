@@ -14,7 +14,7 @@ const KINDS: Record<ArtifactKind, { role: WorkerRole; maxBytes: number; dir: str
   resume: { role: "learner", maxBytes: 4096 * MB, dir: "checkpoints", ext: "pt.zst" },
 };
 /** 按每次签发链接的声明大小计入账号过去 24 小时的额度。 */
-const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 100 * 1024 * MB };
+const DAILY_BYTES = { contributor: 20 * 1024 * MB, learner: 500 * 1024 * MB };
 export const MAX_ACTIVE_LEASES_PER_USER = 1024;
 
 const HOUR = 3600_000;

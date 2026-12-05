@@ -220,7 +220,7 @@ export async function leaseImport(env:Env, identity:Identity, nodeId:string, run
 type DispatchPayload = {
   kind: string;
   target_evals?: number;
-  shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string }[];
+  shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string; config_overrides?: Record<string, unknown> }[];
   verify_models?: { url: string }[];
   model_download?: { url: string };
   resume_download?: { url: string } | null;
@@ -377,6 +377,11 @@ export async function leaseNextTask(
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
         shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
         session_id: payload.session_id, upload_resume: payload.upload_resume, is_milestone: payload.is_milestone,
+        ...(role === "actor"
+          ? { config_overrides: overrides }
+          : kind === "learn_round"
+            ? { config_overrides: overrides, samples_per_round: run.samples_per_round, reuse: run.reuse }
+            : {}),
         report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
       };
       const db = env.DB;
@@ -393,7 +398,8 @@ export async function leaseNextTask(
              WHERE u.id IS NULL OR u.status<>'committed' OR u.deleting=1)
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
-           AND (?2 <> 'actor' OR (r.current_round = ?3 AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
+           AND (?2 <> 'actor' OR (r.current_round = ?3 AND json(r.config_overrides_json) = json(json_extract(?5, '$.config_overrides'))
+             AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
              (${pendingSupply("r.id","?6")}) +
              (SELECT COALESCE(SUM(t.payload_json->>'$.estimated_rows'),0) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased' AND t.expires_at>?6) < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
@@ -403,11 +409,16 @@ export async function leaseNextTask(
              AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
-           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16 AND NOT EXISTS (
-             SELECT 1 FROM json_each(?5,'$.shards') j LEFT JOIN selfplay_shards s ON s.id=j.value->>'$.shard_id'
-             WHERE s.id IS NULL OR s.status<>'pending') AND NOT EXISTS
-             (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
-               AND json_extract(l.payload_json, '$.kind') = 'learn_round'))) RETURNING leased_at`,
+           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 AND r.session_node IS ?15 AND r.session_id IS ?16
+             AND (r.target_rounds = 0 OR ?3 < r.target_rounds OR (?3 = r.target_rounds AND ?4 IS NOT NULL AND json_extract(?5, '$.upload_resume') = 1))
+             AND r.samples_per_round = json_extract(?5, '$.samples_per_round') AND r.reuse = json_extract(?5, '$.reuse')
+             AND json(r.config_overrides_json) = json(json_extract(?5, '$.config_overrides'))
+             AND NOT EXISTS (
+               SELECT 1 FROM json_each(?5,'$.shards') j LEFT JOIN selfplay_shards s ON s.id=j.value->>'$.shard_id'
+               WHERE s.id IS NULL OR s.status<>'pending')
+             AND NOT EXISTS (
+               SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
+                 AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, expiresIso, run.id,
         node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs)), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
@@ -607,6 +618,7 @@ export async function leaseNextTask(
             games_count: number;
             rows_count: number;
             signature_json: string;
+            config_overrides_json: string | null;
           }>();
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
@@ -644,6 +656,7 @@ export async function leaseNextTask(
             games_count: sh.games_count,
             rows_count: sh.rows_count,
             signature_json: sh.signature_json,
+            ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
           }));
 
           const rounds = [...new Set(shardInputs.flatMap((s) => s.model_rounds))];
@@ -864,6 +877,7 @@ export async function prefetchLearnInputs(
   const { results: pendingShards } = await env.DB.prepare(
     `SELECT s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
             s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
+            s.config_overrides_json,
             CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level
      FROM selfplay_shards s
      LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
@@ -888,6 +902,7 @@ export async function prefetchLearnInputs(
       games_count: number;
       rows_count: number;
       signature_json: string;
+      config_overrides_json: string | null;
     }>();
 
   if (!pendingShards.length) {
@@ -926,6 +941,7 @@ export async function prefetchLearnInputs(
         games_count: sh.games_count,
         rows_count: sh.rows_count,
         signature_json: sh.signature_json,
+        ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
       })),
     ),
     Promise.all(
@@ -1061,8 +1077,8 @@ export async function completeLease(
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const isStale = rep.epoch !== payload.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = lease.id;
-
-
+    const rawLeaseOv = payload.config_overrides ?? payload.reply?.config_overrides;
+    const leaseOverrides = rawLeaseOv !== undefined ? JSON.stringify(rawLeaseOv) : null;
 
     // old_epoch_shard 在分片入库时再核对批次，覆盖与回退并发的交单，见 docs/d1-triggers.md。
     const completion = await finishLease(db, lease.id, nowIso, [
@@ -1070,8 +1086,8 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, target_evals, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json, config_overrides_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -1088,7 +1104,7 @@ export async function completeLease(
         String(rep.signature_json ?? "{}"),
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
-        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null, taskJson,
+        nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null, taskJson, leaseOverrides,
       ),
       up.commit,
 
@@ -1218,9 +1234,11 @@ export async function completeLease(
         typeof samplesTrained !== "number" || !Number.isSafeInteger(samplesTrained) || samplesTrained < 0) {
       return { status: 400, body: { error: "invalid_training_counts" } };
     }
-    const balance = run.sample_credit + rowsAdded * run.reuse;
-    if (samplesTrained > Math.min(run.samples_per_round, balance)) return { status: 400, body: { error: "training_credit_exceeded" } };
-    const credit = Math.min(run.samples_per_round, balance - samplesTrained);
+    const leasedSamples = payload.samples_per_round ?? payload.run?.samples_per_round ?? payload.reply?.run?.samples_per_round ?? run.samples_per_round;
+    const leasedReuse = payload.reuse ?? payload.run?.reuse ?? payload.reply?.run?.reuse ?? run.reuse;
+    const leasedBalance = run.sample_credit + rowsAdded * leasedReuse;
+    if (samplesTrained > Math.min(leasedSamples, leasedBalance)) return { status: 400, body: { error: "training_credit_exceeded" } };
+    const credit = Math.min(run.samples_per_round, leasedBalance - samplesTrained);
 
     const newTotalEvals = run.total_evals + evalsAdded;
     const newTotalGames = run.total_games + gamesAdded;
@@ -1250,7 +1268,7 @@ export async function completeLease(
              latest_resume_key = COALESCE(?, latest_resume_key),
              latest_resume_sha256 = COALESCE(?, latest_resume_sha256), latest_resume_size = COALESCE(?, latest_resume_size),
              latest_resume_round = COALESCE(?, latest_resume_round),
-             resume_requested_at = COALESCE(?, resume_requested_at),
+             resume_requested_at = CASE WHEN ? IS NOT NULL AND (config_patched_at IS NULL OR config_patched_at <= ?) THEN ? ELSE resume_requested_at END,
              updated_at = ?
          WHERE id = ?`,
       ).bind(
@@ -1267,6 +1285,8 @@ export async function completeLease(
         sessionId, lease.node_id, nowIso, newRound, elapsed, elapsed, newRound, rowsAdded, rowsAdded, resumeArt?.object_key ?? null, resumeArt?.sha256 ?? null, resumeArt?.size_bytes ?? null,
         resumeArt ? newRound : null,
         payload.upload_resume ? nowIso : null,
+        lease.leased_at,
+        nowIso,
         nowIso,
         run.id,
       ),
@@ -1305,7 +1325,7 @@ export async function completeLease(
       ).bind(run.id, newRound, actorArt.object_key, actorArt.sha256, actorArt.size_bytes, nowIso));
     }
     stmts.push(db.prepare(`UPDATE uploads SET retired_at=? WHERE run_id=? AND status='committed' AND kind='actor_model'
-      AND round=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
+      AND round<=? AND retired_at IS NULL`).bind(nowIso,run.id,newRound-run.max_model_lag_rounds-2));
     if (resumeArt) stmts.push(db.prepare(`UPDATE uploads SET retired_at=?1 WHERE id=(SELECT id FROM uploads WHERE run_id=?2
       AND kind='resume' AND status='committed' ORDER BY round DESC LIMIT 1 OFFSET 3) AND retired_at IS NULL`).bind(nowIso,run.id));
     const extraReceipt = payload.upload_resume ? { upload_resume: true, epoch: run.epoch } : {};

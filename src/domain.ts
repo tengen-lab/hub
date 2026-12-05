@@ -96,6 +96,7 @@ export interface TrainingRunRow {
   rows_per_round: number | null;
   latest_resume_round: number;
   resume_requested_at: string | null;
+  config_patched_at: string | null;
   config_overrides_json: string;
   created_by: string | null;
   created_at: string;

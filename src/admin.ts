@@ -234,9 +234,9 @@ export async function handleAdminCreateRun(
   const targetRounds = Math.max(0, Math.floor(Number(body.target_rounds ?? 0)));
   const samples = body.samples_per_round === undefined ? 65536 : body.samples_per_round;
   const reuse = body.reuse === undefined ? 4 : body.reuse;
-  if (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 1 ||
+  if (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 512 ||
       typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1) {
-    return Response.json({ error: "samples_per_round and reuse must be positive integers" }, { status: 400 });
+    return Response.json({ error: "samples_per_round (>= 512) and reuse must be integers" }, { status: 400 });
   }
   const milestoneInterval = body.milestone_interval == null
     ? Math.max(1, Math.round(2 ** 20 / samples))
@@ -277,13 +277,24 @@ export async function handleAdminCreateRun(
 /** 训练线运行中可改的配置，和客户端认得的覆盖项一致；写错一个字，所有机器都会拒绝这条线。 */
 const OVERRIDE_NUMBERS = ["n_parallel_sp", "n_evals_full", "root_buf_cap", "lr_decay_rounds", "eval_mcts_evals", "eval_pairs"];
 const OVERRIDE_WORDS = ["compile_eval", "compile_train", "grad_checkpoint"];
+const PATCH_FIELDS = [
+  "status",
+  "priority",
+  "milestone_interval",
+  "target_rounds",
+  "max_model_lag_rounds",
+  "samples_per_round",
+  "reuse",
+  "config_overrides",
+];
 
 /** 合并进现有覆盖项的 JSON（null 表示删掉该项），不合法时返回错误说明。 */
 function overridePatch(value: unknown): { json: string } | { error: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "config_overrides must be an object" };
   for (const [key, v] of Object.entries(value)) {
     if (v === null) continue;
-    if (OVERRIDE_NUMBERS.includes(key) ? !(typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+    const validNum = key === "root_buf_cap" ? (v === 0 || Number(v) >= 16) : Number(v) >= 1;
+    if (OVERRIDE_NUMBERS.includes(key) ? !(typeof v === "number" && Number.isSafeInteger(v) && validNum)
       : !OVERRIDE_WORDS.includes(key) || typeof v !== "string" || !v) {
       return { error: OVERRIDE_NUMBERS.includes(key) || OVERRIDE_WORDS.includes(key) ? `config_overrides.${key} is invalid` : `Unknown config override: ${key}` };
     }
@@ -295,8 +306,12 @@ export async function handleAdminPatchRun(
   env: Env,
   admin: Identity,
   runId: string,
-  body: { status?: unknown; priority?: unknown; milestone_interval?: unknown; config_overrides?: unknown },
+  body: Record<string, unknown>,
 ) {
+  const unknown = Object.keys(body).find((k) => !PATCH_FIELDS.includes(k));
+  if (unknown) {
+    return Response.json({ error: `Unknown run parameter: ${unknown}` }, { status: 400 });
+  }
   const status =
     body.status === undefined
       ? null
@@ -315,28 +330,84 @@ export async function handleAdminPatchRun(
   if (interval !== undefined && (typeof interval !== "number" || !Number.isSafeInteger(interval) || interval < 1)) {
     return Response.json({ error: "milestone_interval must be a positive integer" }, { status: 400 });
   }
+  const targetRounds = body.target_rounds;
+  if (targetRounds !== undefined && (typeof targetRounds !== "number" || !Number.isSafeInteger(targetRounds) || targetRounds < 0)) {
+    return Response.json({ error: "target_rounds must be a non-negative integer" }, { status: 400 });
+  }
+  const maxLag = body.max_model_lag_rounds;
+  if (maxLag !== undefined && (typeof maxLag !== "number" || !Number.isSafeInteger(maxLag) || maxLag < 0)) {
+    return Response.json({ error: "max_model_lag_rounds must be a non-negative integer" }, { status: 400 });
+  }
+  const samples = body.samples_per_round;
+  if (samples !== undefined && (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 512)) {
+    return Response.json({ error: "samples_per_round must be an integer >= 512" }, { status: 400 });
+  }
+  const reuse = body.reuse;
+  if (reuse !== undefined && (typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1)) {
+    return Response.json({ error: "reuse must be a positive integer" }, { status: 400 });
+  }
   const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
   if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
+  const nowIso = new Date().toISOString();
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
-        AND target_rounds > 0 AND current_round >= target_rounds THEN 'completed' ELSE COALESCE(?1,status) END,
+        AND COALESCE(?7, target_rounds) > 0 AND current_round >= COALESCE(?7, target_rounds) THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
        priority = COALESCE(?2, priority), milestone_interval = COALESCE(?5, milestone_interval), updated_at = ?3,
-       config_overrides_json = CASE WHEN ?6 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?6) END
+       config_overrides_json = CASE WHEN ?6 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?6) END,
+       target_rounds = COALESCE(?7, target_rounds),
+       max_model_lag_rounds = COALESCE(?8, max_model_lag_rounds),
+       samples_per_round = COALESCE(?9, samples_per_round),
+       reuse = COALESCE(?10, reuse),
+       resume_requested_at = CASE WHEN
+         (?6 IS NOT NULL AND json(json_patch(config_overrides_json, ?6)) IS NOT json(config_overrides_json))
+         OR (?8 IS NOT NULL AND ?8 <> max_model_lag_rounds)
+         OR (?9 IS NOT NULL AND ?9 <> samples_per_round)
+         OR (?10 IS NOT NULL AND ?10 <> reuse)
+         THEN '1970-01-01T00:00:00.000Z' ELSE resume_requested_at END,
+       config_patched_at = CASE WHEN
+         (?6 IS NOT NULL AND json(json_patch(config_overrides_json, ?6)) IS NOT json(config_overrides_json))
+         OR (?8 IS NOT NULL AND ?8 <> max_model_lag_rounds)
+         OR (?9 IS NOT NULL AND ?9 <> samples_per_round)
+         OR (?10 IS NOT NULL AND ?10 <> reuse)
+         THEN ?3 ELSE config_patched_at END
      WHERE id = ?4 AND (?1 IS NULL OR ?1 IN ('paused','archived') OR latest_resume_round>0 OR
        NOT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?4)) AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
        (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
-       (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)`,
-  ).bind(status, priority, new Date().toISOString(), runId, interval ?? null, overrides?.json ?? null),
+       (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)
+       AND (?7 IS NULL OR ?7 = 0 OR ?7 > current_round + CASE
+         WHEN EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id = ?4 AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?3) THEN 1 ELSE 0 END)
+       AND ((?6 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL)
+         OR ((session_id IS NULL OR COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) >= 10)
+           AND NOT EXISTS (
+             SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id
+             WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
+               AND l.status = 'leased' AND l.expires_at > ?3 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < 10
+           )))`,
+  ).bind(status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null, maxLag ?? null, samples ?? null, reuse ?? null),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
-    const exists = await env.DB.prepare("SELECT id,status,restore_blocked,(latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id=training_runs.id)) AS import_pending FROM training_runs WHERE id=?").bind(runId)
-      .first<{id:string;status:string;restore_blocked:number;import_pending:number}>();
-    if (exists?.import_pending && (status==="active"||status==="completed")) return Response.json({error:"import_pending"},{status:409});
-    if (exists?.status === "archived" && status && status !== "archived") {
+    const exists = await env.DB.prepare(
+      `SELECT id, status, restore_blocked, current_round,
+         (latest_resume_round = 0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id = training_runs.id)) AS import_pending,
+         EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?) AS learner_leased,
+         ((session_id IS NOT NULL AND COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) < 10)
+           OR EXISTS(SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ? AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < 10)) AS legacy_session_learner
+       FROM training_runs WHERE id = ?`,
+    ).bind(nowIso, nowIso, runId)
+      .first<{id:string;status:string;restore_blocked:number;current_round:number;import_pending:number;learner_leased:number;legacy_session_learner:number}>();
+    if (!exists) return Response.json({ error: "Run not found" }, { status: 404 });
+    if (exists.import_pending && (status==="active"||status==="completed")) return Response.json({error:"import_pending"},{status:409});
+    if (exists.status === "archived" && status && status !== "archived") {
       return Response.json({ error: exists.restore_blocked ? "archived_run_unrecoverable" : "storage_cleanup_in_progress" }, {status:409});
     }
-    return exists ? Response.json({ error: "verification_gate_open" }, { status: 409 }) : Response.json({ error: "Run not found" }, { status: 404 });
+    if (targetRounds !== undefined && targetRounds > 0 && targetRounds <= exists.current_round + Number(exists.learner_leased)) {
+      return Response.json({ error: "target_rounds_already_reached" }, { status: 409 });
+    }
+    if ((overrides !== null || maxLag !== undefined || samples !== undefined || reuse !== undefined) && exists.legacy_session_learner) {
+      return Response.json({ error: "learner_client_upgrade_required" }, { status: 409 });
+    }
+    return Response.json({ error: "verification_gate_open" }, { status: 409 });
   }
   return Response.json({ ok: true });
 }
