@@ -767,7 +767,10 @@ export async function leaseNextTask(
               }))
             : [];
           const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
-          if (resumeReplayChunks.length > 0 && clientVersion < DELTA_MIN_CLIENT_VERSION) {
+          if (
+            (resumeReplayChunks.length > 0 || models.some((m) => Boolean(m.base_object_key))) &&
+            clientVersion < DELTA_MIN_CLIENT_VERSION
+          ) {
             continue;
           }
           const canChunkResume = node.minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION;
