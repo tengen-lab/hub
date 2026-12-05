@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { archiveLadderGames, gunzipBytes } from "../src/ladder-archive";
+import { activeLadderNodes } from "../src/public-ladder";
 import { getStorage, reconcileStorage } from "../src/storage-admin";
 import { createTestEnv } from "./helpers";
 
@@ -678,4 +679,129 @@ it("dispatches disjoint distributed leases with valid checkpoints, BT orientatio
   })).json<any>();
   // With A < B < C (A:0-5 vs B, 2-3 vs C; B:5-0 vs A, 1-4 vs C), B and C are both high-ranked and closest in BT strength; B-C has highest Fisher info gain.
   expect([btLease.leases[0].first, btLease.leases[0].second].sort()).toEqual(["b@n10", "c@n10"]);
+});
+
+it("supports idle_fill ladder leases, keeps dedicated_games separate, and releases unplayed leases cleanly", async () => {
+  const { ctx, admin, mint } = await setup();
+  const db = ctx.env.DB;
+  const nowIso = new Date().toISOString();
+  const key = await mint(admin.cookie);
+  const bob = await ctx.signupAndLogin("bob@tengen.local", { name: "Bob" });
+  await ctx.request(`/api/v1/admin/users/${bob.user.id}/approve`, {
+    cookie: admin.cookie,
+    body: { approval_status: "approved", can_evaluate: true },
+  });
+  const bobKey = await mint(bob.cookie);
+
+  await db.batch([
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json, status, last_seen_at, created_at)
+      VALUES ('dedicated-eval', ?1, 'ded', 'fp_ded', '["evaluator"]', '{"client_version":13,"external_engines":["pikafish"]}', 'online', ?2, ?2),
+             ('idle-joiner', ?1, 'idlej', 'fp_idlej', '["actor","evaluator"]', '{"client_version":13,"external_engines":["pikafish"]}', 'idle', ?2, ?2)`).bind(admin.user.id, nowIso),
+  ]);
+
+  const players = [player("a@n10", { engine: "a" }), player("b@n10", { engine: "b" }), player("c@n10", { engine: "c" })];
+  const badFill = await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "idle-joiner", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: "yes" },
+  });
+  expect(badFill.status).toBe(400);
+
+  const dedRes = await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "dedicated-eval", count: 1, max_openings: 4, players, available_engines: ["a", "b"] },
+  });
+  expect(dedRes.status).toBe(200);
+  const dedBody = await dedRes.json<any>();
+  expect(dedBody.leases).toHaveLength(2);
+
+  const idleRes = await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "idle-joiner", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: true },
+  });
+  expect(idleRes.status).toBe(200);
+  const idleBody = await idleRes.json<any>();
+  expect(idleBody.leases).toHaveLength(2);
+  expect(idleBody.leases[0].opening).toBe(1);
+
+  const presenceMap = await activeLadderNodes(db);
+  const dedPresence = presenceMap.get(`${admin.user.id}\0dedicated-eval`)!;
+  const idlePresence = presenceMap.get(`${admin.user.id}\0idle-joiner`)!;
+  expect(dedPresence).toMatchObject({ active_games: 2, dedicated_games: 2 });
+  expect(idlePresence).toMatchObject({ active_games: 2, dedicated_games: 0 });
+
+  // Dashboard shows both dedicated and idle-fill ladder runners as online ladder evaluators.
+  const ov = await (await ctx.request("/api/v1/dashboard/overview")).json<any>();
+  const ovIdle = ov.nodes.find((n: any) => n.id === "idle-joiner");
+  expect(ovIdle).toMatchObject({ status: "online", current_role: "evaluator", ladder_game: "xiangqi", ladder_active_games: 2 });
+
+  // Cross-account release cannot touch another user's leases.
+  const foreignRel = await ctx.request("/api/v1/ladder-runner/lease/release", {
+    key: bobKey,
+    body: { node_id: "idle-joiner" },
+  });
+  expect(foreignRel.status).toBe(200);
+  expect(await foreignRel.json()).toEqual({ ok: true, released: 0 });
+
+  // Release a specific lease ID, then release remaining leases for the node.
+  const oneRel = await ctx.request("/api/v1/ladder-runner/lease/release", {
+    key,
+    body: { node_id: "idle-joiner", lease_ids: [idleBody.leases[0].lease_id] },
+  });
+  expect(await oneRel.json()).toEqual({ ok: true, released: 1 });
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_leases WHERE node_id = 'idle-joiner'").first("n")).toBe(1);
+
+  const allRel = await ctx.request("/api/v1/ladder-runner/lease/release", {
+    key,
+    body: { node_id: "idle-joiner" },
+  });
+  expect(await allRel.json()).toEqual({ ok: true, released: 1 });
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM ladder_leases WHERE node_id = 'idle-joiner'").first("n")).toBe(0);
+
+  // Opening 1 is immediately available for re-leasing once released.
+  const reclaim = await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "cpu-node-2", count: 1, max_openings: 4, available_engines: ["a", "b"] },
+  })).json<any>();
+  expect(reclaim.leases.map((l: any) => l.opening)).toEqual([1, 1]);
+});
+
+it("does not penalize idle_fill ladder nodes in milestone evaluation yield planning", async () => {
+  const { ctx, admin, mint } = await setup();
+  const db = ctx.env.DB;
+  const nowIso = new Date().toISOString();
+  const expIso = new Date(Date.now() + 600_000).toISOString();
+  const key = await mint(admin.cookie);
+  await db.batch([
+    db.prepare(`INSERT INTO training_runs (id, title, game, arm, seed, status, current_round, created_at, updated_at)
+      VALUES ('live', 'Live', 'xiangqi', 'XQ_b6c512', 17, 'active', 16, ?1, ?1)`).bind(nowIso),
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, gpu_name, roles_json, capabilities_json, status, last_seen_at, created_at)
+      VALUES ('fast-idle', ?1, 'fast-idle', 'fp_fast', 'NVIDIA L4', '["actor","evaluator"]', '{"client_version":13,"external_engines":["pikafish"],"internal_eval":true,"eval_opponent_pairs":true}', 'idle', ?2, ?2),
+             ('slow-ded', ?1, 'slow-ded', 'fp_slow', 'NVIDIA GeForce GTX 1080 Ti', '["evaluator"]', '{"client_version":13,"external_engines":["pikafish"],"internal_eval":true,"eval_opponent_pairs":true}', 'idle', ?2, ?2)`).bind(admin.user.id, nowIso),
+    db.prepare(`INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, payload_json, leased_at, heartbeat_at, expires_at, task_kind)
+      VALUES ('l16', 'live', 'fast-idle', ?1, 'learner', 'leased', 16, '{"kind":"learn_round"}', ?2, ?2, ?3, 'learn_round')`).bind(admin.user.id, nowIso, expIso),
+    db.prepare(`INSERT INTO uploads (id, lease_id, run_id, user_id, kind, round, sha256, size_bytes, status, created_at, grant_times, last_grant_at)
+      VALUES ('live/16', 'l16', 'live', ?1, 'actor_model', 16, 'abc', 100, 'committed', ?2, '[]', ?2)`).bind(admin.user.id, nowIso),
+    db.prepare(`UPDATE task_leases SET status = 'completed', completed_at = ?1 WHERE id = 'l16'`).bind(nowIso),
+    db.prepare(`INSERT INTO eval_results (run_id, milestone, status, checkpoint_key, checkpoint_sha256, created_at)
+      VALUES ('live', 16, 'pending', 'live/16', 'abc', ?1)`).bind(nowIso),
+    db.prepare("INSERT INTO ladder_players (id, game, engine, name, version, search_limit, run_id, milestone, details_json, created_at) VALUES ('a@n10','xiangqi','a','a','1','nodes 10',NULL,NULL,'{}',?1),('b@n10','xiangqi','b','b','1','nodes 10',NULL,NULL,'{}',?1)").bind(nowIso),
+  ]);
+
+  // fast-idle holds an idle_fill=1 ladder lease; slow-ded holds a dedicated idle_fill=0 ladder lease.
+  await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "fast-idle", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: true },
+  });
+  await ctx.request("/api/v1/ladder-runner/lease", {
+    key,
+    body: { game: "xiangqi", node_id: "slow-ded", count: 1, max_openings: 4, available_engines: ["a", "b"], idle_fill: false },
+  });
+
+  // Since fast-idle is only opportunistic idle-fill (dedicated_games = 0) and not busy on an actor shard,
+  // its eval cost is 0, whereas slow-ded pays full dedicated ladder opportunity cost, so fast-idle gets the milestone!
+  const lease = await (await ctx.request("/api/v1/tasks/lease", {
+    key,
+    body: { node_id: "fast-idle", roles: ["actor", "evaluator"], games: ["xiangqi"], driver: "pytorch" },
+  })).json<any>();
+  expect(lease.lease?.payload?.kind).toBe("eval_milestone");
 });

@@ -1007,7 +1007,7 @@ export async function leaseNextTask(
           activeLadderNodes(env.DB, nowIso),
         ]);
         const evalRate = new Map(evalSpeeds.results.filter((s) => s.node_id && s.evals && s.run && s.run > 0).map((s) => [s.node_id, s.evals! / s.run!]));
-        const ladderIds = new Set([...ladderNow.values()].map((l) => l.node_id));
+        const ladderIds = new Set([...ladderNow.values()].filter((l) => l.dedicated_games > 0).map((l) => l.node_id));
         for (const n of evalNodes) {
           n.eval_rate = evalRate.get(n.id) ?? null;
           n.ladder = ladderIds.has(n.id);

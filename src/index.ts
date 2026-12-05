@@ -37,7 +37,7 @@ import {
 import { getDashboardOverview, getRunDetail, getRunGames, getRunMetrics, getRunTiming } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
-import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
+import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, releaseLadderLeases, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -487,6 +487,10 @@ app.post("/api/v1/ladder-runner/lease", async (c) =>
 
 app.post("/api/v1/ladder-runner/lease/renew", async (c) =>
   renewLadderLeases(c.env, c.get("identity"), (await readJson(c.req.raw)) ?? {}),
+);
+
+app.post("/api/v1/ladder-runner/lease/release", async (c) =>
+  releaseLadderLeases(c.env, c.get("identity"), (await readJson(c.req.raw)) ?? {}),
 );
 
 app.post("/api/v1/ladder-runner/results", async (c) => saveLadderResults(c.env, (await readJson(c.req.raw)) ?? {}));

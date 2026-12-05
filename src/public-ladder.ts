@@ -42,6 +42,7 @@ export interface ActiveLadderNode {
   user_id: string;
   game: string;
   active_games: number;
+  dedicated_games: number;
   last_leased_at: string;
 }
 
@@ -53,7 +54,8 @@ export async function activeLadderNodes(
   nowIso = new Date().toISOString(),
 ): Promise<Map<string, ActiveLadderNode>> {
   const { results } = await db.prepare(
-    `SELECT node_id, user_id, MAX(game) AS game, MAX(leased_at) AS last_leased_at, COUNT(*) AS active_games
+    `SELECT node_id, user_id, MAX(game) AS game, MAX(leased_at) AS last_leased_at, COUNT(*) AS active_games,
+            SUM(CASE WHEN idle_fill = 0 THEN 1 ELSE 0 END) AS dedicated_games
      FROM ladder_leases
      WHERE expires_at > ?1
      GROUP BY user_id, node_id`,
@@ -61,7 +63,7 @@ export async function activeLadderNodes(
   return new Map(
     (results ?? []).map((r) => [
       ladderPresenceKey(r.user_id, r.node_id),
-      { ...r, active_games: Number(r.active_games ?? 0) },
+      { ...r, active_games: Number(r.active_games ?? 0), dedicated_games: Number(r.dedicated_games ?? 0) },
     ]),
   );
 }
@@ -477,6 +479,32 @@ export async function renewLadderLeases(
   return Response.json({ ok: true, renewed: renewedIds.length, renewed_ids: renewedIds, expires_at: expiresIso });
 }
 
+/** 主动归还本节点尚未下完的公开天梯租约，让训练闲时补位结束或被抢占时其他对局机可立刻接盘。 */
+export async function releaseLadderLeases(
+  env: Env,
+  identity: Identity,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  const { node_id, lease_ids } = body as { node_id: unknown; lease_ids?: unknown };
+  if (!text(node_id, 80)) return bad("invalid_node_id");
+  if (
+    lease_ids !== undefined &&
+    (!Array.isArray(lease_ids) || lease_ids.length === 0 || lease_ids.length > 64 || !lease_ids.every((id) => text(id, 40)))
+  ) {
+    return bad("invalid_lease_ids");
+  }
+  const res = lease_ids !== undefined
+    ? await env.DB.prepare(
+        `DELETE FROM ladder_leases
+         WHERE node_id = ?1 AND user_id = ?2
+           AND id IN (SELECT value FROM json_each(?3))`,
+      ).bind(node_id, identity.id, JSON.stringify(lease_ids)).run()
+    : await env.DB.prepare(
+        `DELETE FROM ladder_leases WHERE node_id = ?1 AND user_id = ?2`,
+      ).bind(node_id, identity.id).run();
+  return Response.json({ ok: true, released: res.meta.changes ?? 0 });
+}
+
 interface PairRowWithMask extends LadderPair {
   openings_lo: string;
   openings_hi: string;
@@ -506,6 +534,7 @@ export async function leaseLadderPairs(
     allow_networks = false,
     evals,
     lease_ttl_sec,
+    idle_fill = false,
   } = body as {
     game: unknown;
     node_id: unknown;
@@ -516,6 +545,7 @@ export async function leaseLadderPairs(
     allow_networks?: unknown;
     evals?: unknown;
     lease_ttl_sec?: unknown;
+    idle_fill?: unknown;
   };
 
   if (!isGame(game)) return bad("unknown_game");
@@ -523,6 +553,7 @@ export async function leaseLadderPairs(
   if (!Number.isInteger(reqCount) || (reqCount as number) < 1 || (reqCount as number) > MAX_LEASE_COUNT) return bad("invalid_count");
   if (!Number.isInteger(max_openings) || (max_openings as number) < 1 || (max_openings as number) > MAX_LADDER_OPENINGS) return bad("invalid_max_openings");
   if (typeof allow_networks !== "boolean") return bad("invalid_allow_networks");
+  if (typeof idle_fill !== "boolean") return bad("invalid_idle_fill");
   const resolvedTtl = lease_ttl_sec === undefined
     ? Math.min(MAX_LEASE_TTL_SEC, Math.max(DEFAULT_LEASE_TTL_SEC, (reqCount as number) * 600))
     : lease_ttl_sec;
@@ -780,8 +811,8 @@ export async function leaseLadderPairs(
     const results = await db.batch(
       batchInsert.map((item) =>
         db.prepare(
-          `INSERT OR IGNORE INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at)
-           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+          `INSERT OR IGNORE INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at, idle_fill)
+           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
            WHERE NOT EXISTS (
              SELECT 1 FROM ladder_games WHERE first = ?3 AND second = ?4 AND opening = ?5
            ) AND NOT EXISTS (
@@ -790,7 +821,7 @@ export async function leaseLadderPairs(
                AND ((?5 < 62 AND (p.openings_lo & (1 << ?5)) <> 0)
                  OR (?5 >= 62 AND (p.openings_hi & (1 << (?5 - 62))) <> 0))
            )`,
-        ).bind(item.lease_id, game, item.first, item.second, item.opening, node_id, identity.id, nowIso, expiresIso),
+        ).bind(item.lease_id, game, item.first, item.second, item.opening, node_id, identity.id, nowIso, expiresIso, idle_fill ? 1 : 0),
       ),
     );
 
