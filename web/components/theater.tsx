@@ -115,7 +115,7 @@ function Dialog({ item, tl }: { item: ReplayItem; tl: Timeline }) {
     >
       <div className="th-stage">
         <div className="th-frame">
-          <Board spec={tl.spec} frame={frame} numbers={numbers} coords={coords} label={label} />
+          <Board spec={tl.spec} frame={frame} numbers={numbers} coords={coords} label={label} ending={ply === end ? item.record.ending : undefined} />
           <div className="th-controls">
             <input
               type="range"

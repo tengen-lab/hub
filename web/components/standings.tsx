@@ -5,14 +5,14 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ladderGamesQuery } from "../api";
 import { sideName } from "../boards";
 import { int, parseJson, pct } from "../format";
-import { endingText } from "../game-record";
+import { endingKind, endingText } from "../game-record";
 import {
   buildPublicBoard, type Family, flatRows, forestRows, generations, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, type Tally,
   tallyText, thinkTime, threadsText, versionText,
 } from "../public-ladder";
 import { replay } from "../store";
 import type { PublicLadder } from "../types";
-import { Ago, Measure, Section, Seg } from "../ui";
+import { Ago, EndingTag, Measure, Section, Seg } from "../ui";
 import { niceTicks } from "./chart";
 import { Forest } from "./forest";
 
@@ -344,7 +344,7 @@ function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: Rated
                 })}>
                   <span className="num">开局 {g.opening + 1}</span>
                   <span>{sideName(game, true)} {first.name}</span>
-                  <span className={won ? "pair-won" : undefined}>{won ? `${won.name} 胜` : "和棋"}{ending && <small>{ending}</small>}</span>
+                  <span className={won ? "pair-won" : undefined}>{won ? `${won.name} 胜` : "和棋"}<EndingTag kind={endingKind(g.ending)} text={ending} /></span>
                   <Measure value={String(g.moves.length)} unit="手" />
                 </button>
               </li>

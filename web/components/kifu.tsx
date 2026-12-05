@@ -1,10 +1,10 @@
 // 棋谱卡片：棋谱库和训练线档案共用。
 import { useMemo } from "react";
 import { buildTimeline } from "../boards";
-import { endingText, gameRecord, ON_BOARD } from "../game-record";
+import { endingKind, endingText, gameRecord } from "../game-record";
 import { replay } from "../store";
 import type { RunDetail, RunGames, SampleGame } from "../types";
-import { DemoChip, Measure } from "../ui";
+import { DemoChip, EndingTag, Measure } from "../ui";
 import { Board } from "./board";
 
 export interface Kifu {
@@ -53,18 +53,17 @@ export function KifuCard({ it, demo }: { it: Kifu; demo: boolean }) {
         aria-label={`回放${it.title}第${it.milestone}轮第${it.n}局`}
         onClick={() => replay.set({ ...it, demo })}
       >
-        <Board spec={tl.spec} frame={tl.frames.at(-1)!} coords={false} label={`${tl.spec.name}终局局面`} />
+        <Board spec={tl.spec} frame={tl.frames.at(-1)!} coords={false} label={`${tl.spec.name}终局局面`} ending={it.record.ending} />
       </button>
       <div>
         <h3>
           {RESULT[result] && <i className={`lib-result ${result}`}>{RESULT[result]}</i>}
           {them.name.replace(`${it.arm} · `, "")}
+          <EndingTag kind={endingKind(it.record.ending)} text={ending} />
           {demo && <DemoChip />}
         </h3>
         {them.budget && <p>每步<Measure value={them.budget.value} unit={them.budget.unit} /></p>}
-        <p className="lib-meta">执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>
-        {ending && <p className={ON_BOARD.has(it.record.ending!) ? "lib-meta" : "lib-meta foul"}>{ending}</p>}
-      </div>
+        <p className="lib-meta">执{sides[us === 0 ? 0 : 1].side.replace("方", "")} · <Measure value={String(tl.total)} unit="手" />{rule && ` · ${rule}`}</p>      </div>
     </li>
   );
 }

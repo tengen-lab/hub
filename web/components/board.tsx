@@ -14,6 +14,8 @@ interface Props {
   numbers?: boolean;
   coords?: boolean;
   label: string;
+  /** 只在终局那一帧传：将死、困毙时圈出输的一方的将帅 */
+  ending?: string;
 }
 
 const Line = (p: { x1: number; y1: number; x2: number; y2: number; cls?: string }) => (
@@ -81,10 +83,19 @@ const XQ_MARKS = [2, 7]
   .flatMap((r) => [1, 7].map((c) => [r, c]))
   .concat([3, 6].flatMap((r) => [0, 2, 4, 6, 8].map((c) => [r, c])));
 
-function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
+/** 将死、困毙时被困住的将帅：最后一步是赢家走的，输家是另一色。 */
+function doomedGeneral(frame: Frame, ending?: string) {
+  if ((ending !== "mate" && ending !== "stalemate") || frame.last == null) return -1;
+  const mover = frame.cells[frame.last];
+  if (!mover) return -1;
+  return frame.cells.indexOf(isRed(mover) ? "k" : "K");
+}
+
+function Xiangqi({ frame, coords, pad, w, h, ending }: InnerProps) {
   const X = (c: number) => pad + c * C;
   const Y = (row: number) => pad + row * C;
   const rank = (sq: number) => Y(9 - Math.floor(sq / 9));
+  const doomed = doomedGeneral(frame, ending);
   return (
     <>
       <rect className="bd-frame" x={pad - 5} y={pad - 5} width={w - 2 * pad + 10} height={h - 2 * pad + 10} />
@@ -157,6 +168,12 @@ function Xiangqi({ frame, coords, pad, w, h }: InnerProps) {
           </g>
         );
       })}
+      {doomed >= 0 && (
+        // 一笔圆相，留一道口子：将死朱砂、困毙墨色
+        <circle className={`bd-doom ${ending}`} cx={X(doomed % 9)} cy={rank(doomed)} r={22} transform={`rotate(-70 ${X(doomed % 9)} ${rank(doomed)})`}>
+          <title>{ending === "mate" ? "被将死" : "被困毙"}</title>
+        </circle>
+      )}
     </>
   );
 }

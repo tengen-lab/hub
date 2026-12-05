@@ -2287,8 +2287,9 @@ input[type="radio"] {
 }
 .kifu h3 {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 /* ---------- 棋谱库 ---------- */
@@ -2313,6 +2314,7 @@ input[type="radio"] {
   font-size: 13.5px;
   color: var(--ink-2);
   align-items: start;
+  align-content: start;
 }
 .kifu > button {
   padding: 0;
@@ -3548,6 +3550,7 @@ input[type="radio"] {
 }
 .lib-text .lib-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-size: 16px;
@@ -3572,9 +3575,44 @@ input[type="radio"] {
   font-size: 12.5px;
   color: var(--ink-3);
 }
-.lib-text .foul,
-.kifu .foul {
+/* 结束方式：描边小标签，跟在胜负印章后面 */
+.end-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  font: 500 12px/1 var(--sans);
+  font-style: normal;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  color: var(--ink-2);
+  border: 1px solid currentColor;
+}
+.end-tag[data-kind="foul"] {
   color: var(--ochre);
+}
+.end-tag[data-kind="resign"] {
+  color: var(--ink-3);
+  border-color: var(--rule-2);
+}
+.pair-games .end-tag {
+  margin-left: 8px;
+  vertical-align: 1px;
+}
+/* 终局棋盘上圈出被将死、困毙的将帅：一笔圆相，留一道口子 */
+.bd-doom {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 122 16;
+  pointer-events: none;
+}
+.bd-doom.mate {
+  stroke: var(--cinnabar);
+}
+.bd-doom.stalemate {
+  stroke: var(--ink);
 }
 .pager {
   display: flex;

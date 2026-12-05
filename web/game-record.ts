@@ -12,6 +12,13 @@ const OPPONENT: Record<string, string> = {
 export const ON_BOARD = new Set(["mate", "stalemate"]);
 
 /** 分出胜负的棋怎么结束的。loser 是判负的一方，怎么称呼由所在的页面决定。 */
+/** 结束方式分三类上色：棋盘上分出胜负、判负、认输 */
+export function endingKind(ending: string | undefined): "board" | "foul" | "resign" | null {
+  if (!ending) return null;
+  if (ON_BOARD.has(ending)) return "board";
+  return ending === "resign" ? "resign" : "foul";
+}
+
 export function endingText(ending: string | undefined, loser: string): string {
   if (ending === "mate") return "将死";
   if (ending === "stalemate") return "困毙";
