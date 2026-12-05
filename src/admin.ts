@@ -31,7 +31,7 @@ export async function getAdminState(env: Env) {
         `SELECT r.*,(r.latest_resume_round=0 AND EXISTS(SELECT 1 FROM run_imports i WHERE i.run_id=r.id)) AS import_pending FROM training_runs r ORDER BY priority DESC, created_at DESC`,
       ).all<TrainingRunRow>(),
       env.DB.prepare(
-        `SELECT n.*, n.capabilities_json->>'$.actor_backend' AS actor_backend, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
+        `SELECT n.*, n.capabilities_json->>'$.actor_backend' AS actor_backend, (SELECT w.admin_roles_json FROM worker_nodes w WHERE w.id = n.id) AS admin_roles_json, CASE WHEN n.last_seen_at<? AND n.status<>'quarantined' THEN 'offline' ELSE n.status END AS effective_status, p.display_name AS owner_name
          FROM node_presence n
          JOIN user_profiles p ON p.user_id = n.user_id
          ORDER BY n.last_seen_at DESC`,

@@ -16,8 +16,11 @@ it("lets an admin limit which roles a machine is dispatched, and lift the limit"
   expect(await lease(ctx, actor, "actor")).toBeNull();
   const audit = await ctx.env.DB.prepare("SELECT detail_json FROM audit_log WHERE action='admin.node.roles' ORDER BY id DESC").first<{ detail_json: string }>();
   expect(JSON.parse(audit!.detail_json).roles).toEqual(["evaluator"]);
+  const state = async () => (await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json<any>()).nodes.find((n: any) => n.id === actor.nodeId);
+  expect(JSON.parse((await state()).admin_roles_json)).toEqual(["evaluator"]);
 
   // Lifting the limit restores what the machine asks for.
   await patch({ roles: null });
+  expect((await state()).admin_roles_json).toBeNull();
   expect((await lease(ctx, actor, "actor"))?.payload.kind).toBe("self_play_batch");
 });

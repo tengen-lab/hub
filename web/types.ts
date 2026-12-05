@@ -344,7 +344,8 @@ export interface AdminState {
   gate: { opened_at: string | null; reason: string | null };
   blocked_evaluations: { id: number; title: string; milestone: number; rejection_reason: string }[];
   runs: AdminRun[];
-  nodes: (ClusterNode & { verification_reason: string | null; verification_review: string | null; self_check_failure: string | null })[];
+  /** admin_roles_json：管理员限定的角色（JSON 数组），null 为不限 */
+  nodes: (ClusterNode & { verification_reason: string | null; verification_review: string | null; self_check_failure: string | null; admin_roles_json: string | null })[];
   comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
   disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
     first_node: string; second_node: string }[];

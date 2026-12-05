@@ -247,24 +247,6 @@ export const adminAuditQuery = infiniteQueryOptions({
   getNextPageParam: (last) => (last.entries.length === AUDIT_PAGE ? last.entries.at(-1)!.id : undefined),
 });
 
-/**
- * 管理状态里没有机器的角色限制，只能从最近的操作记录里找每台机器最后一次设置。
- * 早于最近 200 条的设置找不到。
- */
-export const nodeRolesQuery = queryOptions({
-  queryKey: ["admin-audit", "node-roles"],
-  queryFn: async () => {
-    const { entries } = await api<{ entries: AuditEntry[] }>("/api/v1/admin/audit?limit=200");
-    const roles = new Map<string, { roles: string[] | null; at: string }>();
-    for (const e of entries) {
-      if (e.action !== "admin.node.roles" || !e.target_id || roles.has(e.target_id)) continue;
-      const detail = JSON.parse(e.detail_json ?? "{}") as { roles?: string[] | null };
-      roles.set(e.target_id, { roles: detail.roles ?? null, at: e.created_at });
-    }
-    return roles;
-  },
-});
-
 export const ladderTiersQuery = (game: string) =>
   queryOptions({
     queryKey: ["admin-tiers", game],

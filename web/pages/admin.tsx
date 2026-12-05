@@ -5,7 +5,7 @@ import { Link, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { GAME_CATALOG } from "../../src/games";
 import { isAdminKey } from "../../src/domain";
-import { adminAuditQuery, adminQuery, api, ladderTiersQuery, nodeRolesQuery } from "../api";
+import { adminAuditQuery, adminQuery, api, ladderTiersQuery } from "../api";
 import { gameSpec } from "../boards";
 import { FreshKey, KeyTable } from "../components/keys";
 import { RunsTab } from "../components/admin-runs";
@@ -145,15 +145,14 @@ function Users({ list }: { list: AdminUser[] }) {
 const ROLES: WorkerRole[] = ["actor", "evaluator", "learner"];
 const roleText = (roles: string[]) => (roles.length ? roles.map((r) => ROLE[r as WorkerRole] ?? r).join(" · ") : "不派活");
 
-/** 管理状态里没有当前限制，这里显示最近操作记录里的那次设置；改的时候整组重设。 */
-function RoleLimit({ node, last }: { node: AdminNode; last?: { roles: string[] | null; at: string } }) {
+/** 管理员限定的角色：派活时和机器自己申报的取交集；改的时候整组重设。 */
+function RoleLimit({ node }: { node: AdminNode }) {
   const declared = parseJson<string[]>(node.roles_json, []);
+  const limit = node.admin_roles_json === null ? null : parseJson<string[]>(node.admin_roles_json, []);
   const url = `/api/v1/admin/nodes/${encodeURIComponent(node.id)}/roles`;
   return (
     <details className="adm-roles">
-      <summary title={last ? `据操作记录，${new Date(last.at).toLocaleString()} 设置` : "查不到当前限制，可以重新设置"}>
-        {last?.roles ? `只做 ${roleText(last.roles)}` : last ? "不限" : "限定角色…"}
-      </summary>
+      <summary>{limit ? `只做 ${roleText(limit)}` : "不限角色"}</summary>
       <Form
         name={`roles-${node.id}`}
         className="adm-edit"
@@ -167,7 +166,7 @@ function RoleLimit({ node, last }: { node: AdminNode; last?: { roles: string[] |
           <>
             {ROLES.map((r) => (
               <label key={r} className="adm-check">
-                <input type="checkbox" name={r} defaultChecked={(last?.roles ?? declared).includes(r)} />
+                <input type="checkbox" name={r} defaultChecked={(limit ?? declared).includes(r)} />
                 {ROLE[r]}
               </label>
             ))}
@@ -182,7 +181,7 @@ function RoleLimit({ node, last }: { node: AdminNode; last?: { roles: string[] |
   );
 }
 
-function Nodes({ list, comparisons, roles }: { list: AdminNode[]; comparisons: AdminState["comparisons"]; roles?: Map<string, { roles: string[] | null; at: string }> }) {
+function Nodes({ list, comparisons }: { list: AdminNode[]; comparisons: AdminState["comparisons"] }) {
   if (!list.length) return <p className="quiet">还没有节点。</p>;
   return (
     <Table head={["节点", "归属", "硬件", "角色", "状态", "最近心跳", ""]}>
@@ -198,7 +197,7 @@ function Nodes({ list, comparisons, roles }: { list: AdminNode[]; comparisons: A
             <td className="num">{nodeHardware(n)}</td>
             <td>
               <span title="机器自己申报的角色">{roleText(parseJson<string[]>(n.roles_json, []))}</span>
-              {roles && <RoleLimit node={n} last={roles.get(n.id)} />}
+              <RoleLimit node={n} />
             </td>
             <td>
               <Status s={n.status} />
@@ -353,7 +352,6 @@ function Todo() {
 }
 
 function People() {
-  const roles = useQuery(nodeRolesQuery).data;
   return (
     <Loaded q={useAdmin()}>
       {(d) => (
@@ -362,7 +360,7 @@ function People() {
             <Users list={d.users} />
           </Section>
           <Section id="a-nodes" title="机器">
-            <Nodes list={d.nodes} comparisons={d.comparisons} roles={roles ?? new Map()} />
+            <Nodes list={d.nodes} comparisons={d.comparisons} />
           </Section>
         </>
       )}

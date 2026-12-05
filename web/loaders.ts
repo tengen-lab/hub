@@ -14,7 +14,6 @@ import {
   libraryQuery,
   ladderTiersQuery,
   meQuery,
-  nodeRolesQuery,
   overviewQuery,
   PUBLIC_LADDER_GAME,
   queryClient,
@@ -100,7 +99,6 @@ function adminTabData(tab: AdminTab | undefined): unknown {
     const pending = queryClient.infiniteQuery(adminAuditQuery).catch(() => null);
     return cached === undefined && booted ? pending : cached;
   }
-  if (tab === "people") void get(nodeRolesQuery);
   return warm(adminQuery);
 }
 
