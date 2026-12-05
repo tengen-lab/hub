@@ -11,6 +11,8 @@ const ZERO: Record<string, string> = { xiangqi: "elephantfish@d2" };
 const SURE = 1.65;
 /** 新选手先和每名对手各下一组，再补下实力接近的；不到这么多盘还在定级。Hub 也按它决定天元何时换代。 */
 const MIN_GAMES = LADDER_MIN_GAMES;
+/** 一条训练线在榜上列出最近几代定完级的权重，更早的收起来。 */
+export const RECENT_GENERATIONS = 10;
 
 export interface Tally {
   games: number;
@@ -36,6 +38,8 @@ export interface RatedPlayer extends LadderPlayer {
   tiered: boolean;
   /** 在自家各选手之间分得开的短名：外部引擎是算力档，天元是轮次，同一轮有几档搜索时再带上搜索量 */
   tag: string;
+  /** 天元的旧权重没定完级就换了代，不会再下，只留在算分里，页面上不列 */
+  retired: boolean;
 }
 
 /** 一家引擎，或一条训练线。 */
@@ -43,9 +47,11 @@ export interface Family {
   id: string;
   name: string;
   ours: boolean;
-  /** 从强到弱；同一条训练线只列最近一次定完级的轮次，更早的放在 past，更新的放在 entering */
+  /** 从强到弱；同一条训练线只列最近一次定完级的轮次，更早的放在 past，更新的放在 entering。没定完级就换下的旧权重都不在这里。 */
   players: RatedPlayer[];
+  /** 连同 players 在内最近 RECENT_GENERATIONS 代，再早的放在 older，页面上默认收起 */
   past: RatedPlayer[];
+  older: RatedPlayer[];
   entering: RatedPlayer[];
   best: RatedPlayer;
   /** 名次范围，误差分不开时是一段 */
@@ -57,8 +63,8 @@ export interface PublicBoard {
   players: Map<string, RatedPlayer>;
   zero: RatedPlayer;
   games: number;
-  low: number;
-  high: number;
+  /** a 比 b 强出几个标准差 */
+  z(a: RatedPlayer, b: RatedPlayer): number;
 }
 
 export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
@@ -88,17 +94,21 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
   const { scores, contrast, variance } = fit(ids.length, ids.length, obs, 0);
   const weakest = scores.indexOf(Math.min(...scores));
   const zero = index.get(ZERO[data.game] ?? "") ?? weakest;
+  const gamesOf = (p: LadderPlayer) => [...records.get(p.id)!.values()].reduce((s, t) => s + t.games, 0);
+  // Hub 只给每条训练线最新的一代排对局，更早的没定完级就不会再下了。
+  const newest = new Map<string, number>();
+  for (const p of ids) if (p.run_id) newest.set(p.run_id, Math.max(newest.get(p.run_id) ?? -Infinity, p.milestone ?? 0));
+  const retiredOf = (p: LadderPlayer) => p.run_id !== null && gamesOf(p) < MIN_GAMES && (p.milestone ?? 0) < newest.get(p.run_id)!;
   const limits = new Map<string, Set<string>>();
   const round = (p: LadderPlayer) => `${p.engine}:${p.milestone}`;
-  for (const p of ids) limits.set(round(p), (limits.get(round(p)) ?? new Set()).add(p.search_limit));
-  const tieredOf = (p: LadderPlayer) => p.run_id !== null && limits.get(round(p))!.size > 1;
+  for (const p of ids) if (!retiredOf(p)) limits.set(round(p), (limits.get(round(p)) ?? new Set()).add(p.search_limit));
+  const tieredOf = (p: LadderPlayer) => p.run_id !== null && new Set([...(limits.get(round(p)) ?? []), p.search_limit]).size > 1;
   const tagOf = (p: LadderPlayer) =>
     !p.run_id ? limitText(p.search_limit) : tieredOf(p) ? `${versionText(p)} · ${limitText(p.search_limit)}` : versionText(p);
   const players = ids.map((p, i): RatedPlayer => {
-    const own = records.get(p.id)!;
-    const games = [...own.values()].reduce((s, t) => s + t.games, 0);
+    const games = gamesOf(p);
     return {
-      ...p, games, records: own, tiered: tieredOf(p), tag: tagOf(p),
+      ...p, games, records: records.get(p.id)!, tiered: tieredOf(p), tag: tagOf(p), retired: retiredOf(p),
       name: p.run_id ? `天元 ${p.name.replace(/^\S*象棋\s*/, "")}` : p.name,
       elo: (scores[i] - scores[zero]) * ELO,
       pm: halfWidth(contrast, i, ids.length),
@@ -106,9 +116,10 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
       provisional: games < MIN_GAMES,
     };
   });
+  const z = (a: RatedPlayer, b: RatedPlayer) => (a.elo - b.elo) / ELO / Math.sqrt(variance(index.get(a.id)!, index.get(b.id)!));
 
   const groups = new Map<string, RatedPlayer[]>();
-  for (const p of players) groups.set(p.engine, [...(groups.get(p.engine) ?? []), p]);
+  for (const p of players) if (!p.retired) groups.set(p.engine, [...(groups.get(p.engine) ?? []), p]);
   const families = [...groups.values()].map((list): Family => {
     const round = (p: RatedPlayer) => p.milestone ?? 0;
     const rated = list.filter((p) => !p.provisional);
@@ -116,28 +127,55 @@ export function buildPublicBoard(data: PublicLadder): PublicBoard | null {
     // 同一轮里还在定级的档排在后面，不拿来当这一家的代表。
     const current = list.filter((p) => round(p) === newest).sort((a, b) => Number(a.provisional) - Number(b.provisional) || b.elo - a.elo);
     const [best] = current;
+    const past = list.filter((p) => round(p) < newest);
+    const recent = new Set([...new Set(past.map(round))].sort((a, b) => b - a).slice(0, RECENT_GENERATIONS - 1));
     return {
       id: best.engine, name: best.name, ours: best.run_id !== null, players: current,
-      past: list.filter((p) => round(p) < newest), entering: list.filter((p) => round(p) > newest), best, rank: [1, 1],
+      past: past.filter((p) => recent.has(round(p))), older: past.filter((p) => !recent.has(round(p))),
+      entering: list.filter((p) => round(p) > newest), best, rank: [1, 1],
     };
   }).sort((a, b) => b.best.elo - a.best.elo);
-  for (const f of families) {
-    const ahead = (g: Family) => {
-      const gap = (g.best.elo - f.best.elo) / ELO;
-      return gap / Math.sqrt(variance(index.get(g.best.id)!, index.get(f.best.id)!));
-    };
-    const others = families.filter((g) => g !== f).map(ahead);
-    f.rank = [1 + others.filter((z) => z > SURE).length, families.length - others.filter((z) => z < -SURE).length];
-  }
-  const shown = families.flatMap((f) => [...f.players, ...f.past]);
+  const ranks = rankRanges(families.map((f) => f.best), z);
+  families.forEach((f, i) => (f.rank = ranks[i]));
   return {
     families,
     players: new Map(players.map((p) => [p.id, p])),
     zero: players[zero],
     games: pairs.reduce((s, p) => s + p.wins + p.draws + p.losses, 0),
-    low: Math.min(...shown.map((p) => p.elo)),
-    high: Math.max(...shown.map((p) => p.elo)),
+    z,
   };
+}
+
+/** 名次范围：确定排在前面的有几个、确定排在后面的有几个，中间分不开的并列。 */
+export function rankRanges(list: RatedPlayer[], z: PublicBoard["z"]): [number, number][] {
+  return list.map((p) => {
+    const others = list.filter((q) => q !== p).map((q) => z(q, p));
+    return [1 + others.filter((x) => x > SURE).length, list.length - others.filter((x) => x < -SURE).length];
+  });
+}
+
+/** 一家里的各代，新的在前：先是正在定级的，再是最近定完级的几代；older 是收起来的更早几代，按轮次分组时有几代。 */
+export function generations(f: Family): { recent: RatedPlayer[]; older: RatedPlayer[]; olderCount: number } {
+  const newer = (a: RatedPlayer, b: RatedPlayer) => (b.milestone ?? 0) - (a.milestone ?? 0) || b.elo - a.elo;
+  return {
+    recent: [...f.entering.toSorted(newer), ...f.players, ...f.past.toSorted(newer)],
+    older: f.older.toSorted(newer),
+    olderCount: new Set(f.older.map((p) => p.milestone)).size,
+  };
+}
+
+/** 平铺：每档算力、每代权重各占一行，按自己的分数排。withOlder 不含的训练线只列最近几代。 */
+export interface FlatRow {
+  p: RatedPlayer;
+  family: Family;
+  rank: [number, number];
+}
+export function flatRows(board: PublicBoard, withOlder: ReadonlySet<string> = new Set()): FlatRow[] {
+  const rows = board.families.flatMap((family) =>
+    [...family.entering, ...family.players, ...family.past, ...(withOlder.has(family.id) ? family.older : [])].map((p) => ({ p, family })))
+    .sort((a, b) => b.p.elo - a.p.elo);
+  const ranks = rankRanges(rows.map((r) => r.p), board.z);
+  return rows.map((r, i) => ({ ...r, rank: ranks[i] }));
 }
 
 export const rankText = ([from, to]: [number, number]) => (from === to ? String(from) : `${from}–${to}`);
@@ -160,6 +198,7 @@ export function thinkTime(ms: number): [string, string] {
   return [ms >= 10 ? String(Math.round(ms)) : ms.toFixed(1), "毫秒"];
 }
 
+export const threadsText = (n: number) => (n === 1 ? "单线程" : `${n} 线程`);
 export const versionText = (p: LadderPlayer) => (p.milestone === null ? p.version : `第${p.milestone}轮`);
 /** 按分差预期的得分率。 */
 export const expected = (gap: number) => 1 / (1 + 10 ** (-gap / 400));

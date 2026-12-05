@@ -2,7 +2,7 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useMemo, useState } from "react";
-import { ladderQuery } from "../api";
+import { ladderQuery, PUBLIC_LADDER_GAME } from "../api";
 import { gameSpec } from "../boards";
 import { Climb, type ClimbAxis } from "../components/climb";
 import { Standings } from "../components/standings";
@@ -198,11 +198,8 @@ function Internal({ want, pick }: { want: string | undefined; pick(key: string):
   );
 }
 
-/** 有公开天梯的棋种。新棋种的对局机开始上传后加在这里。 */
-const PUBLIC_GAME = "xiangqi";
-
 function Public() {
-  const { data, error } = useQuery({ ...ladderQuery(PUBLIC_GAME), refetchInterval: usePoll() });
+  const { data, error } = useQuery({ ...ladderQuery(PUBLIC_LADDER_GAME), refetchInterval: usePoll() });
   if (data) return <Standings data={data} filters={null} />;
   if (data === null) return (
     <div className="empty">

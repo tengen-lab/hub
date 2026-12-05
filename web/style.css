@@ -2866,6 +2866,36 @@ input[type="radio"] {
   text-align: right;
   color: var(--ink-3);
 }
+.sd-tiers .sd-older button {
+  display: block;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.sd-tiers .sd-older button::before,
+.sd-older-all::before {
+  content: "▸ ";
+}
+.sd-tiers .sd-older button[aria-expanded="true"]::before,
+.sd-older-all[aria-expanded="true"]::before {
+  content: "▾ ";
+}
+.sd-older-all {
+  display: block;
+  width: 100%;
+  padding: 10px 6px;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  text-align: left;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  cursor: pointer;
+}
+.sd-older-all:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
 .sd-about {
   margin-top: 14px;
   font-size: 13px;
@@ -3425,18 +3455,6 @@ input[type="radio"] {
   width: 1px;
   height: 1px;
   overflow: hidden;
-}
-.terms {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 18px clamp(28px, 4vw, 64px);
-}
-.terms dt {
-  font: 700 16px/1.6 var(--serif);
-}
-.terms dd {
-  color: var(--ink-2);
-  font-size: 14.5px;
 }
 
 .pair[open] {

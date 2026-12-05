@@ -87,6 +87,9 @@ export const overviewQuery = queryOptions({
   queryFn: () => api<Overview>("/api/v1/dashboard/overview"),
 });
 
+/** 有公开天梯的棋种。新棋种的对局机开始上传后加在这里。 */
+export const PUBLIC_LADDER_GAME = "xiangqi";
+
 /** null 表示这个棋种还没有公开天梯。 */
 export const ladderQuery = (game: string) =>
   queryOptions({

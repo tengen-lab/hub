@@ -1,5 +1,8 @@
 // 说明：数字是什么意思、怎么算的。其他页面只放数字，解释都在这里。
+import { useQuery } from "@tanstack/react-query";
+import { ladderQuery, PUBLIC_LADDER_GAME } from "../api";
 import { useTitle } from "../hooks";
+import { RECENT_GENERATIONS, threadsText } from "../public-ladder";
 import { MAX_TWO_SIGMA, MIN_GAMES } from "../strength";
 
 const TERMS: [string, string][] = [
@@ -44,6 +47,31 @@ const TERMS: [string, string][] = [
   ["PFLOPs", "累计计算量的单位，1 PFLOP 等于一千万亿次浮点运算。"],
 ];
 
+/** 公开天梯的比赛条件；机器和开局数取自正在对局的设置，没取到时只写规则。 */
+function Conditions() {
+  const { data } = useQuery({ ...ladderQuery(PUBLIC_LADDER_GAME), staleTime: 60_000 });
+  const c = data?.conditions;
+  const rows: [string, string][] = [
+    ["开局", `${c ? `${c.openings} 个` : "一组"}均势局面，红黑各一盘。`],
+    [
+      "算力",
+      `固定计算量，不限时间。${c ? `引擎${threadsText(c.threads)}，哈希 ${c.hash_mb} MB，${c.cpu}。${c.gpu ? `天元用 ${c.gpu}。` : ""}` : ""}`,
+    ],
+    ["裁判", "同一套规则判定长将、长捉和自然限着。认输和违规着法判负。"],
+    ["配对", "先两两各下一组，再优先安排最能缩小误差的。"],
+  ];
+  return (
+    <dl>
+      {rows.map(([k, v]) => (
+        <div key={k}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function Guide() {
   useTitle("说明");
   return (
@@ -59,8 +87,13 @@ export function Guide() {
         每张榜都把全部战绩放在一起，求出最能解释胜负的一组分数。差 100 分约等于 64% 的胜率，差 400 分约等于 91%。公开榜固定一名 0 分选手，历代权重以最早的一个为 0 分。
       </p>
       <p>
-        同一个引擎算得越多越强，所以按每步计算量分成几档参赛，按最强一档排名。误差还分不开的几家并列，名次写成“2–4”这样的范围。
+        同一个引擎算得越多越强，所以按每步计算量分成几档参赛。“合并”时一家一行，按最强一档排名；“平铺”时每档各占一行，按自己的分数排。误差还分不开的并列，名次写成“2–4”这样的范围。
       </p>
+      <p>
+        天元每隔一段换上新一代权重参赛。旧的一代没定完级就换下的，不再对局，榜上不列，但下过的棋照样算进分数。每条训练线列出最近 {RECENT_GENERATIONS} 代，更早的收起来，点开才看得到。
+      </p>
+      <h2 id="terms">比赛条件</h2>
+      <Conditions />
       <h2>名词</h2>
       <dl>
         {TERMS.map(([k, v]) => (

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { gameRecord } from "./game-record";
-import { buildPublicBoard, limitText, outsidePoints, rankText, thinkTime } from "./public-ladder";
+import { buildPublicBoard, flatRows, generations, limitText, outsidePoints, rankText, RECENT_GENERATIONS, thinkTime } from "./public-ladder";
 import type { LadderPlayer, PublicLadder } from "./types";
 
 const player = (id: string, over: Partial<LadderPlayer> = {}): LadderPlayer => ({
@@ -73,7 +73,7 @@ describe("public ladder", () => {
 
   it("handles a pool where everyone drew", () => {
     const board = buildPublicBoard(ladder([[player("a@n1"), 0], [player("b@n1"), 0]], 2))!;
-    expect(board.high - board.low).toBeLessThan(1e-6);
+    expect(Math.abs(board.families[0].best.elo - board.families[1].best.elo)).toBeLessThan(1e-6);
     expect(board.families.map((f) => rankText(f.rank))).toEqual(["1–2", "1–2"]);
   });
 
@@ -100,6 +100,51 @@ describe("public ladder", () => {
     }
     expect(board.players.get("net32")!.records.has("net16")).toBe(false);
     expect(board.games).toBe(fair.games);
+  });
+
+  it("hides old generations that were replaced before they were rated but keeps them in the fit", () => {
+    const tier = (m: number, limit: string) => player(`net${m}@${limit}`, { engine: "run_a", name: "A", run_id: "run_a", milestone: m, search_limit: limit });
+    const engines: [LadderPlayer, number][] = [[player("a@n1"), 0], [player("b@n1"), 300], [player("c@n1"), 600]];
+    const nets: [LadderPlayer, number][] = [[tier(16, "evals 64"), 100], [tier(16, "evals 800"), 250], [tier(32, "evals 64"), 150], [tier(48, "evals 64"), 200], [tier(48, "evals 800"), 350]];
+    const data = ladder([...engines, ...nets], 200);
+    // 第16轮的 800 档、第32轮都只下了几盘就换代；第48轮是最新的一代，也还在定级。
+    const short = new Set(["net16@evals 800", "net32@evals 64", "net48@evals 64", "net48@evals 800"]);
+    const pairs = data.pairs.map((x) => (short.has(x.first) || short.has(x.second) ? { ...x, wins: x.wins / 20, losses: x.losses / 20 } : x));
+    const board = buildPublicBoard({ ...data, pairs })!;
+    const us = board.families.find((f) => f.ours)!;
+    expect(["net16@evals 800", "net32@evals 64"].map((id) => board.players.get(id)!.retired)).toEqual([true, true]);
+    expect([us.best.id, us.players.map((x) => x.id), us.past, us.entering.map((x) => x.id).sort()]).toEqual(["net16@evals 64", ["net16@evals 64"], [], ["net48@evals 64", "net48@evals 800"]]);
+    expect(board.players.get("net16@evals 64")!.tag).toBe("第16轮");
+    expect(flatRows(board).map((r) => r.p.id).filter((id) => id.startsWith("net")).sort()).toEqual(["net16@evals 64", "net48@evals 64", "net48@evals 800"]);
+    // 换下的旧权重仍在算分里：其他选手的战绩里有它，外部引擎的盘数也算上它。
+    expect(board.players.get("a@n1")!.records.has("net32@evals 64")).toBe(true);
+    const without = buildPublicBoard({ ...data, players: data.players.filter((x) => x.id !== "net32@evals 64"), pairs: pairs.filter((x) => x.first !== "net32@evals 64" && x.second !== "net32@evals 64") })!;
+    expect(board.players.get("a@n1")!.games).toBeGreaterThan(without.players.get("a@n1")!.games);
+  });
+
+  it("lists the most recent generations of a run and keeps the older ones apart", () => {
+    const count = RECENT_GENERATIONS + 3;
+    const engines: [LadderPlayer, number][] = [[player("a@n1"), 0], [player("b@n1"), 300], [player("c@n1"), 600]];
+    const nets = Array.from({ length: count }, (_, i): [LadderPlayer, number] => [net(16 * (i + 1)), 50 + 20 * i]);
+    const deep = player(`net${16 * count}@e800`, { engine: "run_a", name: "A", run_id: "run_a", milestone: 16 * count, search_limit: "evals 800" });
+    const board = buildPublicBoard(ladder([...engines, ...nets, [deep, 500]], 400))!;
+    const us = board.families.find((f) => f.ours)!;
+    const rounds = (list: { milestone: number | null }[]) => [...new Set(list.map((x) => x.milestone))];
+    expect(rounds(us.players)).toEqual([16 * count]);
+    expect(rounds(us.past).length).toBe(RECENT_GENERATIONS - 1);
+    expect(rounds(us.older).sort((a, b) => a! - b!)).toEqual([16, 32, 48]);
+    const { recent, older, olderCount } = generations(us);
+    expect([rounds(recent).length, olderCount, older.map((x) => x.milestone)]).toEqual([RECENT_GENERATIONS, 3, [48, 32, 16]]);
+    expect(recent.map((x) => x.milestone)).toEqual([...recent.map((x) => x.milestone)].sort((a, b) => b! - a!));
+    // 平铺：每档一行，按自己的分数排；更早的几代展开后才排进来。
+    const flat = flatRows(board);
+    expect(flat.length).toBe(3 + 1 + RECENT_GENERATIONS);
+    expect(flat.map((r) => r.p.elo)).toEqual(flat.map((r) => r.p.elo).toSorted((a, b) => b - a));
+    expect(flat.every((r, i) => r.rank[0] <= i + 1 && i + 1 <= r.rank[1] && r.rank[1] <= flat.length)).toBe(true);
+    expect([rankText(flat[0].rank), flat[0].p.id]).toEqual(["1", "c@n1"]);
+    const all = flatRows(board, new Set(["run_a"]));
+    expect(all.length).toBe(flat.length + 3);
+    expect(all.at(-1)!.rank).toEqual([all.length, all.length]);
   });
 
   it("puts the rated generations of a run on the internal scale, aligned at the earliest one", () => {

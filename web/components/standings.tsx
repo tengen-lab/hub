@@ -1,17 +1,18 @@
-// 公开天梯：一家一行，同一把分数尺子；点开看各档算力和对每个对手的战绩。
+// 公开天梯：一家一行（或每档算力一行），同一把分数尺子；点开看各档算力和对每个对手的战绩。
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ladderGamesQuery } from "../api";
 import { sideName } from "../boards";
-import { int, pct } from "../format";
+import { int, parseJson, pct } from "../format";
 import { endingText } from "../game-record";
 import {
-  buildPublicBoard, expected, type Family, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, sum, type Tally, tallyText, thinkTime, versionText,
+  buildPublicBoard, expected, type Family, flatRows, generations, limitParts, limitText, type PublicBoard, rankText, type RatedPlayer, scoreOf, sum, type Tally,
+  tallyText, thinkTime, threadsText, versionText,
 } from "../public-ladder";
 import { replay } from "../store";
 import type { PublicLadder } from "../types";
-import { Ago, Measure, Section } from "../ui";
+import { Ago, Measure, Section, Seg } from "../ui";
 import { niceTicks } from "./chart";
 import { CrossTable, type Versus, VersusList } from "./versus";
 
@@ -36,18 +37,24 @@ const Split = ({ t }: { t: Tally }) => (
 
 // ---------------------------------------------------------------- 一句话结论
 
-function Standing({ board }: { board: PublicBoard }) {
-  const { families } = board;
-  const at = families.findIndex((f) => f.ours);
+/** 结论里的一行：合并时是一家，平铺时是一档。 */
+interface Line {
+  p: RatedPlayer;
+  ours: boolean;
+  rank: [number, number];
+}
+
+function Standing({ lines, us, unit }: { lines: Line[]; us: RatedPlayer | undefined; unit: string }) {
+  const at = lines.findIndex((l) => l.p === us);
   if (at < 0) return null;
-  const us = families[at];
-  const rivals = { above: families.slice(0, at).findLast((f) => !f.ours), below: families.slice(at + 1).find((f) => !f.ours) };
-  const gap = (other: Family | undefined, title: string) => {
+  const me = lines[at];
+  const rivals = { above: lines.slice(0, at).findLast((l) => !l.ours), below: lines.slice(at + 1).find((l) => !l.ours) };
+  const gap = (other: Line | undefined, title: string) => {
     if (!other) return null;
-    const diff = Math.round(other.best.elo - us.best.elo);
+    const diff = Math.round(other.p.elo - me.p.elo);
     return (
       <div>
-        <dt><span className="sr">{title}</span><b>{other.name}</b></dt>
+        <dt><span className="sr">{title}</span><b>{other.p.name}</b>{unit === "个" && <> <Limit p={other.p} /></>}</dt>
         <dd>
           {diff ? <Measure value={<strong className="num">{diff > 0 ? "−" : "+"}{int(Math.abs(diff))}</strong>} unit="分" /> : <strong>持平</strong>}
         </dd>
@@ -58,8 +65,8 @@ function Standing({ board }: { board: PublicBoard }) {
     <div className="standing">
       <p className="standing-rank">
         <i className="lad-dot" aria-hidden="true" />
-        天元排第<b className="num">{rankText(us.rank)}</b>
-        <small>共 {families.length} 家</small>
+        天元排第<b className="num">{rankText(me.rank)}</b>
+        <small>共 {lines.length} {unit}</small>
       </p>
       <dl>
         {gap(rivals.above, "前面是")}
@@ -73,6 +80,7 @@ function Standing({ board }: { board: PublicBoard }) {
 
 function Track({ f, x }: { f: Family; x(elo: number): string }) {
   const [best] = f.players;
+  // 训练线的旧代只画最近几代，和点开后的列表一致
   const elos = f.players.map((p) => p.elo);
   return (
     <span className="track" aria-hidden="true">
@@ -83,6 +91,16 @@ function Track({ f, x }: { f: Family; x(elo: number): string }) {
         <i key={p.id} className={p === best ? "track-stone best" : "track-stone"} style={{ left: x(p.elo) }}
           title={`${limitText(p.search_limit)} · ${signed(p.elo)} 分`} />
       ))}
+    </span>
+  );
+}
+
+/** 平铺时一行只有一颗子。 */
+function Stone({ p, x }: { p: RatedPlayer; x(elo: number): string }) {
+  return (
+    <span className="track" aria-hidden="true">
+      <i className="track-err" style={{ left: x(p.elo - p.pm), right: `calc(100% - ${x(p.elo + p.pm)})` }} />
+      <i className="track-stone best" style={{ left: x(p.elo) }} title={`${p.tag} · ${signed(p.elo)} 分`} />
     </span>
   );
 }
@@ -99,12 +117,14 @@ function Swept({ title, rows }: { title: string; rows: Versus[] }) {
   );
 }
 
-function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(a: string, b: string): void }) {
-  const newer = (a: RatedPlayer, b: RatedPlayer) => b.milestone! - a.milestone!;
-  const list = [...f.entering.toSorted(newer), ...f.players, ...f.past.toSorted(newer)];
-  const [picked, setPicked] = useState(f.best.id);
+function Detail({ f, board, start, onGames }: { f: Family; board: PublicBoard; start?: string; onGames(a: string, b: string): void }) {
+  const { recent, older, olderCount } = generations(f);
+  const [picked, setPicked] = useState(start ?? f.best.id);
+  const [early, setEarly] = useState(() => older.some((p) => p.id === start));
+  const list = early ? [...recent, ...older] : recent;
   const player = list.find((p) => p.id === picked) ?? f.best;
-  const rivals = [...player.records].map(([id, t]) => ({ p: board.players.get(id)!, t })).filter(({ p }) => p.engine !== f.id)
+  // 没定完级就换下的天元旧权重不列；上面的盘数仍是全部对局
+  const rivals = [...player.records].map(([id, t]) => ({ p: board.players.get(id)!, t })).filter(({ p }) => p.engine !== f.id && !p.retired)
     .sort((a, b) => b.p.elo - a.p.elo)
     .map(({ p, t }): Versus => ({
       id: p.id, t, expected: expected(player.elo - p.elo), onPick: () => onGames(player.id, p.id),
@@ -127,6 +147,13 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
               </button>
             </li>
           ))}
+          {olderCount > 0 && (
+            <li className="sd-older">
+              <button type="button" aria-expanded={early} onClick={() => setEarly(!early)}>
+                {early ? "收起更早的" : "更早的"} {olderCount} 代
+              </button>
+            </li>
+          )}
         </ul>
         <p className="sd-about">
           {(f.ours ? [limitText(f.best.search_limit)] : [author, method, license]).filter(Boolean).join(" · ")}
@@ -144,61 +171,102 @@ function Detail({ f, board, onGames }: { f: Family; board: PublicBoard; onGames(
   );
 }
 
-function Ranking({ board, onGames }: { board: PublicBoard; onGames(a: string, b: string): void }) {
-  const [open, setOpen] = useState<string | null>(null);
-  const [focus, setFocus] = useState<string | null>(null);
-  // 全都打平时分数相同，留出宽度让棋子落在中间。
-  const pad = Math.max((board.high - board.low) * 0.05, 50);
+export type Layout = "merged" | "flat";
+
+/** 分数尺子：盖住这一屏画出来的所有子；全都打平时分数相同，留出宽度让棋子落在中间。 */
+function scale(elos: number[]) {
+  const low = Math.min(...elos), high = Math.max(...elos);
+  const pad = Math.max((high - low) * 0.05, 50);
   const x = (elo: number) => {
-    const at = (elo - board.low + pad) / (board.high - board.low + 2 * pad);
+    const at = (elo - low + pad) / (high - low + 2 * pad);
     return `${(100 * Math.max(0, Math.min(1, at))).toFixed(2)}%`;
   };
-  const ticks = niceTicks(board.low, board.high, 5);
-  const focused = board.families.find((f) => f.id === focus);
+  return { x, ticks: niceTicks(low, high, 5) };
+}
+
+/** 排名里的一行：合并时是一家，平铺时是一档算力或一代权重。 */
+interface Entry {
+  key: string;
+  family: Family;
+  p: RatedPlayer;
+  rank: [number, number];
+}
+
+function Ranking({ board, entries, flat, older, onOlder, onGames }: {
+  board: PublicBoard;
+  entries: Entry[];
+  flat: boolean;
+  /** 平铺时有更早几代收着的训练线，以及哪些已经展开 */
+  older: Family[];
+  onOlder(id: string): void;
+  onGames(a: string, b: string): void;
+}) {
+  const [open, setOpen] = useState<string | null>(null);
+  const [focus, setFocus] = useState<string | null>(null);
+  const drawn = flat ? entries.map((e) => e.p) : entries.flatMap((e) => [...e.family.players, ...e.family.past]);
+  const { x, ticks } = scale(drawn.map((p) => p.elo));
+  const focused = entries.find((e) => e.key === focus);
   return (
-    <div className="sd">
-      <div className="sd-head" aria-hidden="true">
-        <span>名次</span>
-        <span />
-        <span>棋手</span>
-        <span className="sd-axis">
-          {ticks.map((t) => <span key={t} className="num" style={{ left: x(t) }}>{signed(t)}</span>)}
-        </span>
-        <span className="r">分数</span>
-        <span className="r">每步用时</span>
+    <>
+      <div className="sd">
+        <div className="sd-head" aria-hidden="true">
+          <span>名次</span>
+          <span />
+          <span>棋手</span>
+          <span className="sd-axis">
+            {ticks.map((t) => <span key={t} className="num" style={{ left: x(t) }}>{signed(t)}</span>)}
+          </span>
+          <span className="r">分数</span>
+          <span className="r">每步用时</span>
+        </div>
+        <div className="sd-grid" aria-hidden="true">
+          <span>
+            {ticks.map((t) => <i key={t} style={{ left: x(t) }} />)}
+            {focused && <i className="on" style={{ left: x(focused.p.elo) }} />}
+          </span>
+        </div>
+        <ol>
+          {entries.map(({ key, family: f, p, rank }) => {
+            const id = `sd-${key}`;
+            return (
+              <li key={key} className={f.ours ? "ours" : undefined}>
+                <button type="button" className="sd-row" aria-expanded={open === key} aria-controls={id}
+                  onPointerEnter={() => setFocus(key)} onPointerLeave={() => setFocus(null)}
+                  onClick={() => setOpen(open === key ? null : key)}>
+                  <span className="sd-rank num">{rankText(rank)}</span>
+                  <i className="lad-dot" aria-hidden="true" />
+                  {flat ? (
+                    <span className="sd-name">
+                      <b>{p.name}</b>
+                      <small>{f.ours && <>{versionText(p)} · </>}<Limit p={p} />{p.provisional && " · 定级中"}</small>
+                    </span>
+                  ) : (
+                    <span className="sd-name">
+                      <b>{f.name}</b>
+                      <small>{versionText(p)} · <Limit p={p} />{p.provisional && " · 定级中"}</small>
+                      {!p.provisional && f.entering.length > 0 && <small>{versionText(f.entering.reduce((a, b) => (b.milestone! > a.milestone! ? b : a)))}正在定级</small>}
+                    </span>
+                  )}
+                  {flat ? <Stone p={p} x={x} /> : <Track f={f} x={x} />}
+                  <span className="sd-elo num"><b>{signed(p.elo)}</b><small>± {Math.round(p.pm)}</small></span>
+                  <span className="sd-time num"><Think p={p} /></span>
+                </button>
+                {open === key && <div id={id}><Detail key={p.id} f={f} board={board} start={p.id} onGames={onGames} /></div>}
+              </li>
+            );
+          })}
+        </ol>
       </div>
-      <div className="sd-grid" aria-hidden="true">
-        <span>
-          {ticks.map((t) => <i key={t} style={{ left: x(t) }} />)}
-          {focused && <i className="on" style={{ left: x(focused.best.elo) }} />}
-        </span>
-      </div>
-      <ol>
-        {board.families.map((f) => {
-          const { best } = f;
-          const id = `sd-${f.id}`;
-          return (
-            <li key={f.id} className={f.ours ? "ours" : undefined}>
-              <button type="button" className="sd-row" aria-expanded={open === f.id} aria-controls={id}
-                onPointerEnter={() => setFocus(f.id)} onPointerLeave={() => setFocus(null)}
-                onClick={() => setOpen(open === f.id ? null : f.id)}>
-                <span className="sd-rank num">{rankText(f.rank)}</span>
-                <i className="lad-dot" aria-hidden="true" />
-                <span className="sd-name">
-                  <b>{f.name}</b>
-                  <small>{versionText(best)} · <Limit p={best} />{best.provisional && " · 定级中"}</small>
-                  {!best.provisional && f.entering.length > 0 && <small>{versionText(f.entering.reduce((a, b) => (b.milestone! > a.milestone! ? b : a)))}正在定级</small>}
-                </span>
-                <Track f={f} x={x} />
-                <span className="sd-elo num"><b>{signed(best.elo)}</b><small>± {Math.round(best.pm)}</small></span>
-                <span className="sd-time num"><Think p={best} /></span>
-              </button>
-              {open === f.id && <div id={id}><Detail f={f} board={board} onGames={onGames} /></div>}
-            </li>
-          );
-        })}
-      </ol>
-    </div>
+      {older.map((f) => {
+        const { olderCount } = generations(f);
+        const shown = entries.some((e) => e.p === f.older[0]);
+        return (
+          <button key={f.id} type="button" className="sd-older-all" aria-expanded={shown} onClick={() => onOlder(f.id)}>
+            {shown ? "收起" : "列出"}{f.name} 更早的 {olderCount} 代
+          </button>
+        );
+      })}
+    </>
   );
 }
 
@@ -249,20 +317,40 @@ function Games({ game, a, b, onClose }: { game: string; a: RatedPlayer; b: Rated
 
 // ---------------------------------------------------------------- 页面
 
+const SAVED = "tengen-ladder-layout";
+
 export function Standings({ data, filters }: { data: PublicLadder; filters: ReactNode }) {
   const board = useMemo(() => buildPublicBoard(data), [data]);
   const [pair, setPair] = useState<[string, string] | null>(null);
+  const [layout, setLayout] = useState<Layout>(() => (parseJson<Layout>(localStorage.getItem(SAVED), "merged") === "flat" ? "flat" : "merged"));
+  const [withOlder, setWithOlder] = useState<ReadonlySet<string>>(new Set());
+  const flat = layout === "flat";
+  const entries = useMemo((): Entry[] => {
+    if (!board) return [];
+    return flat
+      ? flatRows(board, withOlder).map((r) => ({ key: r.p.id, family: r.family, p: r.p, rank: r.rank }))
+      : board.families.map((f) => ({ key: f.id, family: f, p: f.best, rank: f.rank }));
+  }, [board, flat, withOlder]);
+  const pick = (
+    <Seg<Layout> label="各档算力" value={layout} options={[["merged", "合并"], ["flat", "平铺"]]}
+      onChange={(v) => { localStorage.setItem(SAVED, JSON.stringify(v)); setLayout(v); }} />
+  );
   if (!board) return <><div className="controls games-filter">{filters}</div><p className="quiet">对局刚开始，还排不出名次。</p></>;
   const onGames = (a: string, b: string) => setPair([a, b]);
   const [a, b] = pair?.map((id) => board.players.get(id)) ?? [];
   const c = data.conditions;
+  const us = board.families.find((f) => f.ours)?.best;
   return (
     <>
-      <div className="controls games-filter">{filters}</div>
-      <Standing board={board} />
-      <Ranking board={board} onGames={onGames} />
+      <div className="controls games-filter">{filters}{pick}</div>
+      <Standing lines={entries.map((e) => ({ p: e.p, ours: e.family.ours, rank: e.rank }))} us={us} unit={flat ? "个" : "家"} />
+      <Ranking board={board} entries={entries} flat={flat} older={flat ? board.families.filter((f) => f.older.length > 0) : []}
+        onOlder={(id) => setWithOlder((old) => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })}
+        onGames={onGames} />
       <p className="lad-base">
-        <Measure value="0" unit="分" /> = {board.zero.name} <Limit p={board.zero} /> · 共<Measure value={board.games} unit="盘" /> · <Ago t={data.updated_at} />更新 · <Link to="/guide">怎么算的</Link>
+        <Measure value="0" unit="分" /> = {board.zero.name} <Limit p={board.zero} /> · 共<Measure value={board.games} unit="盘" /> · <Ago t={data.updated_at} />更新 · <Link to="/guide" hash="terms">怎么算的</Link>
+        <br />
+        {c.openings} 个开局 · 固定计算量 · 引擎{threadsText(c.threads)}，哈希 {c.hash_mb} MB · {c.cpu}{c.gpu && <> · 天元用 {c.gpu}</>}
       </p>
       <Section id="cross" title="对阵">
         <CrossTable
@@ -270,14 +358,6 @@ export function Standings({ data, filters }: { data: PublicLadder; filters: Reac
           tally={(a, b) => board.players.get(a.id)!.records.get(b.id)}
           onPick={(a, b) => onGames(a.id, b.id)}
         />
-      </Section>
-      <Section id="terms" title="比赛条件">
-        <dl className="terms">
-          <div><dt>开局</dt><dd>{c.openings} 个均势局面，红黑各一盘</dd></div>
-          <div><dt>算力</dt><dd>固定计算量，不限时间<br />引擎单线程，哈希 {c.hash_mb} MB，{c.cpu}{c.gpu && <><br />天元 {c.gpu}</>}</dd></div>
-          <div><dt>裁判</dt><dd>同一套规则判定长将、长捉和自然限着<br />认输和违规着法判负</dd></div>
-          <div><dt>配对</dt><dd>先两两各下一组，再优先安排最能缩小误差的</dd></div>
-        </dl>
       </Section>
       {a && b && <Games key={a.id + b.id} game={data.game} a={a} b={b} onClose={() => setPair(null)} />}
     </>
