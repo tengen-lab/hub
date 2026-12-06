@@ -93,6 +93,76 @@ describe("verification_mode setting", () => {
     expect(await lease(ctx, auditor, "evaluator")).toBeNull();
   });
 
+  it("handles mode switches mid-flight for learn_round, verify_shards and verify_eval without stranding locks", async () => {
+    const s = await setup({ milestone_interval: 1 });
+    const { ctx, admin, run } = s;
+    const learner = await s.node("learner", ["learner"], ["katago"], undefined, true, true, V14);
+    const adminActor = await s.node("admin-actor", ["actor"], [], undefined, undefined, undefined, V14);
+    const auditor = await s.node("auditor", ["evaluator"], ["katago"], undefined, true, true, AUDITOR);
+
+    await learnRound(ctx, learner);
+    // 1. Admin evaluation completes in 'all' mode -> awaiting_verification; switch to 'off' with spot_check_prob=1 before verify_eval completes -> no attempt=2 spawned.
+    const ev1 = (await lease(ctx, auditor, "evaluator"))!;
+    await upload(ctx, auditor, ev1.lease_id, "report", JSON.stringify(go9EvalReport(1)));
+    expect((await complete(ctx, auditor, ev1.lease_id, { kind: "eval_done", milestone: 1, wall_sec: 2 })).status).toBe(200);
+    const ver1 = (await lease(ctx, learner, "learner"))!;
+    expect(ver1.payload.kind).toBe("verify_eval");
+
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { verification_mode: "off" },
+    });
+    // Concurrent single-field PATCH must NOT clobber verification_mode back to 'all'.
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { spot_check_prob: 1 },
+    });
+    expect(await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json()).toMatchObject({
+      settings: { verification_mode: "off", spot_check_prob: 1 },
+    });
+    expect((await complete(ctx, learner, ver1.lease_id, {
+      kind: "verify_eval_done", outcome: "accepted", reason_code: null, log_e: null, milestone: 1, reason: null, wall_sec: 1,
+    })).status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM eval_results WHERE run_id = ? AND milestone = 1").bind(run.id).first("n")).toBe(1);
+
+    // 2. Lease learn_round in 'all' mode (offered carries audit='deferred'), switch to 'off' mid-round -> settles as 'passed' with no stranded pending_audit.
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { verification_mode: "all" } });
+    await playShard(ctx, adminActor);
+    const learn2 = (await lease(ctx, learner, "learner"))!;
+    expect(learn2.payload.shards[0].audit).toBe("deferred");
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { verification_mode: "off" } });
+    await prepareRound(ctx, learner, learn2);
+    expect((await complete(ctx, learner, learn2.lease_id, learnReport(learn2))).status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT audit_status FROM selfplay_shards WHERE id = ?").bind(learn2.payload.shards[0].shard_id).first("audit_status"))
+      .toBe("passed");
+
+    // 3. In-flight verify_shards lease is preserved when switching mode, so quarantine & evidence stay consistent.
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { verification_mode: "all" } });
+    await playShard(ctx, adminActor);
+    const learn3 = (await lease(ctx, learner, "learner"))!;
+    await prepareRound(ctx, learner, learn3);
+    expect((await complete(ctx, learner, learn3.lease_id, learnReport(learn3))).status).toBe(200);
+    // Clear milestone evals so auditor leases verify_shards directly.
+    await ctx.env.DB.prepare("UPDATE eval_results SET status = 'completed' WHERE run_id = ?").bind(run.id).run();
+    const auditLease = (await lease(ctx, auditor, "evaluator"))!;
+    expect(auditLease.payload.kind).toBe("verify_shards");
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { verification_mode: "external" } });
+    const [sh3] = learn3.payload.shards;
+    expect(await ctx.env.DB.prepare("SELECT audit_status FROM selfplay_shards WHERE id = ?").bind(sh3.shard_id).first("audit_status")).toBe("pending");
+    const doneAudit = await complete(ctx, auditor, auditLease.lease_id, {
+      kind: "verify_shards_done",
+      epoch: 0,
+      wall_sec: 1,
+      shard_verdicts: [verdict(sh3.shard_id, { outcome: "rejected", reason_code: "violation", reason: "illegal move", log_e: null })],
+    });
+    expect(doneAudit.status).toBe(200);
+    expect(await doneAudit.json()).toMatchObject({ quarantined_shards: [sh3.shard_id] });
+    expect(await ctx.env.DB.prepare("SELECT status, audit_status FROM selfplay_shards WHERE id = ?").bind(sh3.shard_id).first())
+      .toEqual({ status: "quarantined", audit_status: "rejected" });
+  });
+
   it("exempts admin shards and evaluations in 'external' mode while still verifying external contributors", async () => {
     const s = await setup({ milestone_interval: 1, max_model_lag_rounds: 8 });
     const { ctx, admin, run } = s;

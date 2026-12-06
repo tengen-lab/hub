@@ -67,8 +67,7 @@ export async function updateServiceSettings(
   },
 ): Promise<void> {
   const cur = await getServiceSettings(db);
-  const nextMode = patch.registration_mode ?? cur.registration_mode;
-  const nextVerificationMode = patch.verification_mode ?? cur.verification_mode;
+  const nowIso = new Date().toISOString();
   const nextProb =
     patch.spot_check_prob !== undefined
       ? Math.min(1, Math.max(0, Number(patch.spot_check_prob)))
@@ -77,31 +76,42 @@ export async function updateServiceSettings(
     db
       .prepare(
         `UPDATE service_settings
-         SET registration_mode = ?, verification_mode = ?, spot_check_prob = ?, min_client_version = COALESCE(?, min_client_version), gpu_hour_rate = ?,
-             gpu_rates_json = ?, cost_currency = ?, cost_basis = ?, updated_at = ?
+         SET registration_mode = COALESCE(?, registration_mode),
+             verification_mode = COALESCE(?, verification_mode),
+             spot_check_prob = COALESCE(?, spot_check_prob),
+             min_client_version = COALESCE(?, min_client_version),
+             gpu_hour_rate = ?,
+             gpu_rates_json = ?, cost_currency = COALESCE(?, cost_currency), cost_basis = COALESCE(?, cost_basis), updated_at = ?
          WHERE id = 1`,
       )
       .bind(
-        nextMode,
-        nextVerificationMode,
-        nextProb,
+        patch.registration_mode ?? null,
+        patch.verification_mode ?? null,
+        patch.spot_check_prob !== undefined ? nextProb : null,
         patch.min_client_version ?? null,
         patch.gpu_hour_rate !== undefined ? patch.gpu_hour_rate : cur.gpu_hour_rate,
         JSON.stringify(patch.gpu_rates !== undefined ? patch.gpu_rates : cur.gpu_rates),
-        patch.cost_currency ?? cur.cost_currency,
-        patch.cost_basis ?? cur.cost_basis,
-        new Date().toISOString(),
+        patch.cost_currency ?? null,
+        patch.cost_basis ?? null,
+        nowIso,
       ),
   ];
-  if (nextVerificationMode === "off") {
-    stmts.push(db.prepare("UPDATE selfplay_shards SET audit_status = NULL WHERE status = 'consumed' AND audit_status = 'pending'"));
-  } else if (nextVerificationMode === "external") {
+  const inFlightAuditShards = `SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
+    WHERE l.task_kind = 'verify_shards' AND l.status = 'leased' AND l.expires_at > ?`;
+  if (patch.verification_mode === "off") {
     stmts.push(
       db.prepare(
         `UPDATE selfplay_shards SET audit_status = NULL
-         WHERE status = 'consumed' AND audit_status = 'pending'
+         WHERE status = 'consumed' AND audit_status = 'pending' AND id NOT IN (${inFlightAuditShards})`,
+      ).bind(nowIso),
+    );
+  } else if (patch.verification_mode === "external") {
+    stmts.push(
+      db.prepare(
+        `UPDATE selfplay_shards SET audit_status = NULL
+         WHERE status = 'consumed' AND audit_status = 'pending' AND id NOT IN (${inFlightAuditShards})
            AND user_id IN (SELECT user_id FROM user_profiles WHERE role = 'admin')`,
-      ),
+      ).bind(nowIso),
     );
   }
   await db.batch(stmts);

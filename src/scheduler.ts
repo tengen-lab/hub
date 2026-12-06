@@ -2170,13 +2170,15 @@ export async function completeLease(
     const evalId = lease.evaluation_id!;
     const submission = await db.prepare(
       `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json,
+              p.role AS evaluator_role,
               (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode
        FROM eval_results e JOIN uploads u
        ON u.run_id = e.run_id AND u.kind = 'report' AND
         ((?1 AND e.status = 'verifying' AND e.report_key = u.id AND u.status = 'committed') OR
          (NOT ?1 AND e.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
+       LEFT JOIN user_profiles p ON p.user_id = e.user_id
        WHERE e.id = ?3`,
-    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string; verification_mode: VerificationMode }>();
+    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string; evaluator_role: string | null; verification_mode: VerificationMode }>();
     if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
     let code = "corrupt";
@@ -2224,7 +2226,7 @@ export async function completeLease(
           const test = compareEvaluations(JSON.parse(original!.matches_json), result.matches);
           stmts.push(db.prepare("UPDATE eval_results SET status = ?, repeat_p = ? WHERE id = ?")
             .bind(test && test.p < 0.001 ? "disputed" : "completed", test?.p ?? null, original!.id));
-        } else if (verify && engine && result.played > 0 && score !== null) {
+        } else if (verify && engine && result.played > 0 && score !== null && !isVerificationExempt(submission.verification_mode, submission.evaluator_role)) {
           const prob = await db.prepare("SELECT spot_check_prob FROM service_settings WHERE id = 1").first<number>("spot_check_prob");
           if (Math.random() < prob!) stmts.push(scheduleRepeat(db, evalId, engine, run.game, nowIso));
         }
@@ -2361,10 +2363,14 @@ export async function completeLease(
         : null
       : cleanElapsed;
     const roundSpeedSample = learnerSpeedSample ?? cleanElapsed;
+    const curVerificationMode = offered.some((s) => s.audit === "deferred")
+      ? ((await db.prepare("SELECT verification_mode FROM service_settings WHERE id = 1").first<VerificationMode>("verification_mode")) ?? "all")
+      : "all";
+    const settledOffered = curVerificationMode === "all" ? offered : offered.map(({ audit: _a, ...rest }) => rest);
     // 计功（credited）和计证据（audit_status 已定）分开记：回退前还在等抽检的分片计过功，但证据从未记过。
     const stmts = [
       up.commit,
-      ...recordVerdicts(db, verdicts, offered, newRound, run.id, {
+      ...recordVerdicts(db, verdicts, settledOffered, newRound, run.id, {
         credited: new Set(observations.results.filter(s=>s.credited).map(s=>s.id)),
         audited: new Set(observations.results.filter(s=>s.audit_status==="passed"||s.audit_status==="rejected").map(s=>s.id)),
       }),
