@@ -1161,7 +1161,11 @@ describe("dynamic scheduling end-to-end (D1)", () => {
     await playShard(ctx, actor);
     const r2 = (await pollNode(ctx, v12, ["learner"])).lease;
     const stallStart = new Date(Date.now() - 720_000).toISOString();
-    await ctx.env.DB.prepare("UPDATE task_leases SET leased_at=? WHERE id=?").bind(stallStart, r2.lease_id).run();
+    // 用时从 max(领取时间, 上一轮交单时间) 算起，上一轮交单要早于这次领取。
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE task_leases SET leased_at=? WHERE id=?").bind(stallStart, r2.lease_id),
+      ctx.env.DB.prepare("UPDATE training_runs SET learned_at=? WHERE id=?").bind(new Date(Date.now() - 721_000).toISOString(), run.id),
+    ]);
     await prepareRound(ctx, v12, r2);
     expect((await complete(ctx, v12, r2.lease_id, {
       kind: "learn_done",

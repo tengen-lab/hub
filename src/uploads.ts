@@ -62,6 +62,8 @@ export async function requestUpload(
     .bind(leaseId, nodeId, identity.id)
     .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null }>();
   if (!lease) return fail(404, "lease_not_found");
+  // 抽检任务只读已有分片和权重，不产出任何文件。
+  if (lease.task_kind === "verify_shards") return fail(403, "upload_not_allowed_for_task");
 
   const kind = body.kind as ArtifactKind;
   if (lease.status !== "leased") {
@@ -217,14 +219,12 @@ export async function checkUploads(
     .all<UploadRow>();
   const files = new Map(results.map((u) => [u.kind, u]));
   for (const kind of required) if (!files.has(kind)) return { error: { error: "missing_artifact", kind } };
-  for (const u of files.values()) {
-    const head = await env.ARTIFACT_BUCKET.head(u.object_key);
-    if (!head) return { error: { error: "missing_artifact", kind: u.kind } };
-    if (head.size !== u.size_bytes) {
-      await env.ARTIFACT_BUCKET.delete(u.object_key);
-      return { error: { error: "artifact_size_mismatch", kind: u.kind } };
-    }
-  }
+  const checked = await Promise.all([...files.values()].map(async (u) => ({ u, head: await env.ARTIFACT_BUCKET.head(u.object_key) })));
+  // 大小不符的对象都删掉，免得下次交单还读到；报错按登记顺序报第一个问题。
+  const mismatched = checked.filter(({ u, head }) => head && head.size !== u.size_bytes).map(({ u }) => u.object_key);
+  if (mismatched.length) await env.ARTIFACT_BUCKET.delete(mismatched);
+  const failed = checked.find(({ u, head }) => !head || head.size !== u.size_bytes);
+  if (failed) return { error: { error: failed.head ? "artifact_size_mismatch" : "missing_artifact", kind: failed.u.kind } };
   return {
     files,
     // commit_current_upload 会拒绝核对后被替换或进入清理的记录，见 docs/d1-triggers.md。

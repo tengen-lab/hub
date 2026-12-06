@@ -641,11 +641,11 @@ export async function leaseLadderPairs(
     details: JSON.parse(details_json),
   }));
   const ckpts = await ladderCheckpoints(env, origin, game, now, { players: allPlayers, pairs: pairsRes.results });
-  // 同一台机器（同一个节点编号）正在做里程碑评测或复核时，内部评测优先：先不派新对局，手上的下完即停，
+  // 同一台机器（同一个节点编号）正在做里程碑评测、复核或分片抽检时，内部评测优先：先不派新对局，手上的下完即停，
   // 评测交回后再接着下。参赛权重照常返回，对局机据此同步缓存。
   const evaluating = await db.prepare(
     `SELECT 1 FROM task_leases WHERE node_id = ?1 AND status = 'leased' AND expires_at > ?2
-       AND task_kind IN ('eval_milestone', 'verify_eval') LIMIT 1`,
+       AND task_kind IN ('eval_milestone', 'verify_eval', 'verify_shards') LIMIT 1`,
   ).bind(node_id, nowIso).first();
   if (evaluating) return Response.json({ game, leases: [], checkpoints: ckpts.checkpoints, archived: ckpts.archived });
   // 只有当前可下载的最新已完成里程碑权重允许参赛，保证派发的神经网络租约一定有对应下载链接。

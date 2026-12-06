@@ -382,8 +382,7 @@ export async function handleAdminPatchRun(
        NOT EXISTS(SELECT 1 FROM run_imports WHERE run_id=?4)) AND (?1 IS NULL OR ?1='archived' OR status<>'archived' OR (restore_blocked=0 AND NOT EXISTS
        (SELECT 1 FROM uploads WHERE run_id=?4 AND deleting=1))) AND (?1 IS NULL OR ?1 NOT IN ('active','completed') OR verification_pause_reason IS NULL OR
        (SELECT opened_at FROM verification_gate WHERE id=1) IS NULL)
-       AND (?7 IS NULL OR ?7 = 0 OR ?7 > current_round + CASE
-         WHEN EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id = ?4 AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?3) THEN 1 ELSE 0 END)
+       AND (?7 IS NULL OR ?7 = 0 OR ?7 > MAX(current_round, COALESCE((SELECT MAX(l.model_round) FROM task_leases l WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?3), 0)))
        AND ((?6 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL)
          OR ((session_id IS NULL OR COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) >= 10)
            AND NOT EXISTS (
@@ -397,18 +396,19 @@ export async function handleAdminPatchRun(
     const exists = await env.DB.prepare(
       `SELECT id, status, restore_blocked, current_round,
          (latest_resume_round = 0 AND EXISTS(SELECT 1 FROM run_imports WHERE run_id = training_runs.id)) AS import_pending,
-         EXISTS(SELECT 1 FROM task_leases l WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?) AS learner_leased,
+         MAX(current_round, COALESCE((SELECT MAX(l.model_round) FROM task_leases l WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?1), 0)) AS leased_round,
          ((session_id IS NOT NULL AND COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) < 10)
-           OR EXISTS(SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ? AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < 10)) AS legacy_session_learner
-       FROM training_runs WHERE id = ?`,
-    ).bind(nowIso, nowIso, runId)
-      .first<{id:string;status:string;restore_blocked:number;current_round:number;import_pending:number;learner_leased:number;legacy_session_learner:number}>();
+           OR EXISTS(SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?1 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < 10)) AS legacy_session_learner
+       FROM training_runs WHERE id = ?2`,
+    ).bind(nowIso, runId)
+      .first<{id:string;status:string;restore_blocked:number;current_round:number;import_pending:number;leased_round:number;legacy_session_learner:number}>();
     if (!exists) return Response.json({ error: "Run not found" }, { status: 404 });
     if (exists.import_pending && (status==="active"||status==="completed")) return Response.json({error:"import_pending"},{status:409});
     if (exists.status === "archived" && status && status !== "archived") {
       return Response.json({ error: exists.restore_blocked ? "archived_run_unrecoverable" : "storage_cleanup_in_progress" }, {status:409});
     }
-    if (targetRounds !== undefined && targetRounds > 0 && targetRounds <= exists.current_round + Number(exists.learner_leased)) {
+    // 学习预领时可能有两轮在途，目标轮数必须大于在途的最高一轮。
+    if (targetRounds !== undefined && targetRounds > 0 && targetRounds <= exists.leased_round) {
       return Response.json({ error: "target_rounds_already_reached" }, { status: 409 });
     }
     if ((overrides !== null || maxLag !== undefined || samples !== undefined || reuse !== undefined) && exists.legacy_session_learner) {

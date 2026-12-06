@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-29",
   "compatibility_flags": ["nodejs_compat"],
   "upload_source_maps": true,
+  // 让 Worker 靠近 D1 主库执行：一次交单要串行访问十几次数据库，离得远时每次往返都很慢。
+  "placement": { "mode": "smart" },
   "observability": {
     "enabled": true,
     "logs": { "invocation_logs": false }

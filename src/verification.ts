@@ -21,6 +21,8 @@ export interface OfferedShard {
   node_id: string;
   model_rounds: number[];
   rows_count: number;
+  /** 学习节点只做 CPU 检查和根前向、审计树和 research 留给评测机的分片。 */
+  audit?: "deferred";
 }
 
 interface Verdict {
@@ -87,11 +89,18 @@ export function assessEvidence(db: D1Database, node: string, run: string, source
   return steps;
 }
 
-export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string, credited: Set<string>) {
+/**
+ * 学习节点交单时落库分片结论。prior.credited 是已经计过功（局数、胜负）的分片；prior.audited 是已经记过统计证据
+ * （audit_status 为 passed/rejected）的分片。两者不同：延后抽检的分片吸收时只计功，证据要等抽检或回退后同步审计时才记。
+ * 吸收后的 audit_status：延后抽检的记 pending，同步审计的记 passed，拒收的记 rejected；deferred 结论保持原值。
+ */
+export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: OfferedShard[], round: number, runId: string,
+  prior: { credited: Set<string>; audited: Set<string> }) {
   if (!verdicts.length) return [];
   const data = verdicts.map((v,i) => ({
-    ...v, node_id: offered[i].node_id, credit: v.outcome === "ingested" && !credited.has(v.shard_id),
+    ...v, node_id: offered[i].node_id, credit: v.outcome === "ingested" && !prior.credited.has(v.shard_id),
     status: v.outcome === "ingested" ? "consumed" : v.outcome === "deferred" ? "pending" : "quarantined",
+    audit: v.outcome === "rejected" ? "rejected" : v.outcome === "deferred" ? null : offered[i].audit === "deferred" ? "pending" : "passed",
   }));
   const json = JSON.stringify(data);
   // ingest_pending_shard rejects a concurrent quarantine and rolls back the entire round (docs/d1-triggers.md).
@@ -99,7 +108,7 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
     consumed_in_round=CASE WHEN v.value->>'$.outcome'='ingested' THEN ?2 END,
     quarantine_reason=CASE WHEN v.value->>'$.status'='quarantined' THEN COALESCE(v.value->>'$.reason',v.value->>'$.outcome') END,
     settled_at=CASE WHEN v.value->>'$.status'<>'pending' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
-    credited=MAX(s.credited,v.value->>'$.outcome'='ingested'),verdict=v.value->>'$.outcome',verdict_reason=v.value->>'$.reason',
+    credited=MAX(s.credited,v.value->>'$.outcome'='ingested'),audit_status=COALESCE(v.value->>'$.audit',s.audit_status),verdict=v.value->>'$.outcome',verdict_reason=v.value->>'$.reason',
     reason_code=v.value->>'$.reason_code',games_skipped=COALESCE(v.value->>'$.games_skipped',0),log_e=v.value->>'$.log_e',
     evals_verified=v.value->>'$.evals_verified',games_verified=v.value->>'$.games_verified'
     FROM json_each(?1) v WHERE s.id=v.value->>'$.shard_id' AND (s.status='pending' OR v.value->>'$.outcome'='ingested')`).bind(json,round)];
@@ -120,9 +129,11 @@ export function recordVerdicts(db: D1Database, verdicts: Verdict[], offered: Off
       ON CONFLICT(run_id,model_round,rule,node_id) DO UPDATE SET first_wins=first_wins+excluded.first_wins,
         draws=draws+excluded.draws,second_wins=second_wins+excluded.second_wins`).bind(runId,json));
   }
-  // Apply evidence in shard order, after every accepted shard has been settled.
-  for (const v of data) if (v.outcome !== "deferred") stmts.push(...assessEvidence(db,v.node_id,runId,
-    `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`,v.reason_code,credited.has(v.shard_id) ? null : v.log_e));
+  // Apply evidence in shard order, after every accepted shard has been settled. A shard whose evidence was already
+  // recorded (inline audit or a settled sidecar audit before a rollback) adds no log_e again; a violation still stops the node.
+  // A shard ingested for a deferred audit records its evidence when the evaluator settles it (settleAudit).
+  for (const v of data) if (v.outcome !== "deferred" && v.audit !== "pending") stmts.push(...assessEvidence(db,v.node_id,runId,
+    `分片 ${v.shard_id}：${v.reason ?? "统计校验"}`,v.reason_code,prior.audited.has(v.shard_id) ? null : v.log_e));
   return stmts;
 }
 

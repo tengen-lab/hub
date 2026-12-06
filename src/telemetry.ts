@@ -60,7 +60,8 @@ const counts = [
   "fresh_positions",
 ] as const;
 const MAX: Partial<Record<(typeof values)[number], number>> = { gpu_util_pct: 100, fresh_policy_top1: 1, fresh_value_accuracy: 1, policy_top1: 1 };
-const verification = ["replay", "recompute", "research"] as const;
+// forward 是根节点前向；旧客户端不报 forward，把它算进 recompute。两种报法的合计都是校验总用时。
+const verification = ["replay", "forward", "recompute", "research"] as const;
 type NumericKey = (typeof values)[number] | (typeof counts)[number];
 export type Timings = Partial<Record<NumericKey, number>> & {
   gpu_model?: string;

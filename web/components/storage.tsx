@@ -30,6 +30,7 @@ const reasons: Record<string, string> = {
   resume_required: "续训要用",
   delta_base: "增量权重的基底",
   pending_shard: "棋谱待吸收",
+  pending_audit: "等评测机抽检",
   rollback_shard: "存档回退要用",
   pending_evaluation: "待评测或校验",
   active_task: "有任务在用",
