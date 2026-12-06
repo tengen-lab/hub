@@ -5,7 +5,9 @@ import { assessEvidence, type OfferedShard } from "./verification";
 
 /** 积压超过任一上限就退回学习节点同步审计，让文件保护和抽检延迟都有上界。 */
 const MAX_PENDING_AUDITS = 64;
-const MAX_AUDIT_AGE_MS = 30 * 60_000;
+const MAX_AUDIT_AGE_MS = 60 * 60_000;
+/** 不足整批的零散抽检最多延后这么久，避免为 1~2 份新分片打断对弈或饿死长评测，积满整批或超时后抢先清。 */
+export const AUDIT_DEFER_MS = 15 * 60_000;
 /** 一次抽检租约最多带几份分片。 */
 export const AUDIT_BATCH_SHARDS = 8;
 

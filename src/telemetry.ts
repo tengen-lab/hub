@@ -162,6 +162,7 @@ export interface RoundTelemetry {
   learner: TaskTelemetry;
   actors: ActorSummary[];
   before_learning: number | null;
+  background_delivery?: boolean;
 }
 interface ShardObservation {
   node_id: string;
@@ -294,22 +295,20 @@ function learning(t: Timings | null, actors: ActorSummary[]) {
 }
 export function overviewTelemetry(raw: string | null) {
   if (!raw) return null;
-  const { learner, actors, before_learning }: RoundTelemetry = JSON.parse(raw);
+  const { learner, actors, before_learning, background_delivery }: RoundTelemetry = JSON.parse(raw);
   const t = learner.timings;
   const verify = t && [t.self_check, ...verification.map((k) => t.verify?.[k])];
-  const transfer = t && [
-    t.download,
-    t.decompress,
-    t.compress,
-    t.upload_grant,
-    t.upload,
-  ];
+  const inTransfer = t && [t.download, t.decompress];
+  const outTransfer = t && [t.compress, t.upload_grant, t.upload];
   const sum = (xs: (number | undefined)[] | null) =>
     !xs?.some((v) => v !== undefined)
       ? null
       : xs.reduce<number>((n, v) => n + (v ?? 0), 0);
   const v = sum(verify),
-    x = sum(transfer);
+    xIn = sum(inTransfer),
+    xOut = sum(outTransfer),
+    x = xIn === null && xOut === null ? null : (xIn ?? 0) + (xOut ?? 0);
+  const bg = background_delivery && xOut ? xOut : 0;
   const phases =
     t?.total === undefined
       ? null
@@ -317,8 +316,9 @@ export function overviewTelemetry(raw: string | null) {
           wait: before_learning,
           verify: v,
           train: t.train ?? null,
-          transfer: x,
+          transfer: x === null ? null : bg > 0 ? (xIn ?? 0) : x,
           other: Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0)),
+          ...(bg > 0 ? { background_transfer: bg } : {}),
         };
   return {
     phases,

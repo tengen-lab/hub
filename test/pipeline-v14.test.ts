@@ -38,6 +38,53 @@ describe("verification timing", () => {
     // 旧客户端把根前向算进 recompute，合计不变。
     expect(timingFields(cleanTimings({ total: 10, verify: { replay: 1, recompute: 3.5 } }))).toMatchObject({ verify: { forward: null }, other: 5.5 });
   });
+
+  it("excludes overlapped outgoing transfer from phases.transfer on background-delivered rounds", () => {
+    const withDownload = cleanTimings({
+      total: 25,
+      verify: { replay: 1 },
+      train: 19,
+      download: 0.4,
+      decompress: 0.6,
+      compress: 1.2,
+      upload_grant: 0.8,
+      upload: 1.0,
+    })!;
+    expect(overviewTelemetry(JSON.stringify({
+      learner: { node_id: "n", versions: {}, wait_reason: null, timings: withDownload },
+      actors: [],
+      before_learning: 0,
+      background_delivery: true,
+    }))!.phases).toEqual({
+      wait: 0,
+      verify: 1,
+      train: 19,
+      transfer: 1,
+      other: 1,
+      background_transfer: 3,
+    });
+
+    const cachedInput = cleanTimings({
+      total: 24,
+      verify: { replay: 0.5 },
+      train: 20,
+      compress: 1.5,
+      upload: 1.5,
+    })!;
+    expect(overviewTelemetry(JSON.stringify({
+      learner: { node_id: "n", versions: {}, wait_reason: null, timings: cachedInput },
+      actors: [],
+      before_learning: 0,
+      background_delivery: true,
+    }))!.phases).toEqual({
+      wait: 0,
+      verify: 0.5,
+      train: 20,
+      transfer: 0,
+      other: 0.5,
+      background_transfer: 3,
+    });
+  });
 });
 
 describe("artifact checks", () => {
@@ -161,8 +208,8 @@ describe("sidecar shard audit", () => {
     expect(await audits()).toEqual([null]);
     await ctx.env.DB.prepare("UPDATE worker_nodes SET admin_roles_json = NULL WHERE id = ?").bind(auditor.nodeId).run();
     expect(await audits()).toEqual(["deferred"]);
-    // 最老的待抽检超过 30 分钟，或积压满 64 份，就退回同步审计。
-    await ctx.env.DB.prepare("UPDATE selfplay_shards SET created_at = ? WHERE audit_status = 'pending'").bind(new Date(Date.now() - 31 * 60_000).toISOString()).run();
+    // 最老的待抽检超过 60 分钟，或积压满 64 份，就退回同步审计。
+    await ctx.env.DB.prepare("UPDATE selfplay_shards SET created_at = ? WHERE audit_status = 'pending'").bind(new Date(Date.now() - 61 * 60_000).toISOString()).run();
     expect(await audits()).toEqual([null]);
     await ctx.env.DB.prepare("UPDATE selfplay_shards SET created_at = ? WHERE audit_status = 'pending'").bind(new Date().toISOString()).run();
     await ctx.env.DB.prepare(`WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 63)
@@ -225,6 +272,78 @@ describe("sidecar shard audit", () => {
     await ctx.env.DB.prepare("UPDATE selfplay_shards SET audit_status = 'passed' WHERE id = ?").bind(shard.shard_id).run();
     expect(await protection(ctx, model)).toBeNull();
     expect(await protection(ctx, (await row(ctx, "selfplay_shards", shard.shard_id)).object_key)).toBeNull();
+  });
+
+  it("orders two-tier shard audits cleanly across milestones, self-play and multiple runs", async () => {
+    const { ctx, run, admin, reg, learner, actor } = await pipelineSetup({ samples_per_round: 4096, milestone_interval: 2 });
+    const dedicated = await reg("eval-only", ["evaluator"], { ...AUDITOR, external_engines: ["katago"] });
+    const hybrid = await reg("hybrid", ["actor", "evaluator"], { ...AUDITOR, external_engines: ["katago"] });
+    const leaseRoles = async (n: TestNode, roles: string[]) =>
+      ((await (await poll(ctx, n, { roles })).json()) as { lease: Lease | null }).lease;
+
+    // r1 热身 -> r2 达成里程碑 2（eval_results pending）并留下一份延迟抽检分片 s1。
+    await learnRound(ctx, learner);
+    const [s1] = (await learnShard(ctx, learner, actor)).payload.shards;
+
+    // 1. 超过 15 分钟的积压待审分片排在里程碑评测之前；清完后若紧接着只剩 1 份新鲜零散分片，
+    //    不再卡住积压里程碑，专职评测机直接进入里程碑评测。
+    await ctx.env.DB.prepare("UPDATE selfplay_shards SET created_at = ? WHERE id = ?")
+      .bind(new Date(Date.now() - 16 * 60_000).toISOString(), s1.shard_id).run();
+    const agedAudit = (await leaseRoles(dedicated, ["evaluator"]))!;
+    expect(agedAudit.payload.kind).toBe("verify_shards");
+    expect((await complete(ctx, dedicated, agedAudit.lease_id, {
+      kind: "verify_shards_done", epoch: 0, wall_sec: 1,
+      shard_verdicts: [verdict(s1.shard_id)],
+    })).status).toBe(200);
+
+    await learnShard(ctx, learner, actor); // r3：留 1 份新鲜零散分片 s2，不应饿死 milestone 2
+    const milestoneEval = (await leaseRoles(dedicated, ["evaluator"]))!;
+    expect(milestoneEval.payload).toMatchObject({ kind: "eval_milestone", milestone: 2 });
+
+    // 2. 兼职卡不因零散新分片切去抽检，先拿自对弈；等凑满 8 份再成批切过去抢占清理。
+    const hybridPlay = (await leaseRoles(hybrid, ["actor", "evaluator"]))!;
+    expect(hybridPlay.payload.kind).toBe("self_play_batch");
+    await upload(ctx, hybrid, hybridPlay.lease_id, "shard", "hybrid_p");
+    expect((await complete(ctx, hybrid, hybridPlay.lease_id, {
+      kind: "self_play_done", epoch: 0, model_rounds: [hybridPlay.payload.model_round],
+      evals_spent: hybridPlay.payload.target_evals, rows_count: 128,
+    })).status).toBe(200);
+
+    for (let i = 0; i < 7; i++) await playShard(ctx, actor, 128);
+    await learnRound(ctx, learner); // absorbs hybrid's shard + actor's 7 shards -> 8 auditable actor shards (s2 + 7)
+    const hybridBatchAudit = (await leaseRoles(hybrid, ["actor", "evaluator"]))!;
+    expect(hybridBatchAudit.payload.kind).toBe("verify_shards");
+    expect(hybridBatchAudit.payload.shards).toHaveLength(8);
+    expect((await complete(ctx, hybrid, hybridBatchAudit.lease_id, {
+      kind: "verify_shards_done", epoch: 0, wall_sec: 3,
+      shard_verdicts: hybridBatchAudit.payload.shards.map((s: any) => verdict(s.shard_id)),
+    })).status).toBe(200);
+
+    // 3. 跨训练线场景：A 线留 1 份新鲜零散分片并完结，B 线仍活跃缺棋谱时，
+    //    兼职卡优先为活跃 B 线打自对弈，不被 A 线零散抽检打断；B 线暂停后由 audit_tail 兜底清掉 A 线。
+    const past = new Date(Date.now() - 11 * 60_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE task_leases SET status = 'completed', leased_at = ?1, heartbeat_at = ?1, completed_at = ?1 WHERE id = ?2")
+      .bind(past, milestoneEval.lease_id).run();
+    await ctx.env.DB.prepare("UPDATE eval_results SET status = 'completed' WHERE run_id = ?").bind(run.id).run();
+
+    await learnShard(ctx, learner, actor); // r5：在 runA 留 1 份新鲜零散分片
+    const runARow = await row(ctx, "training_runs", run.id);
+    const runBRes = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "runB", game: "go9", arm: "b3c128", samples_per_round: 4096, milestone_interval: 100 },
+    });
+    const runB = ((await runBRes.json()) as { run: { id: string } }).run;
+    await ctx.env.DB.prepare("UPDATE training_runs SET latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?, current_round = ? WHERE id = ?")
+      .bind(runARow.latest_actor_model_key, runARow.latest_actor_model_sha256, runARow.latest_actor_model_size, runARow.current_round, runB.id).run();
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, { method: "PATCH", cookie: admin.cookie, body: { status: "completed", priority: 10 } });
+
+    const crossRunPlay = (await leaseRoles(hybrid, ["actor", "evaluator"]))!;
+    expect(crossRunPlay.payload).toMatchObject({ kind: "self_play_batch", run: { id: runB.id } });
+    await ctx.request(`/api/v1/admin/runs/${runB.id}`, { method: "PATCH", cookie: admin.cookie, body: { status: "paused" } });
+    await ctx.env.DB.prepare("UPDATE task_leases SET status = 'completed', completed_at = ? WHERE id = ?")
+      .bind(new Date().toISOString(), crossRunPlay.lease_id).run();
+    const tailAudit = (await leaseRoles(hybrid, ["actor", "evaluator"]))!;
+    expect(tailAudit.payload).toMatchObject({ kind: "verify_shards", run: { id: run.id } });
   });
 });
 
@@ -291,19 +410,36 @@ describe("learner lookahead", () => {
 
     expect(await (await complete(ctx, learner, child.lease_id, learnReport(child))).json()).toEqual({ error: "predecessor_not_completed" });
     await deliver(ctx, learner, parent);
-    expect((await complete(ctx, learner, parent.lease_id, learnReport(parent))).status).toBe(200);
+    const submit = (l: Lease, timings: Record<string, unknown>) =>
+      ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, {
+        key: learner.key,
+        body: { node_id: learner.nodeId, report: learnReport(l), timings },
+      });
+    expect((await submit(parent, {
+      total: 25, verify: { replay: 1 }, train: 20, compress: 1.5, upload_grant: 0.5, upload: 1.0,
+    })).status).toBe(200);
     // 预领的这轮在上一轮交单前就领到了；用时从上一轮交单算起，等待记为 0。
     await ctx.env.DB.batch([
       ctx.env.DB.prepare("UPDATE task_leases SET leased_at = ? WHERE id = ?").bind(new Date(Date.now() - 600_000).toISOString(), child.lease_id),
       ctx.env.DB.prepare("UPDATE training_runs SET round_seconds = 100 WHERE id = ?").bind(run.id),
     ]);
     await deliver(ctx, learner, child);
-    expect((await complete(ctx, learner, child.lease_id, learnReport(child))).status).toBe(200);
+    expect((await submit(child, {
+      total: 24, verify: { replay: 1 }, train: 19, download: 0.5, decompress: 0.5, compress: 1.0, upload: 1.5,
+    })).status).toBe(200);
     const after = await row(ctx, "training_runs", run.id);
     expect(after).toMatchObject({ current_round: 3, latest_actor_is_delta: 1, latest_actor_anchor_round: 1, session_node: learner.nodeId });
     expect(after.round_seconds).toBeLessThan(80);
     const metrics = await ctx.env.DB.prepare("SELECT telemetry_json FROM round_metrics WHERE run_id = ? AND round = 3").bind(run.id).first<string>("telemetry_json");
     expect(JSON.parse(metrics!).before_learning).toBe(0);
+    const timing = await (await ctx.request(`/api/v1/runs/${run.id}/timing`)).json() as any;
+    const r2 = timing.rounds.find((r: any) => r.round === 2).phases;
+    const r3 = timing.rounds.find((r: any) => r.round === 3).phases;
+    expect(r2).toEqual({ wait: expect.any(Number), verify: 1, train: 20, transfer: 0, other: 1, background_transfer: 3 });
+    expect(r3).toEqual({ wait: 0, verify: 1, train: 19, transfer: 3.5, other: 0.5 });
+    const zoom = await (await ctx.request(`/api/v1/runs/${run.id}/metrics/2/3`)).json() as any;
+    expect(zoom.metrics.find((m: any) => m.round === 2).telemetry.phases).toEqual(r2);
+    expect(zoom.metrics.find((m: any) => m.round === 3).telemetry.phases).toEqual(r3);
     // 两轮重叠的时间只记一次。
     expect(await ctx.env.DB.prepare("SELECT SUM(seconds) AS s FROM run_usage WHERE run_id = ? AND role = 'learner'").bind(run.id).first<number>("s")).toBeLessThan(60);
     expect(await row(ctx, "selfplay_shards", second.lease_id)).toMatchObject({ status: "consumed", consumed_in_round: 3, audit_status: "pending" });

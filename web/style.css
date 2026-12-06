@@ -5218,4 +5218,5 @@ html:active-view-transition-type(scrolled)::view-transition-old(page) {
 .key.other { background: var(--rule-2); }
 .c-tip-row i.train { background: var(--ink); box-shadow: 0 0 0 1px var(--paper); }
 .c-tip-row i.transfer { background: var(--celadon); }
+.c-tip-row i.bg-transfer { background: repeating-linear-gradient(90deg, var(--celadon) 0 3px, transparent 3px 5px); }
 .c-tip-row i.other { background: var(--rule-2); }
