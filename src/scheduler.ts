@@ -12,7 +12,7 @@ import {
   sessionOnlineSince,
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
-import { TARGET_SHARD_SEC, learnerCanPlay, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
+import { TARGET_SHARD_SEC, learnerCanPlay, neededRows, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
@@ -33,9 +33,12 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
+import { auditBatchSql, auditDeferral, deferrable, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
+/** 支持对弈后台收尾、旁路抽检和学习预领下一轮的客户端版本。 */
+export const PIPELINE_MIN_CLIENT_VERSION = 14;
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
@@ -225,6 +228,147 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
+type ShardRow = {
+  id: string;
+  node_id: string | null;
+  model_round: number;
+  model_rounds: string;
+  producer_epoch: number;
+  target_evals: number;
+  check_level: string;
+  object_key: string;
+  sha256: string;
+  size_bytes: number;
+  evals_spent: number;
+  games_count: number;
+  rows_count: number;
+  signature_json: string;
+  config_overrides_json: string | null;
+  credited: number;
+  producer_role?: string | null;
+};
+const SHARD_COLUMNS = `s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
+  s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
+  s.config_overrides_json, s.credited, CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level`;
+
+/**
+ * 学习可用的待吸收分片：模型不太旧，也没有被这条线在途的学习租约占用。withProducer 时带上生产账号的角色，供判断能否延后抽检。
+ * 分片文件或所用权重失效时，触发器（claim_artifact_deletion、rollback_training）在写入当刻就把它隔离，这里只认 status。
+ */
+function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "epoch">, minModelRound: number, nowIso: string, withProducer: boolean, limit = -1) {
+  return db.prepare(
+    `SELECT ${SHARD_COLUMNS}, CASE WHEN ?5 THEN (SELECT p.role FROM user_profiles p WHERE p.user_id = s.user_id) END AS producer_role
+     FROM selfplay_shards s
+     LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
+     WHERE s.run_id = ?1 AND s.epoch = ?2 AND s.status = 'pending' AND s.model_round >= ?3
+       AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
+         WHERE l.run_id = ?1 AND l.role = 'learner' AND l.status = 'leased' AND l.expires_at > ?4)
+     ORDER BY s.model_round ASC, s.created_at ASC, s.id
+     LIMIT ?6`,
+  ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit).all<ShardRow>();
+}
+
+function shardInput(sh: ShardRow, url: string, deferAudit = false) {
+  return {
+    shard_id: sh.id,
+    url,
+    sha256: sh.sha256,
+    size_bytes: sh.size_bytes,
+    model_round: sh.model_round,
+    node_id: sh.node_id,
+    producer_epoch: sh.producer_epoch,
+    model_rounds: JSON.parse(sh.model_rounds) as number[],
+    target_evals: sh.target_evals,
+    check_level: sh.check_level,
+    actor_id: sh.node_id ?? "unknown_actor",
+    evals_spent: sh.evals_spent,
+    games_count: sh.games_count,
+    rows_count: sh.rows_count,
+    signature_json: sh.signature_json,
+    ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
+    ...(deferAudit ? { audit: "deferred" as const } : {}),
+  };
+}
+
+type ModelRow = {
+  round: number;
+  object_key: string;
+  sha256: string;
+  size_bytes: number;
+  base_object_key: string | null;
+  base_sha256: string | null;
+  base_size_bytes: number | null;
+  base_round: number | null;
+};
+/** 核对分片要用的对弈权重（delta 权重连同锚点）。 */
+function actorModels(db: D1Database, runId: string, fromRound: number, toRound: number, rounds: number[]) {
+  return db.prepare(
+    `SELECT u.round, u.object_key, u.sha256, u.size_bytes,
+            b.object_key AS base_object_key, b.sha256 AS base_sha256, b.size_bytes AS base_size_bytes, b.round AS base_round
+     FROM uploads u
+     LEFT JOIN uploads b ON b.id = u.delta_base_key
+     WHERE u.run_id = ? AND u.kind = 'actor_model'
+       AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
+       AND (u.delta_base_key IS NULL OR (b.status = 'committed' AND b.invalidated = 0 AND b.deleting = 0))
+       AND u.round BETWEEN ? AND ? AND u.round IN (SELECT value FROM json_each(?))
+     ORDER BY u.round`,
+  ).bind(runId, fromRound, toRound, JSON.stringify(rounds)).all<ModelRow>();
+}
+
+function modelInput(m: ModelRow, url: string, baseUrl: string | null) {
+  return {
+    round: m.round,
+    sha256: m.sha256,
+    size_bytes: m.size_bytes,
+    filename: `model_r${m.round}.pt`,
+    url,
+    ...(baseUrl && m.base_sha256 && m.base_size_bytes
+      ? { delta_base: { url: baseUrl, sha256: m.base_sha256, size_bytes: m.base_size_bytes, filename: `model_r${m.base_round ?? 0}.pt` } }
+      : {}),
+  };
+}
+
+/** 租约里留存的分片摘要：交单时据此核对结果，在途租约据此占住分片。 */
+const storedShards = (shards: NonNullable<DispatchPayload["shards"]>) =>
+  shards.map(({ shard_id, node_id, model_rounds, rows_count, audit }) => ({ shard_id, node_id, model_rounds, rows_count, ...(audit ? { audit } : {}) }));
+
+/** 分片输入和核对它们要用的权重；reference 登记任务引用的文件并返回下载用的键。 */
+async function learnInputs(db: D1Database, runId: string, rows: ShardRow[], fromRound: number, toRound: number,
+  reference: (key: string) => string, auditors: Set<string> | null = null) {
+  const shards = rows.map((sh) => shardInput(sh, reference(sh.object_key), deferrable(sh, auditors)));
+  const { results: models } = await actorModels(db, runId, fromRound, toRound, [...new Set(shards.flatMap((s) => s.model_rounds))]);
+  const verifyModels = models.map((m) => modelInput(m, reference(m.object_key), m.base_object_key ? reference(m.base_object_key) : null));
+  return { shards, models, verifyModels };
+}
+
+/** 这一轮能否只传相对锚点的 delta 权重；能的话返回锚点。里程碑、存档轮和锚点轮必须传完整权重。 */
+function deltaBaseFor(run: TrainingRunRow, targetRound: number, minimum: number, clientVersion: number) {
+  const ok = minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION && targetRound > 1 &&
+    targetRound % DELTA_ANCHOR_INTERVAL !== 0 &&
+    Boolean(run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size) &&
+    run.latest_actor_anchor_round !== null && targetRound - run.latest_actor_anchor_round < DELTA_ANCHOR_INTERVAL;
+  return ok ? { round: run.latest_actor_anchor_round!, sha256: run.latest_actor_anchor_sha256!, size_bytes: run.latest_actor_anchor_size! } : null;
+}
+
+/** 距上次存档是否已满存档间隔。 */
+async function resumeTimerDue(db: D1Database, run: TrainingRunRow) {
+  if (run.resume_requested_at) return Date.now() - Date.parse(run.resume_requested_at) >= RESUME_INTERVAL_MS;
+  const savedAt = await db.prepare("SELECT created_at FROM round_metrics WHERE run_id=? AND round=?")
+    .bind(run.id, run.latest_resume_round).first<string>("created_at");
+  return savedAt === null || Date.now() - Date.parse(savedAt) >= RESUME_INTERVAL_MS;
+}
+
+/** 最近在线、领过学习任务的其他节点。 */
+async function otherLearnerOnline(db: D1Database, nodeId: string, nowMs: number) {
+  return Boolean(await db.prepare(
+    `SELECT 1 FROM worker_nodes
+     WHERE id <> ?1 AND status <> 'quarantined' AND dispatch_json IS NOT NULL
+       AND last_seen_at >= ?2
+       AND dispatch_json LIKE '%"learner"%'
+     LIMIT 1`,
+  ).bind(nodeId, onlineSince(nowMs)).first());
+}
+
 export interface LeaseRequest {
   node_id: string;
   roles: WorkerRole[];
@@ -233,6 +377,8 @@ export interface LeaseRequest {
   exclude_runs?: string[];
   driver?: string;
   live_sessions?: LiveSession[];
+  /** 本节点正在后台收尾（自检、上传、交单）的对弈租约；领新任务时不回收它，但它仍占账号的在途名额。 */
+  finalizing_lease_id?: string | null;
 }
 type NodeRow = {
   id: string;
@@ -303,7 +449,7 @@ export async function leaseImport(env:Env, identity:Identity, nodeId:string, run
 type DispatchPayload = {
   kind: string;
   target_evals?: number;
-  shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string; config_overrides?: Record<string, unknown> }[];
+  shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string; config_overrides?: Record<string, unknown>; audit?: "deferred" }[];
   verify_models?: { url: string; delta_base?: { url: string } }[];
   model_download?: { url: string; delta_base?: { url: string } };
   delta_base?: { round: number; sha256: string; size_bytes: number } | null;
@@ -432,12 +578,25 @@ export async function leaseNextTask(
     return { status: 200, body: { lease: null, retry_after_sec: 1, reason: "waiting_for_work" } };
   }
   await sweepExpiredLeases(env.DB);
+  // 学习会话已经练到这份学习租约的目标轮，说明它在后台交付（v14 学习预领），领新任务时不回收，会话也不清。
+  const delivering = `?4 AND role='learner' AND task_kind='learn_round' AND EXISTS (SELECT 1 FROM training_runs r, json_each(?5) j
+    WHERE r.id=task_leases.run_id AND r.session_node=?2 AND r.session_id=task_leases.payload_json->>'$.session_id'
+      AND task_leases.model_round=r.current_round+1 AND j.value->>'$.run_id'=r.id AND j.value->>'$.epoch'=r.epoch
+      AND j.value->>'$.session_id'=r.session_id AND j.value->>'$.round'=task_leases.model_round)`;
   // The account cap already visits its active leases. Its covering index also identifies
   // any older grants for this node, including ones no longer named by current_lease_id.
+  // 后台收尾中的对弈租约和交付中的学习租约仍占账号名额，只是不回收。
+  // 真正保住的收尾租约记为新租约的 predecessor_id：同一台机器两单重叠的时间只计一次（account_finished_lease）。
   const busy = await env.DB.prepare(
-    `SELECT COUNT(*) AS cnt,json_group_array(id) FILTER (WHERE node_id=?2 AND task_kind IS NOT 'import') AS own
+    `SELECT COUNT(*) AS cnt,
+       json_group_array(id) FILTER (WHERE node_id=?2 AND task_kind IS NOT 'import' AND NOT (id IS ?3 AND role='actor') AND NOT (${delivering})) AS own,
+       json_group_array(run_id) FILTER (WHERE node_id=?2 AND ${delivering}) AS delivering,
+       MAX(id) FILTER (WHERE node_id=?2 AND id IS ?3 AND role='actor' AND task_kind IS NOT 'import') AS kept
      FROM task_leases WHERE user_id=?1 AND status='leased'`
-  ).bind(identity.id, node.id).first<{ cnt: number; own: string }>();
+  ).bind(identity.id, node.id, body.finalizing_lease_id || null, Number(clientVersion >= PIPELINE_MIN_CLIENT_VERSION), JSON.stringify(locals))
+    .first<{ cnt: number; own: string; delivering: string; kept: string | null }>();
+  const keptFinalizingId = busy?.kept ?? null;
+  const deliveringRuns = new Set<string>(JSON.parse(busy?.delivering ?? "[]"));
   let activeCount = busy?.cnt ?? 0;
   if (busy && busy.own !== "[]") {
     const reclaimed = await env.DB.prepare(expireLease + `task_kind IS NOT 'import' AND id IN (SELECT value FROM json_each(?))
@@ -454,7 +613,7 @@ export async function leaseNextTask(
          AND NOT EXISTS (
            SELECT 1 FROM json_each(?2) j
            WHERE j.value->>'$.run_id'=training_runs.id
-             AND j.value->>'$.round'=current_round
+             AND (j.value->>'$.round'=current_round OR training_runs.id IN (SELECT value FROM json_each(?5)))
              AND j.value->>'$.epoch'=epoch
              AND j.value->>'$.session_id'=session_id
          )
@@ -470,7 +629,7 @@ export async function leaseNextTask(
            )
          )
          AND EXISTS (SELECT 1 FROM worker_nodes WHERE id=?1 AND current_lease_id IS ?3)`,
-    ).bind(node.id, JSON.stringify(locals), previous, handoverGraceIso).run();
+    ).bind(node.id, JSON.stringify(locals), previous, handoverGraceIso, JSON.stringify([...deliveringRuns])).run();
 
   const discardSessions: string[] = [];
   const idle = async (reason: string, retry: number) => {
@@ -493,14 +652,20 @@ export async function leaseNextTask(
     return idle("too_many_active_leases", 30);
   }
 
+  // 新版评测机还要收尾已完成训练线里等抽检的分片。
+  const canAudit = body.roles.includes("evaluator") && clientVersion >= PIPELINE_MIN_CLIENT_VERSION &&
+    capabilities.python_available === true && body.driver !== SMOKE_DRIVER;
   const { results: runs } = await env.DB.prepare(
     `SELECT * FROM training_runs
      WHERE status = 'active'
         OR (status = 'completed' AND EXISTS (
           SELECT 1 FROM eval_results e WHERE e.run_id = training_runs.id AND e.rejections < 3 AND e.status IN ('pending', 'awaiting_verification')
         ))
+        OR (status = 'completed' AND ?1 AND EXISTS (
+          SELECT 1 FROM selfplay_shards s WHERE s.run_id = training_runs.id AND s.audit_status = 'pending'
+        ))
      ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, priority DESC, created_at ASC`,
-  ).all<TrainingRunRow>();
+  ).bind(Number(canAudit)).all<TrainingRunRow>();
 
   const wantedGames = new Set(body.games.filter(Boolean));
   const wantedRoles = new Set(body.roles);
@@ -550,7 +715,7 @@ export async function leaseNextTask(
         r.session_node === node.id &&
         r.session_id === local.session_id &&
         r.epoch === local.epoch &&
-        r.current_round === local.round,
+        (r.current_round === local.round || (deliveringRuns.has(r.id) && r.current_round + 1 === local.round)),
       );
       if (!stillOwned && !discardSessions.includes(local.run_id)) {
         discardSessions.push(local.run_id);
@@ -597,16 +762,7 @@ export async function leaseNextTask(
       });
       return otherLearnerExistsCache;
     }
-    const found = await env.DB.prepare(
-      `SELECT 1 FROM worker_nodes
-       WHERE id <> ?1 AND status <> 'quarantined' AND dispatch_json IS NOT NULL
-         AND last_seen_at >= ?2
-         AND dispatch_json LIKE '%"learner"%'
-       LIMIT 1`,
-    )
-      .bind(node.id, onlineSince(now.getTime()))
-      .first();
-    otherLearnerExistsCache = Boolean(found);
+    otherLearnerExistsCache = await otherLearnerOnline(env.DB, node.id, now.getTime());
     return otherLearnerExistsCache;
   };
   const hasOtherOnlineActor = async (run: TrainingRunRow): Promise<boolean> => {
@@ -794,7 +950,8 @@ export async function leaseNextTask(
   };
 
   // 复核一次约一分钟，排在学习前面；棋谱充足时学习任务一个接一个，排在后面就永远轮不到。
-  for (const phase of ["verify", "learn", "evaluate", "play"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
+  // 分片抽检排在评测之后、对弈之前：它不挡训练，但积压会让学习节点退回同步审计。
+  for (const phase of ["verify", "learn", "evaluate", "audit", "play"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
     const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning } = cand;
     const overrides = safeJsonParse(run.config_overrides_json);
 
@@ -814,8 +971,10 @@ export async function leaseNextTask(
       const stored = {
         ...(parent ? { parent, reply: payload } : {}),
         ...(discardSessions.length > 0 ? { discard_sessions: discardSessions } : {}),
+        ...(keptFinalizingId ? { predecessor_id: keptFinalizingId } : {}),
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
-        shards: payload.shards?.map(({ shard_id, node_id, model_rounds, rows_count }) => ({ shard_id, node_id, model_rounds, rows_count })),
+        shards: payload.shards && storedShards(payload.shards),
+        ...(payload.delta_base ? { delta_base: payload.delta_base } : {}),
         session_id: payload.session_id, upload_resume: payload.upload_resume,
         ...(payload.release_session ? { release_session: true } : {}),
         ...(kind === "learn_round" && supportsHandover ? { heartbeat_ttl_sec: LEARN_LEASE_TTL_SEC } : {}),
@@ -846,7 +1005,12 @@ export async function leaseNextTask(
              (${pendingSupply("r.id","?6")}) +
              (SELECT COALESCE(SUM(t.payload_json->>'$.estimated_rows'),0) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased' AND t.expires_at>?6) < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
-           AND (r.status = 'active' OR (r.status = 'completed' AND ?11 IS NOT NULL))
+           AND (r.status = 'active' OR (r.status = 'completed' AND (?11 IS NOT NULL OR ?12 = 'verify_shards')))
+           AND (?12 <> 'verify_shards' OR NOT EXISTS (
+             SELECT 1 FROM json_each(?5, '$.shards') j LEFT JOIN selfplay_shards s ON s.id = j.value->>'$.shard_id'
+             WHERE s.id IS NULL OR s.run_id IS NOT r.id OR s.status <> 'consumed' OR s.audit_status IS NOT 'pending'
+               OR s.id IN (SELECT k.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') k
+                 WHERE l.run_id = r.id AND l.task_kind = 'verify_shards' AND l.status = 'leased' AND l.expires_at > ?6)))
            AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
              AND (?20 = '[]' OR json_type(n.capabilities_json,'$.internal_eval') = 'true')
              AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
@@ -1178,31 +1342,8 @@ export async function leaseNextTask(
             .run();
         }
 
-        const { results: pendingShards } = await env.DB.prepare(
-          `SELECT s.*,
-             CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level FROM selfplay_shards s
-           LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
-           WHERE s.run_id = ? AND s.epoch = ? AND s.status = 'pending'
-           ORDER BY s.model_round ASC, s.created_at ASC, s.id`,
-        )
-          .bind(run.id, run.epoch)
-          .all<{
-            id: string;
-            node_id: string | null;
-            model_round: number;
-            model_rounds: string;
-            producer_epoch: number;
-            target_evals: number;
-            check_level: string;
-            object_key: string;
-            sha256: string;
-            size_bytes: number;
-            evals_spent: number;
-            games_count: number;
-            rows_count: number;
-            signature_json: string;
-            config_overrides_json: string | null;
-          }>();
+        const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, nowIso,
+          clientVersion >= PIPELINE_MIN_CLIENT_VERSION);
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
         if (isBootstrap || pendingRows >= supply.needed_rows) {
@@ -1211,57 +1352,12 @@ export async function leaseNextTask(
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
-          let uploadResume = isMilestone || targetRound === 1 || releaseSession;
-          if (!uploadResume) {
-            if (run.resume_requested_at) {
-              uploadResume = Date.now() - Date.parse(run.resume_requested_at) >= RESUME_INTERVAL_MS;
-            } else {
-              const savedAt = await env.DB.prepare("SELECT created_at FROM round_metrics WHERE run_id=? AND round=?")
-                .bind(run.id, run.latest_resume_round).first<string>("created_at");
-              uploadResume = savedAt === null || Date.now() - Date.parse(savedAt) >= RESUME_INTERVAL_MS;
-            }
-          }
-
-          const shardInputs = selectedShards.map((sh) => ({
-            shard_id: sh.id,
-            url: reference(sh.object_key),
-            sha256: sh.sha256,
-            size_bytes: sh.size_bytes,
-            model_round: sh.model_round,
-            node_id: sh.node_id,
-            producer_epoch: sh.producer_epoch,
-            model_rounds: JSON.parse(sh.model_rounds) as number[],
-            target_evals: sh.target_evals,
-            check_level: sh.check_level,
-            actor_id: sh.node_id ?? "unknown_actor",
-            evals_spent: sh.evals_spent,
-            games_count: sh.games_count,
-            rows_count: sh.rows_count,
-            signature_json: sh.signature_json,
-            ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
-          }));
-
-          const rounds = [...new Set(shardInputs.flatMap((s) => s.model_rounds))];
-          const { results: models } = await env.DB.prepare(
-            `SELECT u.round, u.object_key, u.sha256, u.size_bytes,
-                    b.object_key AS base_object_key, b.sha256 AS base_sha256, b.size_bytes AS base_size_bytes, b.round AS base_round
-             FROM uploads u
-             LEFT JOIN uploads b ON b.id = u.delta_base_key
-             WHERE u.run_id = ? AND u.kind = 'actor_model'
-               AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
-               AND u.round BETWEEN ? AND ? AND u.round IN (SELECT value FROM json_each(?))
-             ORDER BY u.round`,
-          ).bind(run.id, minModelRound, run.current_round, JSON.stringify(rounds))
-            .all<{
-              round: number;
-              object_key: string;
-              sha256: string;
-              size_bytes: number;
-              base_object_key: string | null;
-              base_sha256: string | null;
-              base_size_bytes: number | null;
-              base_round: number | null;
-            }>();
+          const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeTimerDue(env.DB, run);
+          // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向。
+          const auditors = selectedShards.some(trustedShard)
+            ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
+          const { shards: shardInputs, models, verifyModels } =
+            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditors);
           const resumeReplayChunks = !hasLocal && run.latest_resume_key
             ? (
                 await env.DB.prepare(
@@ -1287,48 +1383,15 @@ export async function leaseNextTask(
             continue;
           }
           const canChunkResume = node.minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION;
-          const canDelta =
-            node.minimum >= DELTA_MIN_CLIENT_VERSION &&
-            clientVersion >= DELTA_MIN_CLIENT_VERSION &&
-            targetRound > 1 &&
-            !isMilestone &&
-            !uploadResume &&
-            targetRound % DELTA_ANCHOR_INTERVAL !== 0 &&
-            Boolean(run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size) &&
-            run.latest_actor_anchor_round !== null &&
-            targetRound - run.latest_actor_anchor_round < DELTA_ANCHOR_INTERVAL;
+          const deltaBase = isMilestone || uploadResume ? null : deltaBaseFor(run, targetRound, node.minimum, clientVersion);
           const payload = {
             kind: "learn_round" as const,
             run: toRunSummary(run),
             from_round: run.current_round,
             target_round: targetRound,
             shards: shardInputs,
-            verify_models: models.map((m) => ({
-              round: m.round,
-              sha256: m.sha256,
-              size_bytes: m.size_bytes,
-              filename: `model_r${m.round}.pt`,
-              url: reference(m.object_key),
-              ...(m.base_object_key && m.base_sha256 && m.base_size_bytes
-                ? {
-                    delta_base: {
-                      url: reference(m.base_object_key),
-                      sha256: m.base_sha256,
-                      size_bytes: m.base_size_bytes,
-                      filename: `model_r${m.base_round ?? 0}.pt`,
-                    },
-                  }
-                : {}),
-            })),
-            ...(canDelta
-              ? {
-                  delta_base: {
-                    round: run.latest_actor_anchor_round!,
-                    sha256: run.latest_actor_anchor_sha256!,
-                    size_bytes: run.latest_actor_anchor_size!,
-                  },
-                }
-              : {}),
+            verify_models: verifyModels,
+            ...(deltaBase ? { delta_base: deltaBase } : {}),
             session_id: hasLocal ? run.session_id : null,
             upload_resume: uploadResume,
             ...(releaseSession ? { release_session: true } : {}),
@@ -1350,6 +1413,18 @@ export async function leaseNextTask(
           if (result) return result;
         }
       }
+    }
+
+    if (phase === "audit") {
+      if (!canAudit || (run.status !== "active" && run.status !== "completed")) continue;
+      const { results: rows } = await env.DB.prepare(auditBatchSql(SHARD_COLUMNS))
+        .bind(run.id, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso).all<ShardRow>();
+      if (!rows.length) continue;
+      const { shards, verifyModels } = await learnInputs(env.DB, run.id, rows, 0, run.current_round, reference);
+      const payload = { kind: "verify_shards", run: toRunSummary(run), shards, verify_models: verifyModels, config_overrides: overrides };
+      const result = await grant(payload, "evaluator", null, null);
+      if (result) return result;
+      continue;
     }
 
     // 3. Actor self-play shard generation (subject to backpressure ceiling)
@@ -1536,8 +1611,7 @@ export async function prefetchLearnInputs(
             n.status AS node_status, n.capabilities_json,
             (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum,
             COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) AS kind,
-            json_extract(l.payload_json, '$.epoch') AS lease_epoch,
-            json_extract(l.payload_json, '$.shards') AS leased_shards
+            json_extract(l.payload_json, '$.epoch') AS lease_epoch
      FROM task_leases l
      JOIN worker_nodes n ON n.id = l.node_id AND n.user_id = l.user_id
      WHERE l.id = ? AND l.node_id = ? AND l.user_id = ?`,
@@ -1555,7 +1629,6 @@ export async function prefetchLearnInputs(
       minimum: number;
       kind: string | null;
       lease_epoch: number | null;
-      leased_shards: string | null;
     }>();
 
   if (!lease) {
@@ -1672,133 +1745,199 @@ export async function prefetchLearnInputs(
       max_model_lag_rounds: number;
     }>();
 
+  // 预领到的下一轮学习租约（model_round = current_round + 2）也能预取它之后那一轮的分片。
   const nextRound = (run?.current_round ?? 0) + 1;
+  const leaseRound = lease.model_round ?? 0;
   if (
     !run ||
     run.status !== "active" ||
     run.epoch !== lease.lease_epoch ||
-    lease.model_round !== nextRound ||
-    (run.target_rounds > 0 && nextRound >= run.target_rounds)
+    (leaseRound !== nextRound && leaseRound !== nextRound + 1) ||
+    (run.target_rounds > 0 && leaseRound >= run.target_rounds)
   ) {
     return { status: 200, body: { shards: [], verify_models: [] } };
   }
 
-  const minModelRound = Math.max(0, nextRound - run.max_model_lag_rounds);
-  const { results: pendingShards } = await env.DB.prepare(
-    `SELECT s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
-            s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
-            s.config_overrides_json,
-            CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level
-     FROM selfplay_shards s
-     LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
-     WHERE s.run_id = ? AND s.status = 'pending' AND s.epoch = ? AND s.model_round >= ?
-       AND s.id NOT IN (SELECT value->>'$.shard_id' FROM json_each(COALESCE(?, '[]')))
-     ORDER BY s.model_round ASC, s.created_at ASC, s.id
-     LIMIT 32`,
-  )
-    .bind(run.id, run.epoch, minModelRound, lease.leased_shards)
-    .all<{
-      id: string;
-      node_id: string | null;
-      model_round: number;
-      model_rounds: string;
-      producer_epoch: number;
-      target_evals: number;
-      check_level: string;
-      object_key: string;
-      sha256: string;
-      size_bytes: number;
-      evals_spent: number;
-      games_count: number;
-      rows_count: number;
-      signature_json: string;
-      config_overrides_json: string | null;
-    }>();
-
+  const minModelRound = Math.max(0, leaseRound - run.max_model_lag_rounds);
+  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), false, 32);
   if (!pendingShards.length) {
     return { status: 200, body: { shards: [], verify_models: [] } };
   }
 
   const parsedRounds = pendingShards.map((sh) => JSON.parse(sh.model_rounds) as number[]);
-  const rounds = [...new Set(parsedRounds.flat())];
-  const { results: models } = rounds.length
-    ? await env.DB.prepare(
-        `SELECT u.round, u.object_key, u.sha256, u.size_bytes,
-                b.object_key AS base_object_key, b.sha256 AS base_sha256, b.size_bytes AS base_size_bytes, b.round AS base_round
-         FROM uploads u
-         LEFT JOIN uploads b ON b.id = u.delta_base_key
-         WHERE u.run_id = ? AND u.kind = 'actor_model'
-           AND u.status = 'committed' AND u.invalidated = 0 AND u.deleting = 0
-           AND u.round BETWEEN ? AND ? AND u.round IN (SELECT value FROM json_each(?))
-         ORDER BY u.round`,
-      )
-        .bind(run.id, minModelRound, nextRound, JSON.stringify(rounds))
-        .all<{
-          round: number;
-          object_key: string;
-          sha256: string;
-          size_bytes: number;
-          base_object_key: string | null;
-          base_sha256: string | null;
-          base_size_bytes: number | null;
-          base_round: number | null;
-        }>()
-    : {
-        results: [] as {
-          round: number;
-          object_key: string;
-          sha256: string;
-          size_bytes: number;
-          base_object_key: string | null;
-          base_sha256: string | null;
-          base_size_bytes: number | null;
-          base_round: number | null;
-        }[],
-      };
-
+  const { results: models } = await actorModels(env.DB, run.id, minModelRound, leaseRound, [...new Set(parsedRounds.flat())]);
+  const url = (key: string) => issueBlobDownloadUrl(env, origin, key, now);
   const [shards, verifyModels] = await Promise.all([
-    Promise.all(
-      pendingShards.map(async (sh, idx) => ({
-        shard_id: sh.id,
-        url: await issueBlobDownloadUrl(env, origin, sh.object_key, now),
-        sha256: sh.sha256,
-        size_bytes: sh.size_bytes,
-        model_round: sh.model_round,
-        node_id: sh.node_id ?? "unknown_actor",
-        producer_epoch: sh.producer_epoch,
-        model_rounds: parsedRounds[idx],
-        target_evals: sh.target_evals,
-        check_level: sh.check_level,
-        actor_id: sh.node_id ?? "unknown_actor",
-        evals_spent: sh.evals_spent,
-        games_count: sh.games_count,
-        rows_count: sh.rows_count,
-        signature_json: sh.signature_json,
-        ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
-      })),
-    ),
-    Promise.all(
-      models.map(async (m) => ({
-        round: m.round,
-        sha256: m.sha256,
-        size_bytes: m.size_bytes,
-        filename: `model_r${m.round}.pt`,
-        url: await issueBlobDownloadUrl(env, origin, m.object_key, now),
-        ...(m.base_object_key && m.base_sha256 && m.base_size_bytes
-          ? {
-              delta_base: {
-                url: await issueBlobDownloadUrl(env, origin, m.base_object_key, now),
-                sha256: m.base_sha256,
-                size_bytes: m.base_size_bytes,
-                filename: `model_r${m.base_round ?? 0}.pt`,
-              },
-            }
-          : {}),
-      })),
-    ),
+    Promise.all(pendingShards.map(async (sh) => ({ ...shardInput(sh, await url(sh.object_key)), node_id: sh.node_id ?? "unknown_actor" }))),
+    Promise.all(models.map(async (m) => modelInput(m, await url(m.object_key), m.base_object_key ? await url(m.base_object_key) : null))),
   ]);
 
   return { status: 200, body: { shards, verify_models: verifyModels } };
+}
+
+/** 这台机器上除了即将转入后台的上一轮之外，还有别的在途租约。 */
+const BACKGROUND_BUSY_SQL = `SELECT 1 FROM task_leases WHERE node_id = ?1 AND status = 'leased' AND task_kind IS NOT 'import'
+  AND id <> ?2 AND expires_at > ?3 LIMIT 1`;
+
+/**
+ * 学习预领下一轮（v14）。热会话上的 learn_round 训练快结束时预领下一轮：上一轮在后台上传、交单，
+ * GPU 接着训下一轮。只在上下两轮都能传 delta 权重时预领；条件不满足就返回 lease: null，客户端照常走 /tasks/lease。
+ * 同一份上一轮租约重复请求时，返回已经领到的那份。
+ */
+export async function leaseLookaheadLearn(
+  env: Env, origin: string, identity: Identity, parentId: string,
+  body: { node_id: string; accepted_rows?: unknown; planned_samples?: unknown },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const access = await eligibleNode(env, identity, body.node_id, ["learner"]);
+  if ("denied" in access) return access.denied;
+  const { node, capabilities } = access;
+  const accepted = body.accepted_rows, planned = body.planned_samples;
+  if (typeof accepted !== "number" || !Number.isSafeInteger(accepted) || accepted < 0 ||
+      typeof planned !== "number" || !Number.isSafeInteger(planned) || planned < 0) {
+    return { status: 400, body: { error: "invalid_lookahead_request" } };
+  }
+  const none = (reason: string) => ({ status: 200, body: { lease: null, retry_after_sec: 5, reason } });
+  const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+  const adminRoles = node.admin_roles_json ? safeJsonParse(node.admin_roles_json) : null;
+  if (clientVersion < PIPELINE_MIN_CLIENT_VERSION || (Array.isArray(adminRoles) && !adminRoles.includes("learner"))) {
+    return none("lookahead_unsupported");
+  }
+  const db = env.DB;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const replay = async () => {
+    const child = await db.prepare(
+      `SELECT id, run_id, expires_at, leased_at, payload_json->'$.reply' AS reply FROM task_leases
+       WHERE user_id = ?1 AND status = 'leased' AND expires_at > ?2 AND node_id = ?3 AND task_kind = 'learn_round'
+         AND payload_json->>'$.predecessor_id' = ?4`,
+    ).bind(identity.id, nowIso, node.id, parentId)
+      .first<{ id: string; run_id: string; expires_at: string; leased_at: string; reply: string | null }>();
+    return child?.reply
+      ? { status: 200, body: await leasedTask(env, origin, child.id, child.run_id, child.expires_at, child.leased_at, JSON.parse(child.reply)) }
+      : null;
+  };
+  const replayed = await replay();
+  if (replayed) return replayed;
+
+  const parent = await db.prepare(
+    "SELECT id, run_id, status, expires_at, model_round, task_kind, payload_json FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?",
+  ).bind(parentId, node.id, identity.id)
+    .first<{ id: string; run_id: string; status: string; expires_at: string; model_round: number | null; task_kind: string | null; payload_json: string }>();
+  if (!parent) return { status: 404, body: { error: "lease_not_found" } };
+  if (parent.status !== "leased" || parent.expires_at <= nowIso || parent.task_kind !== "learn_round") return none("predecessor_not_active");
+  const run = await db.prepare("SELECT * FROM training_runs WHERE id = ?").bind(parent.run_id).first<TrainingRunRow>();
+  const cur = safeJsonParse(parent.payload_json) as {
+    epoch?: number; session_id?: string | null; release_session?: boolean; delta_base?: unknown; predecessor_id?: string;
+    samples_per_round?: number; shards?: { rows_count: number }[];
+  };
+  if (!run || run.status !== "active") return none("run_not_active");
+  if (parent.model_round !== run.current_round + 1 || cur.epoch !== run.epoch || !cur.session_id ||
+      cur.session_id !== run.session_id || run.session_node !== node.id) {
+    return none("session_not_hot");
+  }
+  if (cur.release_session) return none("handover_round");
+  // 整台机器（不分角色）最多一份前台、一份后台租约：上一轮进入后台交付后，这台机器上不能还有别的在途租约（比如收尾中的对弈）。
+  // 写入时在 INSERT 里再原子复核一次。
+  if (await db.prepare(BACKGROUND_BUSY_SQL).bind(node.id, parent.id, nowIso).first()) return none("background_busy");
+  const targetRound = run.current_round + 2;
+  if (run.target_rounds > 0 && targetRound >= run.target_rounds) return none("final_round");
+  // 上一轮传完整权重会换锚点，下一轮手里的 delta 锚点就过期了；里程碑、存档轮和锚点轮本身也要传完整权重。
+  const deltaBase = deltaBaseFor(run, targetRound, node.minimum, clientVersion);
+  if (!cur.delta_base || !deltaBase || (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0) ||
+      await resumeTimerDue(db, run)) {
+    return none("full_model_round");
+  }
+  // 训练额度按上一轮交单后的值算；上一轮和下一轮交单时，Hub 都按已提交的额度复核。
+  const balance = run.sample_credit + accepted * run.reuse;
+  const offeredRows = (cur.shards ?? []).reduce((n, s) => n + s.rows_count, 0);
+  if (accepted > offeredRows || planned > Math.min(cur.samples_per_round ?? run.samples_per_round, balance)) {
+    return { status: 400, body: { error: "invalid_lookahead_request" } };
+  }
+  const creditAfter = Math.min(run.samples_per_round, balance - planned);
+  // 预领期间学习节点不再普通轮询：有待复核的评测就让它回去领；有别的学习节点在线时，隔一轮回去重新规划交接。
+  if (await db.prepare("SELECT 1 FROM eval_results WHERE status = 'awaiting_verification' AND rejections < 3 LIMIT 1").first()) {
+    return none("verification_pending");
+  }
+  const chained = cur.predecessor_id ? await db.prepare("SELECT 1 FROM task_leases WHERE id = ? AND task_kind = 'learn_round'")
+    .bind(cur.predecessor_id).first() : null;
+  if (chained && await otherLearnerOnline(db, node.id, now.getTime())) return none("handover_check");
+
+  // 下一轮开训时模型是 current_round + 1，太旧的分片先不选；不在这里隔离，那要等这一轮真的提交。
+  const minModelRound = Math.max(0, run.current_round + 1 - run.max_model_lag_rounds);
+  const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true);
+  if (rows.reduce((n, s) => n + s.rows_count, 0) < neededRows(run.samples_per_round, run.reuse, creditAfter)) {
+    return none("waiting_for_shards");
+  }
+  const files = new Set<string>();
+  const reference = (key: string) => (files.add(key), key);
+  const auditors = rows.some(trustedShard) ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
+  const { shards, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditors);
+  const overrides = safeJsonParse(run.config_overrides_json);
+  const payload = {
+    kind: "learn_round" as const,
+    // 摘要按上一轮交单后的状态预估；训练额度以会话里上一轮实际剩下的为准（sample_credit_from_session）。
+    run: { ...toRunSummary(run), current_round: run.current_round + 1, sample_credit: creditAfter, total_rows: run.total_rows + accepted },
+    from_round: run.current_round + 1,
+    target_round: targetRound,
+    shards,
+    verify_models: verifyModels,
+    delta_base: deltaBase,
+    session_id: run.session_id,
+    upload_resume: false,
+    ...(node.minimum >= DELTA_MIN_CLIENT_VERSION ? { chunked_resume: true } : {}),
+    resume_download: null,
+    is_milestone: false,
+    config_overrides: overrides,
+    sample_credit_from_session: true,
+  };
+  const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+  const expiresIso = new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString();
+  const stored = {
+    kind: payload.kind, epoch: run.epoch, files: [...files], shards: storedShards(shards), session_id: run.session_id,
+    upload_resume: false, heartbeat_ttl_sec: LEARN_LEASE_TTL_SEC, is_milestone: false, config_overrides: overrides,
+    samples_per_round: run.samples_per_round, reuse: run.reuse, delta_base: deltaBase, predecessor_id: parent.id, reply: payload,
+  };
+  // 写入当刻复核：上一轮仍是这台机器热会话上唯一在途的学习租约、锚点和训练参数没变、分片仍待吸收且不和上一轮重叠。
+  const [inserted] = await db.batch<{ leased_at: string }>([
+    db.prepare(
+      `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
+          payload_json, leased_at, heartbeat_at, expires_at, driver, task_kind, wait_reason, versions_json)
+       SELECT ?1, r.id, n.id, p.user_id, 'learner', 'leased', ?4, NULL, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+         strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?6, cur.driver, 'learn_round', n.wait_reason, ?7
+       FROM training_runs r JOIN task_leases cur ON cur.run_id = r.id, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+       WHERE cur.id = ?2 AND r.id = ?3 AND n.id = ?8 AND cur.node_id = n.id AND n.current_lease_id IS cur.id
+         AND cur.status = 'leased' AND cur.expires_at > ?9 AND cur.task_kind = 'learn_round'
+         AND cur.model_round = r.current_round + 1 AND ?4 = r.current_round + 2
+         AND r.epoch = json_extract(?5, '$.epoch') AND cur.payload_json->>'$.epoch' = r.epoch
+         AND cur.payload_json->>'$.session_id' = r.session_id AND r.session_node = n.id
+         AND COALESCE(cur.payload_json->>'$.release_session', 0) = 0 AND cur.payload_json->'$.delta_base' IS NOT NULL
+         AND r.status = 'active' AND r.verification_pause_reason IS NULL
+         AND (r.target_rounds = 0 OR ?4 < r.target_rounds) AND (r.milestone_interval = 0 OR ?4 % r.milestone_interval <> 0)
+         AND r.latest_actor_anchor_sha256 IS json_extract(?5, '$.delta_base.sha256')
+         AND r.samples_per_round = json_extract(?5, '$.samples_per_round') AND r.reuse = json_extract(?5, '$.reuse')
+         AND json(r.config_overrides_json) = json(json_extract(?5, '$.config_overrides'))
+         AND NOT EXISTS (SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
+           AND l.task_kind = 'learn_round' AND l.id <> cur.id)
+         AND NOT EXISTS (SELECT 1 FROM task_leases l WHERE l.node_id = n.id AND l.status = 'leased' AND l.task_kind IS NOT 'import'
+           AND l.id <> cur.id AND l.expires_at > ?9)
+         AND NOT EXISTS (SELECT 1 FROM json_each(?5, '$.shards') j LEFT JOIN selfplay_shards s ON s.id = j.value->>'$.shard_id'
+           WHERE s.id IS NULL OR s.status <> 'pending' OR s.epoch <> r.epoch
+             OR s.id IN (SELECT k.value->>'$.shard_id' FROM json_each(cur.payload_json, '$.shards') k))
+         AND NOT EXISTS (SELECT 1 FROM json_each(?5, '$.files') f LEFT JOIN uploads u ON u.id = f.value
+           WHERE u.id IS NULL OR u.status <> 'committed' OR u.deleting = 1)
+         AND n.status <> 'quarantined' AND p.approval_status = 'approved' AND p.verification_reason IS NULL
+         AND (p.role = 'admin' OR p.can_learn)
+         AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
+       RETURNING leased_at`,
+    ).bind(leaseId, parent.id, run.id, targetRound, JSON.stringify(stored), expiresIso, JSON.stringify(versions(capabilities)), node.id, nowIso),
+    db.prepare(
+      `UPDATE worker_nodes SET current_lease_id = ?1, last_seen_at = CASE WHEN last_seen_at < ?2 THEN ?2 ELSE last_seen_at END
+       WHERE id = ?3 AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?1)`,
+    ).bind(leaseId, nowIso, node.id),
+  ]);
+  const granted = inserted.results[0];
+  if (!granted) return (await replay()) ?? none("lookahead_unavailable");
+  return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, expiresIso, granted.leased_at, payload) };
 }
 
 async function unavailableArtifact(db: D1Database, leaseId: string, error: Record<string, unknown>) {
@@ -1813,7 +1952,8 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
   const receipt = {
     ...extraReceipt,
     ...(next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
-      driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions } } : {}),
+      driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions,
+      finalizing_lease_id: next.finalizing_lease_id } } : {}),
   };
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
@@ -1870,7 +2010,6 @@ export async function completeLease(
   const kind = String(rep.kind ?? "");
   const payload = JSON.parse(lease.payload_json);
   const db = env.DB;
-  const elapsed = Math.max(0.001, (Date.parse(nowIso) - Date.parse(lease.leased_at)) / 1000);
   const selfCheckSec = rep.self_check_sec;
   if (selfCheckSec !== undefined && (typeof selfCheckSec !== "number" || !Number.isFinite(selfCheckSec) || selfCheckSec < 0)) {
     return { status: 400, body: { error: "invalid_self_check_sec" } };
@@ -2042,8 +2181,33 @@ export async function completeLease(
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] },timingsJson,selfCheck,body.next);
   }
 
+  if (kind === "verify_shards_done" && payload.kind === "verify_shards") {
+    const offered: OfferedShard[] = payload.shards;
+    const rules = GAME_CATALOG.find((g) => g.game_id === run.game)!.rule_variants;
+    const verdicts = shardVerdicts(rep.shard_verdicts, offered, rules.length > 1 ? rules : ["standard"]);
+    if (rep.epoch !== payload.epoch || typeof rep.wall_sec !== "number" || !Number.isFinite(rep.wall_sec) || rep.wall_sec < 0 ||
+        !verdicts || verdicts.some((v) => v.outcome === "deferred")) {
+      return { status: 400, body: { error: "invalid_shard_verdicts" } };
+    }
+    const pending = await db.prepare(
+      `SELECT id FROM selfplay_shards WHERE id IN (SELECT value FROM json_each(?)) AND status = 'consumed' AND audit_status = 'pending'`,
+    ).bind(JSON.stringify(offered.map((s) => s.shard_id))).all<{ id: string }>();
+    const stillPending = new Set(pending.results.map((r) => r.id));
+    return finishLease(db, lease.id, nowIso, [
+      db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?").bind(rep.wall_sec, nowIso, identity.id),
+      ...settleAudit(db, run.id, verdicts, offered, stillPending),
+    ], { ok: true, quarantined_shards: verdicts.filter((v) => v.outcome === "rejected" && stillPending.has(v.shard_id)).map((v) => v.shard_id) },
+    timingsJson, selfCheck, body.next);
+  }
+
   if (kind === "learn_done" && payload.kind === "learn_round") {
     const newRound = lease.model_round!;
+    // 预领的下一轮要等上一轮先交单成功。前驱是后台收尾的对弈租约时只用于计时去重，不必等。
+    if (payload.predecessor_id && await db.prepare(
+      "SELECT 1 FROM task_leases WHERE id = ? AND task_kind = 'learn_round' AND status <> 'completed'",
+    ).bind(payload.predecessor_id).first()) {
+      return { status: 409, body: { error: "predecessor_not_completed" } };
+    }
     if (run.current_round !== newRound - 1) {
       return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
@@ -2095,7 +2259,13 @@ export async function completeLease(
     const leasedReuse = payload.reuse ?? payload.run?.reuse ?? payload.reply?.run?.reuse ?? run.reuse;
     const leasedBalance = run.sample_credit + rowsAdded * leasedReuse;
     if (samplesTrained > Math.min(leasedSamples, leasedBalance)) return { status: 400, body: { error: "training_credit_exceeded" } };
-    const credit = Math.min(run.samples_per_round, leasedBalance - samplesTrained);
+    // 已经预领的下一轮按它领取时的每轮样本数训练（sample_credit_from_session），结转额度不能低于这份承诺；
+    // 没有预领时按当前配置截断，在线调低的上限从下一次正常领取起生效。
+    const promised = await db.prepare(
+      `SELECT MAX(payload_json->>'$.samples_per_round') AS samples FROM task_leases
+       WHERE run_id = ?1 AND status = 'leased' AND task_kind = 'learn_round' AND payload_json->>'$.predecessor_id' = ?2`,
+    ).bind(run.id, lease.id).first<number | null>("samples");
+    const credit = Math.min(Math.max(run.samples_per_round, promised ?? 0), leasedBalance - samplesTrained);
 
     const newTotalEvals = run.total_evals + evalsAdded;
     const newTotalGames = run.total_games + gamesAdded;
@@ -2103,15 +2273,17 @@ export async function completeLease(
     const newTotalFlops = run.total_flops + flopsAdded;
     const nextRunStatus = run.target_rounds > 0 && newRound >= run.target_rounds ? "completed" : run.status;
 
-    const observations = await db.prepare(`SELECT id,credited,node_id,rows_count,model_round,telemetry_json FROM selfplay_shards
+    const observations = await db.prepare(`SELECT id,credited,audit_status,node_id,rows_count,model_round,telemetry_json FROM selfplay_shards
       WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(offered.map(s=>s.shard_id)))
-      .all<{id:string;credited:number;node_id:string;rows_count:number;model_round:number;telemetry_json:string|null}>();
+      .all<{id:string;credited:number;audit_status:string|null;node_id:string;rows_count:number;model_round:number;telemetry_json:string|null}>();
     const byId = new Map(observations.results.map(s=>[s.id,s]));
     const actors = summarizeActors(ingested.map(v=>({...byId.get(v.shard_id)!,evals_verified:v.evals_verified,games_verified:v.games_verified})),run.current_round);
     const roundTelemetry=JSON.stringify({learner:telemetry,actors,before_learning:run.learned_at
       ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null});
     const retryOverhead = timings?.deliver_retries?.seconds ?? 0;
-    const cleanElapsed = Math.max(0.001, elapsed - retryOverhead);
+    // 预领的租约在上一轮交单前就领到了，用时从上一轮交单算起。
+    const learnStart = Math.max(Date.parse(lease.leased_at), run.learned_at ? Date.parse(run.learned_at) : 0);
+    const cleanElapsed = Math.max(0.001, (Date.parse(nowIso) - learnStart) / 1000 - retryOverhead);
     const isColdStartRound = payload.session_id === null && newRound > 1;
     const coldOverhead =
       (timings?.download ?? 0) +
@@ -2124,9 +2296,13 @@ export async function completeLease(
         : null
       : cleanElapsed;
     const roundSpeedSample = learnerSpeedSample ?? cleanElapsed;
+    // 计功（credited）和计证据（audit_status 已定）分开记：回退前还在等抽检的分片计过功，但证据从未记过。
     const stmts = [
       up.commit,
-      ...recordVerdicts(db, verdicts, offered, newRound, run.id, new Set(observations.results.filter(s=>s.credited).map(s=>s.id))),
+      ...recordVerdicts(db, verdicts, offered, newRound, run.id, {
+        credited: new Set(observations.results.filter(s=>s.credited).map(s=>s.id)),
+        audited: new Set(observations.results.filter(s=>s.audit_status==="passed"||s.audit_status==="rejected").map(s=>s.id)),
+      }),
       ...(learnerSpeedSample !== null ? [recordLearnerSpeed(db, run.id, lease.node_id, learnerSpeedSample)] : []),
     ];
     const releaseOnSyncResume = Boolean(resumeArt && payload.release_session);

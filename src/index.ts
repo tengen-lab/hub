@@ -39,7 +39,7 @@ import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
 import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, releaseLadderLeases, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
-import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
+import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseLookaheadLearn, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import { downloadRelease } from "./releases";
@@ -376,15 +376,30 @@ function validExcludedRuns(value: unknown) {
   return value === undefined || (Array.isArray(value) && value.length <= 100 && value.every(id => typeof id === "string"));
 }
 
+const validFinalizingLease = (value: unknown) => value == null || (typeof value === "string" && value.length <= 64);
+
 app.post("/api/v1/tasks/lease", async (c) => {
   const body = await readJson<LeaseRequest>(c.req.raw);
   if (!body?.node_id || !Array.isArray(body.roles) || !Array.isArray(body.games)) return c.json({ error: "Invalid lease request" }, 400);
   if (!validExcludedRuns(body.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
+  if (!validFinalizingLease(body.finalizing_lease_id)) return c.json({ error: "invalid_finalizing_lease_id" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;
   const res = await leaseNextTask(c.env, origin, c.get("identity"), body, null, c.get("leaseReceivedAt"));
   const lease=res.body.lease as {lease_id?:string}|null;
   identify(body.node_id,lease?.lease_id);
   if(res.status===200 && lease===null) requestLog.getStore()!.quiet=true;
+  return Response.json(res.body, { status: res.status });
+});
+
+// 学习预领下一轮（v14）：常驻会话上的学习租约快训完时领下一轮，上一轮在后台交单。
+app.post("/api/v1/tasks/:id/lookahead", async (c) => {
+  const body = await readJson<{ node_id?: string; accepted_rows?: unknown; planned_samples?: unknown }>(c.req.raw);
+  if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
+  const res = await leaseLookaheadLearn(c.env, new URL(c.env.BETTER_AUTH_URL).origin, c.get("identity"), c.req.param("id"),
+    { ...body, node_id: body.node_id });
+  const lease = res.body.lease as { lease_id?: string } | null | undefined;
+  identify(body.node_id, lease?.lease_id);
+  if (res.status === 200 && lease === null) requestLog.getStore()!.quiet = true;
   return Response.json(res.body, { status: res.status });
 });
 
@@ -431,6 +446,7 @@ app.post("/api/v1/tasks/:id/complete", async (c) => {
     return c.json({ error: "invalid_next_request" }, 400);
   }
   if (!validExcludedRuns(body.next?.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
+  if (!validFinalizingLease(body.next?.finalizing_lease_id)) return c.json({ error: "invalid_finalizing_lease_id" }, 400);
   const identity = c.get("identity");
   const res = await completeLease(c.env, identity, c.req.param("id"), body);
   let requested = body.next;

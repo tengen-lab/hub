@@ -11,6 +11,13 @@ import { IDLE_OPPONENT, matchesForRow, samplesForRow } from "./strength";
 import { activeLadderNodes, applyLadderPresence, compareNodePresence } from "./public-ladder";
 import type { Env } from "./types";
 
+/**
+ * 在途租约 l 的计时起点。和同一台机器上重叠的前驱（predecessor_id）只计一次：从前驱实际计费的终点算起，
+ * 前驱已交单或失败取 completed_at，否则取最后一次心跳。与 account_finished_lease 触发器的规则一致。
+ */
+const LIVE_LEASE_START = `MAX(l.leased_at, COALESCE((SELECT CASE WHEN p.status IN ('completed','failed') THEN p.completed_at ELSE p.heartbeat_at END
+               FROM task_leases p WHERE p.id = json_extract(l.payload_json, '$.predecessor_id')), ''))`;
+
 const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
   WHEN e.status IN ('running','verifying') AND NOT EXISTS(SELECT 1 FROM task_leases t WHERE t.run_id=e.run_id
     AND t.role=CASE WHEN e.status='running' THEN 'evaluator' ELSE 'learner' END AND t.evaluation_id=e.id AND t.status='leased'
@@ -97,7 +104,7 @@ export async function getDashboardOverview(env: Env) {
            SELECT gpu_name, leases, seconds FROM run_usage
            UNION ALL
            SELECT COALESCE(NULLIF(TRIM(w.gpu_name), ''), 'CPU') AS gpu_name, 1,
-             MAX(0, (julianday(l.heartbeat_at) - julianday(l.leased_at)) * 86400)
+             MAX(0, (julianday(l.heartbeat_at) - julianday(${LIVE_LEASE_START})) * 86400)
            FROM task_leases l
            LEFT JOIN worker_nodes w ON w.id = l.node_id
            WHERE l.status = 'leased'
@@ -342,7 +349,7 @@ export async function getRunDetail(env: Env, runId: string) {
         SELECT gpu_name,role,status,leases,seconds FROM run_usage WHERE run_id=?1
         UNION ALL SELECT COALESCE(NULLIF(TRIM(w.gpu_name), ''), 'CPU') AS gpu_name,
           l.role,CASE WHEN l.expires_at<=?2 THEN 'expired' ELSE 'leased' END,1,
-          MAX(0,(julianday(l.heartbeat_at)-julianday(l.leased_at))*86400)
+          MAX(0,(julianday(l.heartbeat_at)-julianday(${LIVE_LEASE_START}))*86400)
           FROM task_leases l LEFT JOIN worker_nodes w ON w.id=l.node_id WHERE l.run_id=?1 AND l.status='leased'
        ) GROUP BY gpu_name,role,status`,
     ).bind(runId,new Date().toISOString())

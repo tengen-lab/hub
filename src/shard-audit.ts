@@ -1,0 +1,100 @@
+// 旁路抽检：受信生产者的分片先由学习节点吸收（只做 CPU 检查和根前向），审计树和 research 交给评测机事后补做。
+import { onlineSince } from "./timing";
+import type { TrainingRunRow } from "./types";
+import { assessEvidence, type OfferedShard } from "./verification";
+
+/** 积压超过任一上限就退回学习节点同步审计，让文件保护和抽检延迟都有上界。 */
+const MAX_PENDING_AUDITS = 64;
+const MAX_AUDIT_AGE_MS = 30 * 60_000;
+/** 一次抽检租约最多带几份分片。 */
+export const AUDIT_BATCH_SHARDS = 8;
+
+export interface AuditCandidate {
+  node_id: string | null;
+  credited: number;
+  check_level: string;
+  producer_role?: string | null;
+}
+
+/**
+ * 这条线现在能否把抽检延后。能的话返回在线、可派抽检的评测机，否则返回 null。
+ * 评测机要求：账号可评测、节点未停用且未被管理员禁做评测、新版客户端、带 Python、支持这个棋种，
+ * 最近一次领任务时没有把这条线排除在外，也没有占着学习会话（学习节点忙着训练时轮不到抽检）。
+ */
+export async function auditDeferral(db: D1Database, run: TrainingRunRow, nowMs: number, minVersion: number): Promise<Set<string> | null> {
+  const row = await db.prepare(
+    `SELECT (SELECT COUNT(*) FROM selfplay_shards WHERE run_id=?1 AND audit_status='pending') AS backlog,
+       (SELECT MIN(created_at) FROM selfplay_shards WHERE run_id=?1 AND audit_status='pending') AS oldest,
+       (SELECT json_group_array(e.id) FROM eligible_evaluators e JOIN worker_nodes n ON n.id=e.id
+        WHERE e.last_seen_at>=?2 AND COALESCE(e.capabilities_json->>'$.client_version',0)>=?3
+          AND NOT EXISTS (SELECT 1 FROM training_runs t WHERE t.session_node=e.id)
+          AND json_type(e.capabilities_json,'$.python_available')='true'
+          AND (COALESCE(json_array_length(e.capabilities_json,'$.supported_games'),0)=0
+            OR ?4 IN (SELECT value FROM json_each(e.capabilities_json,'$.supported_games')))
+          AND (n.admin_roles_json IS NULL OR 'evaluator' IN (SELECT value FROM json_each(n.admin_roles_json)))
+          AND (n.dispatch_json IS NULL OR ('evaluator' IN (SELECT value FROM json_each(n.dispatch_json,'$.roles'))
+            AND COALESCE(n.dispatch_json->>'$.run_id',?1)=?1 AND COALESCE(n.dispatch_json->>'$.driver','pytorch')='pytorch'
+            AND ?1 NOT IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.exclude_runs','[]')))
+            AND (COALESCE(json_array_length(n.dispatch_json,'$.games'),0)=0 OR ?4 IN (SELECT value FROM json_each(n.dispatch_json,'$.games')))))
+       ) AS auditors`,
+  ).bind(run.id, onlineSince(nowMs), minVersion, run.game).first<{ backlog: number; oldest: string | null; auditors: string }>();
+  if (!row || row.backlog >= MAX_PENDING_AUDITS || (row.oldest !== null && nowMs - Date.parse(row.oldest) >= MAX_AUDIT_AGE_MS)) return null;
+  const auditors = new Set(JSON.parse(row.auditors) as string[]);
+  return auditors.size ? auditors : null;
+}
+
+/**
+ * 只延后管理员节点、未被对比标记、第一次计功的分片，而且要有生产者以外的评测机能审它。
+ * 回退后重新吸收的分片已经计过功，证据也只在第一次计入，照旧在学习节点上同步审计。
+ */
+export const trustedShard = (s: AuditCandidate) => s.credited === 0 && s.producer_role === "admin" && s.check_level === "normal";
+export function deferrable(s: AuditCandidate, auditors: Set<string> | null) {
+  return auditors !== null && trustedShard(s) && [...auditors].some((id) => id !== s.node_id);
+}
+
+/**
+ * 等抽检、没有被别的抽检租约拿走、也不是这台机器（普通账号：这个账号）自己产出的分片。
+ * 分片文件或所用权重（连同 delta 锚点）失效时，claim_artifact_deletion 和 rollback_training 在写入当刻清掉 audit_status，这里只认标记。
+ */
+export function auditBatchSql(columns: string) {
+  return `SELECT ${columns} FROM selfplay_shards s
+     LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
+     WHERE s.run_id = ?1 AND s.audit_status = 'pending' AND s.status = 'consumed'
+       AND s.node_id IS NOT ?2 AND (?3 OR s.user_id <> ?4)
+       AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
+         WHERE l.run_id = ?1 AND l.task_kind = 'verify_shards' AND l.status = 'leased' AND l.expires_at > ?5)
+     ORDER BY s.created_at, s.id LIMIT ${AUDIT_BATCH_SHARDS}`;
+}
+
+type AuditVerdict = {
+  shard_id: string;
+  outcome: "ingested" | "rejected" | "deferred";
+  reason_code?: string;
+  reason: string | null;
+  log_e: number | null;
+};
+
+/**
+ * 抽检结果落库。分片在学习时已经计过功，这里不再计功，只更新抽检状态与 log_e，并把证据记到生产节点。
+ * 未通过的分片改为隔离，回退时就不会被重新吸收。stillPending 是交单时仍在等抽检的分片；
+ * 回退会同时取消抽检租约，所以批量写入时这些分片仍在等抽检。
+ */
+export function settleAudit(db: D1Database, runId: string, verdicts: AuditVerdict[], offered: OfferedShard[], stillPending: Set<string>) {
+  const live = verdicts.map((v, i) => ({ ...v, node_id: offered[i].node_id })).filter((v) => stillPending.has(v.shard_id));
+  if (!live.length) return [];
+  const json = JSON.stringify(live);
+  return [
+    // 通过的分片不改 status：ingest_pending_shard 只允许从待吸收改成已吸收。
+    db.prepare(`UPDATE selfplay_shards AS s SET audit_status = 'passed', log_e = v.value->>'$.log_e'
+      FROM json_each(?1) v WHERE s.id = v.value->>'$.shard_id' AND v.value->>'$.outcome' = 'ingested'
+        AND s.status = 'consumed' AND s.audit_status = 'pending'`).bind(json),
+    db.prepare(`UPDATE selfplay_shards AS s SET status = 'quarantined', audit_status = 'rejected', verdict = 'rejected',
+        reason_code = v.value->>'$.reason_code', verdict_reason = v.value->>'$.reason',
+        quarantine_reason = COALESCE(v.value->>'$.reason', '抽检未通过'), log_e = v.value->>'$.log_e'
+      FROM json_each(?1) v WHERE s.id = v.value->>'$.shard_id' AND v.value->>'$.outcome' = 'rejected'
+        AND s.status = 'consumed' AND s.audit_status = 'pending'`).bind(json),
+    // 按分片顺序记证据，和学习节点同步审计时一样。
+    ...live.flatMap((v) => assessEvidence(db, v.node_id, runId, `分片 ${v.shard_id} 抽检：${v.reason ?? "统计校验"}`,
+      v.outcome === "ingested" ? null : v.reason_code, v.log_e)),
+  ];
+}
