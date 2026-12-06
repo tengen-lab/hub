@@ -24,8 +24,24 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
+      - id: nm-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: hub-nm-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+      - name: Run typecheck, build, and tests in parallel
+        run: |
+          set -euo pipefail
+          npm run typecheck &
+          p_tc=$!
+          npm run build &
+          p_build=$!
+          npm test &
+          p_test=$!
+          rc=0
+          wait "$p_tc" || rc=1
+          wait "$p_build" || rc=1
+          wait "$p_test" || rc=1
+          exit "$rc"
