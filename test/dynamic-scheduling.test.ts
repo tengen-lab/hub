@@ -343,6 +343,40 @@ describe("dynamic cluster planner (unit)", () => {
     const plain = { ...ladder, ladder: false };
     expect(plan(plain, [plain, spare, learnerNode]).shouldYield).toBe(true);
     expect(plan(spare, [plain, spare, learnerNode]).shouldYield).toBe(false);
+
+    // Even past the 15-minute timeout, a slow evaluator still yields to a >=2x faster zero-cost idle evaluator.
+    expect(plan(ladder, [ladder, spare, learnerNode], 900).shouldYield).toBe(true);
+
+    // Pure evaluators do not consume self-play capacity and expand concurrency when >=2 evals are pending,
+    // even if actor supplyRatio < 1.25; actor+evaluator nodes still stay capped at 1.
+    const actorEval = makeNode({ id: "actor-eval", gpu_name: "NVIDIA RTX 2080 Ti", roles: ["actor", "evaluator"], can_play_external: true, actor_rows_per_sec: 120, eval_rate: 1200 });
+    const pureCluster = [learnerNode, actorEval, spare];
+    const purePlan = planEvaluation({
+      requestingNode: spare, allNodes: pureCluster, runStatus: "active", activeEvalCount: 1, pendingEvalCount: 2,
+      rowsPerRound: 16384, roundSeconds: 52, priors, reservedLearnerId: "4070tis", ladderNodeCount: 0,
+    });
+    expect(purePlan.maxConcurrency).toBe(2);
+    expect(purePlan.shouldYield).toBe(false);
+    const actorEvalPlan = planEvaluation({
+      requestingNode: actorEval, allNodes: pureCluster, runStatus: "active", activeEvalCount: 1, pendingEvalCount: 2,
+      rowsPerRound: 16384, roundSeconds: 52, priors, reservedLearnerId: "4070tis", ladderNodeCount: 0,
+    });
+    expect(actorEvalPlan.maxConcurrency).toBe(1);
+    expect(actorEvalPlan.shouldYield).toBe(true);
+
+    // Adding 3-4 extra GPUs (supplyRatio >= 1.75) with >= 4 pending evals scales mixed actor+evaluator concurrency up to 4.
+    const extraGpus = [
+      learnerNode,
+      makeNode({ id: "g1", gpu_name: "NVIDIA L4", roles: ["actor", "evaluator"], can_play_external: true, actor_rows_per_sec: 200 }),
+      makeNode({ id: "g2", gpu_name: "NVIDIA L4", roles: ["actor", "evaluator"], can_play_external: true, actor_rows_per_sec: 200 }),
+      makeNode({ id: "g3", gpu_name: "NVIDIA L4", roles: ["actor", "evaluator"], can_play_external: true, actor_rows_per_sec: 200 }),
+    ];
+    const scaledPlan = planEvaluation({
+      requestingNode: extraGpus[1], allNodes: extraGpus, runStatus: "active", activeEvalCount: 2, pendingEvalCount: 4,
+      rowsPerRound: 16384, roundSeconds: 52, priors, reservedLearnerId: "4070tis", ladderNodeCount: 0,
+    });
+    expect(scaledPlan.maxConcurrency).toBe(4);
+    expect(scaledPlan.shouldYield).toBe(false);
   });
 
   it("sizes big-VRAM learner gap shards cleanly without wasteful 3s micro-shards", () => {

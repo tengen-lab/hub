@@ -499,8 +499,10 @@ export function planLearner(input: {
   };
 }
 
-/** 评测已经排了这么久还没人接时，不再让给更便宜的机器，谁来谁做。 */
+/** 评测已经排了这么久还没人接时，不再让给同样要抢占自对弈算力的机器，谁来谁做。 */
 export const EVAL_YIELD_MAX_WAIT_SEC = 900;
+/** 超时等待后，场上若有不占自对弈/天梯产能且速度至少快这么多的空闲评测机，慢卡仍让给它。 */
+export const EVAL_FAST_IDLE_RATIO = 2;
 
 /**
  * 一台机器接这次评测的代价：做完要多久 × 这段时间它让出的其他工作占集群的份额。
@@ -572,17 +574,31 @@ export function planEvaluation(input: {
     .reduce((sum, n) => sum + estimateActorRowsPerSec(n, input.priors), 0);
   const supplyRatio = nonLearnerActorRps / Math.max(1, input.rowsPerRound * learnerRate);
 
-  const maxConcurrency =
-    totalOnline >= 4 && supplyRatio >= 1.25 && input.pendingEvalCount >= 3 ? 2 : 1;
-
-  if (input.activeEvalCount >= maxConcurrency) {
-    return { maxConcurrency, shouldYield: true };
-  }
-
   const canRunThisEval = (n: ClusterNode) =>
     n.can_evaluate &&
     n.roles.includes("evaluator") &&
     (n.can_evaluate_current ?? (n.can_play_external || n.internal_eval));
+
+  const isPureEvaluator = (n: ClusterNode) =>
+    canRunThisEval(n) &&
+    !n.roles.includes("actor") &&
+    n.id !== input.reservedLearnerId &&
+    !n.holds_other_session &&
+    !n.ladder;
+
+  const pureEvaluatorCount = input.allNodes.filter(isPureEvaluator).length;
+  const actorConcurrency =
+    totalOnline >= 4 && supplyRatio >= 1.25 && input.pendingEvalCount >= 3
+      ? Math.min(input.pendingEvalCount, 4, 1 + Math.floor((supplyRatio - 1) / 0.25))
+      : 1;
+  const maxConcurrency =
+    isPureEvaluator(input.requestingNode) && input.pendingEvalCount >= 2
+      ? Math.min(input.pendingEvalCount, Math.max(2, pureEvaluatorCount, actorConcurrency))
+      : actorConcurrency;
+
+  if (input.activeEvalCount >= maxConcurrency) {
+    return { maxConcurrency, shouldYield: true };
+  }
 
   // 能接手的机器：空闲的，或只在做自对弈的（做完这一批就能来领）。
   const takers = input.allNodes.filter(
@@ -596,9 +612,13 @@ export function planEvaluation(input: {
   const costs = evalCosts(input.allNodes, input.priors, input.reservedLearnerId, input.ladderNodeCount);
   const own = costs.get(input.requestingNode.id)!;
   const waitedTooLong = (input.pendingSec ?? 0) >= EVAL_YIELD_MAX_WAIT_SEC;
-  // 明显更便宜的机器在，就让给它；都不让出别的工作时，让给明显更快、正空着的那台。
-  const hasCheaperPeer = !waitedTooLong && takers.some((peer) => {
+  // 有不占自对弈/天梯产能且明显更快的空闲评测机时始终让给它；其余情况只在未超时前让给代价更低的节点。
+  const hasCheaperPeer = takers.some((peer) => {
     const theirs = costs.get(peer.id)!;
+    if (theirs.cost === 0 && !peer.busy && theirs.seconds * EVAL_FAST_IDLE_RATIO <= own.seconds) {
+      return true;
+    }
+    if (waitedTooLong) return false;
     if (own.cost > 0) return theirs.cost * EVAL_YIELD_MIN_RATIO <= own.cost;
     return theirs.cost === 0 && !peer.busy && theirs.seconds * EVAL_YIELD_MIN_RATIO <= own.seconds;
   });
