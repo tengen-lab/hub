@@ -72,18 +72,33 @@ export function ZoomOut({ rounds, onReset }: { rounds: Span; onReset(): void }) 
 }
 
 const PAD = { l: 54, r: 22, t: 16, b: 36 };
+/** 刻度疏密跟着图的大小走：纵轴大约每这么多像素一条线，横轴大约每这么多像素一个刻度 */
+const Y_TICK_PX = 28;
+const X_TICK_PX = 130;
 /** 横向拖动超过这么多像素才算选一段，避免误点 */
 const MIN_DRAG = 8;
 
+/**
+ * 大约 count 格的整齐刻度。间隔取 1、2、2.5、5 乘 10 的幂里最接近的一档，
+ * 不总往大里取：总往大取时，刻度常常只剩想要的一半。minStep 给了时间隔是它的整数倍。
+ */
 export function niceTicks(lo: number, hi: number, count: number, minStep = 0) {
-  const step0 = Math.max((hi - lo || 1) / count, minStep);
+  const step0 = Math.max((hi - lo || 1) / Math.max(1, count), minStep);
   const mag = 10 ** Math.floor(Math.log10(step0));
-  const step =
-    (minStep ? [1, 2, 5, 10] : [1, 2, 2.5, 5, 10]).map((m) => m * mag).find((s) => s >= step0) ?? 10 * mag;
-  const out: number[] = [];
-  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-6; v += step)
-    out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
-  return out;
+  const off = (s: number) => Math.abs(Math.log(s / step0));
+  const steps = [0.5, 1, 2, 2.5, 5, 10]
+    .map((m) => m * mag)
+    .filter((s) => !minStep || (s >= minStep && Number.isInteger(Math.round((s / minStep) * 1e9) / 1e9)))
+    .sort((a, b) => off(a) - off(b));
+  // 用格数乘间隔，不累加，免得出现 0.30000000000000004
+  const at = (step: number) => {
+    const out: number[] = [];
+    for (let k = Math.ceil(lo / step - 1e-9); k * step <= hi + step * 1e-6; k++) out.push(Number((k * step).toPrecision(12)) || 0);
+    return out;
+  };
+  // 最接近的一档只落下一个刻度时（窄图常见），退到能落下两个的一档
+  const fits = steps.find((s) => s <= step0 * 2.5 && at(s).length >= 2);
+  return at(fits ?? steps[0]);
 }
 
 function logTicks(lo: number, hi: number) {
@@ -147,8 +162,8 @@ function layout(spec: ChartSpec, w: number, h: number) {
     Y,
     at: (px: number) => x0 + ((px - PAD.l) / (w - PAD.l - PAD.r)) * (x1 - x0),
     bottom,
-    yTicks: log ? logTicks(y0, y1) : niceTicks(y0, y1, 4),
-    xTicks: niceTicks(x0, x1, w < 420 ? 3 : 5, spec.xInt ? 1 : 0),
+    yTicks: log ? logTicks(y0, y1) : niceTicks(y0, y1, Math.max(2, (bottom - PAD.t) / Y_TICK_PX)),
+    xTicks: niceTicks(x0, x1, Math.max(2, (w - PAD.l - PAD.r) / X_TICK_PX), spec.xInt ? 1 : 0),
     refVisible: spec.refLine !== undefined && spec.refLine.y >= y0 && spec.refLine.y <= y1,
     notes: (spec.notes ?? []).filter((n) => n.x >= x0 && n.x <= x1),
   };
