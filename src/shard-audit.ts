@@ -1,6 +1,6 @@
 // 旁路抽检：受信生产者的分片先由学习节点吸收（只做 CPU 检查和根前向），审计树和 research 交给评测机事后补做。
 import { onlineSince } from "./timing";
-import type { TrainingRunRow } from "./types";
+import type { TrainingRunRow, VerificationMode } from "./types";
 import { assessEvidence, type OfferedShard } from "./verification";
 
 /** 积压超过任一上限就退回学习节点同步审计，让文件保护和抽检延迟都有上界。 */
@@ -49,6 +49,9 @@ export async function auditDeferral(db: D1Database, run: TrainingRunRow, nowMs: 
  * 只延后管理员节点、未被对比标记、第一次计功的分片，而且要有生产者以外的评测机能审它。
  * 回退后重新吸收的分片已经计过功，证据也只在第一次计入，照旧在学习节点上同步审计。
  */
+export const isVerificationExempt = (mode: VerificationMode, role: string | null | undefined) =>
+  mode === "off" || (mode === "external" && role === "admin");
+
 export const trustedShard = (s: AuditCandidate) => s.credited === 0 && s.producer_role === "admin" && s.check_level === "normal";
 export function deferrable(s: AuditCandidate, auditors: Set<string> | null) {
   return auditors !== null && trustedShard(s) && [...auditors].some((id) => id !== s.node_id);

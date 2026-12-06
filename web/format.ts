@@ -1,5 +1,5 @@
 // 纯格式化：数量级、时间、金额和固定标签。
-import type { ClusterNode, CostCurrency, NoticeKind, RegistrationMode, WorkerRole } from "./types";
+import type { ClusterNode, CostCurrency, NoticeKind, RegistrationMode, VerificationMode, WorkerRole } from "./types";
 
 /** 中文数量级：1.84亿 / 32.8万 / 9,120。返回 [数字, 单位]。 */
 export function cn(n: number | null | undefined): [string, string] {
@@ -100,6 +100,12 @@ export const REG_MODE: Record<RegistrationMode, [string, string]> = {
   approval: ["审批制", "注册后需管理员审批"],
   invite: ["邀请制", "需要邀请码注册"],
   open: ["开放注册", "注册即可参与"],
+};
+
+export const VERIFICATION_MODE: Record<VerificationMode, [string, string]> = {
+  all: ["全部校验", "所有节点的棋谱分片和正式评测都做抽检或复核"],
+  external: ["仅外部节点", "管理员节点的分片免抽检、正式评测免复核，外部节点照常校验"],
+  off: ["全部关闭", "所有节点的分片免抽检、正式评测免复核（仍保留棋规与根前向基本检查）"],
 };
 
 export const parseJson = <T>(raw: string | null | undefined, fallback: T): T => {

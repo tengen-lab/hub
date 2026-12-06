@@ -10,10 +10,10 @@ import { gameSpec } from "../boards";
 import { FreshKey, KeyTable } from "../components/keys";
 import { RunsTab } from "../components/admin-runs";
 import { StoragePanel } from "../components/storage";
-import { cnText, money, nodeHardware, parseJson, pct, REG_MODE, ROLE } from "../format";
+import { cnText, money, nodeHardware, parseJson, pct, REG_MODE, ROLE, VERIFICATION_MODE } from "../format";
 import { useMe, usePoll, useTitle } from "../hooks";
 import type { AdminTab } from "../loaders";
-import type { AdminState, AdminUser, AuditEntry, CostCurrency, Invite, LadderTiers, Me, RegistrationMode, WorkerRole } from "../types";
+import type { AdminState, AdminUser, AuditEntry, CostCurrency, Invite, LadderTiers, Me, RegistrationMode, VerificationMode, WorkerRole } from "../types";
 import { ActionButton, Ago, Field, Form, numeric, PagePending, Section, Stamp, Status, Table } from "../ui";
 
 type AdminNode = AdminState["nodes"][number];
@@ -532,6 +532,31 @@ function Site() {
                   {(busy) => (
                     <>
                       <input name="version" aria-label="最低客户端版本" type="number" min={0} step={1} required defaultValue={s.min_client_version} key={s.min_client_version} />
+                      <SaveButton busy={busy} />
+                    </>
+                  )}
+                </Form>
+              </SetRow>
+              <SetRow label="校验范围" tip={VERIFICATION_MODE[s.verification_mode][1]} now={VERIFICATION_MODE[s.verification_mode][0]}>
+                <Form
+                  name="verification-mode"
+                  className="adm-edit"
+                  confirm={(v) => v.mode === "off" && s.verification_mode !== "off" && "改成全部关闭？外部节点交上来的棋谱树搜索和正式评测也将不再复核。"}
+                  onSubmit={async (v) => {
+                    if (v.mode === s.verification_mode) return "没有改动";
+                    await settings({ verification_mode: v.mode });
+                    return "已保存";
+                  }}
+                >
+                  {(busy) => (
+                    <>
+                      <select name="mode" aria-label="校验范围" defaultValue={s.verification_mode} key={s.verification_mode}>
+                        {(Object.entries(VERIFICATION_MODE) as [VerificationMode, [string, string]][]).map(([k, [text]]) => (
+                          <option key={k} value={k}>
+                            {text}
+                          </option>
+                        ))}
+                      </select>
                       <SaveButton busy={busy} />
                     </>
                   )}

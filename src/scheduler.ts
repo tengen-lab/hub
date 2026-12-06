@@ -31,9 +31,9 @@ import { auditStatement, writeAudit } from "./audit";
 import { GAME_CATALOG } from "./games";
 import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
-import type { Env, TrainingRunRow, WorkerRole } from "./types";
+import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -333,12 +333,35 @@ const storedShards = (shards: NonNullable<DispatchPayload["shards"]>) =>
   shards.map(({ shard_id, node_id, model_rounds, rows_count, audit }) => ({ shard_id, node_id, model_rounds, rows_count, ...(audit ? { audit } : {}) }));
 
 /** 分片输入和核对它们要用的权重；reference 登记任务引用的文件并返回下载用的键。 */
-async function learnInputs(db: D1Database, runId: string, rows: ShardRow[], fromRound: number, toRound: number,
-  reference: (key: string) => string, auditors: Set<string> | null = null) {
-  const shards = rows.map((sh) => shardInput(sh, reference(sh.object_key), deferrable(sh, auditors)));
+async function learnInputs(
+  db: D1Database,
+  runId: string,
+  rows: ShardRow[],
+  fromRound: number,
+  toRound: number,
+  reference: (key: string) => string,
+  auditors: Set<string> | null = null,
+  verificationMode: VerificationMode = "all",
+  canDeferClient = false,
+) {
+  const shards: NonNullable<DispatchPayload["shards"]> = [];
+  const offered: OfferedShard[] = [];
+  for (const sh of rows) {
+    const exempt = isVerificationExempt(verificationMode, sh.producer_role);
+    const sidecar = !exempt && deferrable(sh, auditors);
+    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient));
+    shards.push(wire);
+    offered.push({
+      shard_id: wire.shard_id,
+      node_id: wire.node_id ?? "unknown_actor",
+      model_rounds: wire.model_rounds,
+      rows_count: wire.rows_count,
+      ...(sidecar ? { audit: "deferred" as const } : {}),
+    });
+  }
   const { results: models } = await actorModels(db, runId, fromRound, toRound, [...new Set(shards.flatMap((s) => s.model_rounds))]);
   const verifyModels = models.map((m) => modelInput(m, reference(m.object_key), m.base_object_key ? reference(m.base_object_key) : null));
-  return { shards, models, verifyModels };
+  return { shards, offered, models, verifyModels };
 }
 
 /** 这一轮能否只传相对锚点的 delta 权重；能的话返回锚点。里程碑、存档轮和锚点轮必须传完整权重。 */
@@ -386,6 +409,7 @@ type NodeRow = {
   gpu_name: string | null;
   capabilities_json: string;
   minimum: number;
+  verification_mode: VerificationMode;
   current_lease_id: string | null;
   idle_next_json: string | null;
   current_status: string | null;
@@ -402,8 +426,8 @@ async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:Worker
   if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
   const node=await env.DB.prepare(`SELECT n.id,n.status,n.gpu_name,n.capabilities_json,n.current_lease_id,n.idle_next_json,n.admin_roles_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
     l.completed_at AS current_completed_at, l.run_id AS current_run_id, l.payload_json->>'$.release_session' AS current_release_session,
-    (SELECT min_client_version FROM service_settings WHERE id=1) AS minimum
-    FROM worker_nodes n LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
+    s.min_client_version AS minimum, s.verification_mode AS verification_mode
+    FROM worker_nodes n JOIN service_settings s ON s.id=1 LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
   if(!node)return deny(404,"unknown_node",{message:"Worker node not found for this account."});
   const capabilities=safeJsonParse(node.capabilities_json);
   if((Number.isSafeInteger(capabilities.client_version)?Number(capabilities.client_version):0)<node.minimum)
@@ -653,7 +677,7 @@ export async function leaseNextTask(
   }
 
   // 新版评测机还要收尾已完成训练线里等抽检的分片。
-  const canAudit = body.roles.includes("evaluator") && clientVersion >= PIPELINE_MIN_CLIENT_VERSION &&
+  const canAudit = node.verification_mode !== "off" && body.roles.includes("evaluator") && clientVersion >= PIPELINE_MIN_CLIENT_VERSION &&
     capabilities.python_available === true && body.driver !== SMOKE_DRIVER;
   const { results: runs } = await env.DB.prepare(
     `SELECT * FROM training_runs
@@ -974,8 +998,8 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null }: {
-        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null;
+      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards }: {
+        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null; offeredShards?: OfferedShard[];
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
@@ -986,7 +1010,7 @@ export async function leaseNextTask(
         ...(discardSessions.length > 0 ? { discard_sessions: discardSessions } : {}),
         ...(keptFinalizingId ? { predecessor_id: keptFinalizingId } : {}),
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
-        shards: payload.shards && storedShards(payload.shards),
+        shards: offeredShards ?? (payload.shards && storedShards(payload.shards)),
         ...(payload.delta_base ? { delta_base: payload.delta_base } : {}),
         session_id: payload.session_id, upload_resume: payload.upload_resume,
         ...(payload.release_session ? { release_session: true } : {}),
@@ -1087,8 +1111,9 @@ export async function leaseNextTask(
            ?4 NOT IN (SELECT value FROM json_each(n.dispatch_json,'$.exclude_runs')) AND
            (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
       ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(needsInternal), Number(needsPairs), Number(sessionFree)).first();
+      const skipEvalVerify = !verify && isVerificationExempt(node.verification_mode, identity.profile.role);
       const canAssignPairs = !verify && Boolean(engine) && run.arm !== SMOKE_ARM &&
-        ((opponentPairs && wantedRoles.has("learner")) || Boolean(await hasOtherVerifier(true, true)));
+        (skipEvalVerify || (opponentPairs && wantedRoles.has("learner")) || Boolean(await hasOtherVerifier(true, true)));
       const internalOnly = `(?12 AND e.attempt=1 AND EXISTS (
         SELECT 1 FROM eval_results prior JOIN uploads u ON u.id=prior.checkpoint_key
         WHERE prior.run_id=e.run_id AND prior.milestone<e.milestone AND prior.attempt=1
@@ -1374,11 +1399,12 @@ export async function leaseNextTask(
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
           const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeTimerDue(env.DB, run);
-          // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向。
-          const auditors = selectedShards.some(trustedShard)
+          // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向；免抽检模式下直接跳过事后抽检。
+          const canDeferClient = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
+          const auditors = node.verification_mode === "all" && selectedShards.some(trustedShard)
             ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
-          const { shards: shardInputs, models, verifyModels } =
-            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditors);
+          const { shards: shardInputs, offered: offeredShards, models, verifyModels } =
+            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditors, node.verification_mode, canDeferClient);
           const resumeReplayChunks = !hasLocal && run.latest_resume_key
             ? (
                 await env.DB.prepare(
@@ -1430,7 +1456,7 @@ export async function leaseNextTask(
             config_overrides: overrides,
           };
 
-          const result = await grant(payload, "learner", targetRound, isMilestone ? targetRound : null, { preemptSession });
+          const result = await grant(payload, "learner", targetRound, isMilestone ? targetRound : null, { preemptSession, offeredShards });
           if (result) return result;
         }
       }
@@ -1899,8 +1925,9 @@ export async function leaseLookaheadLearn(
   }
   const files = new Set<string>();
   const reference = (key: string) => (files.add(key), key);
-  const auditors = rows.some(trustedShard) ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
-  const { shards, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditors);
+  const auditors = node.verification_mode === "all" && rows.some(trustedShard)
+    ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
+  const { shards, offered, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditors, node.verification_mode, true);
   const overrides = safeJsonParse(run.config_overrides_json);
   const payload = {
     kind: "learn_round" as const,
@@ -1922,7 +1949,7 @@ export async function leaseLookaheadLearn(
   const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
   const expiresIso = new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString();
   const stored = {
-    kind: payload.kind, epoch: run.epoch, files: [...files], shards: storedShards(shards), session_id: run.session_id,
+    kind: payload.kind, epoch: run.epoch, files: [...files], shards: offered, session_id: run.session_id,
     upload_resume: false, heartbeat_ttl_sec: LEARN_LEASE_TTL_SEC, is_milestone: false, config_overrides: overrides,
     samples_per_round: run.samples_per_round, reuse: run.reuse, delta_base: deltaBase, predecessor_id: parent.id, reply: payload,
   };
@@ -2142,12 +2169,14 @@ export async function completeLease(
     const external = run.arm !== SMOKE_ARM && Boolean(engine);
     const evalId = lease.evaluation_id!;
     const submission = await db.prepare(
-      `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json FROM eval_results e JOIN uploads u
+      `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json,
+              (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode
+       FROM eval_results e JOIN uploads u
        ON u.run_id = e.run_id AND u.kind = 'report' AND
         ((?1 AND e.status = 'verifying' AND e.report_key = u.id AND u.status = 'committed') OR
          (NOT ?1 AND e.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
        WHERE e.id = ?3`,
-    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string }>();
+    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string; verification_mode: VerificationMode }>();
     if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
     let code = "corrupt";
@@ -2162,9 +2191,11 @@ export async function completeLease(
         db.prepare("UPDATE eval_results SET report_key = ?, wall_sec = ?,eval_telemetry=?,verify_telemetry=NULL WHERE id = ?")
           .bind(submission.object_key, rep.wall_sec,taskJson, evalId));
     }
-    if (external && !verify) {
-      if (!reportHead || reportHead.size !== submission.size_bytes) invalid = "评测报告缺失或大小不符";
-      else stmts.push(db.prepare("UPDATE eval_results SET status = 'awaiting_verification' WHERE id = ?")
+    const skipEvalVerify = !verify && isVerificationExempt(submission.verification_mode, identity.profile.role);
+    if (!verify && (!reportHead || reportHead.size !== submission.size_bytes)) {
+      invalid = "评测报告缺失或大小不符";
+    } else if (external && !verify && !skipEvalVerify) {
+      stmts.push(db.prepare("UPDATE eval_results SET status = 'awaiting_verification' WHERE id = ?")
         .bind(evalId));
     } else if (verify && (payload.report_download.sha256 !== submission.sha256 || payload.report_download.size_bytes !== submission.size_bytes)) {
       invalid = "评测报告与校验任务的指纹不符";
