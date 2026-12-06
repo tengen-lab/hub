@@ -116,7 +116,10 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
         tipTitle: (x) => `第${x}轮`,
         tip: (x) => {
           const { phases } = points.find((m) => m.round === x)!;
-          return STAGES.map(([k, name, cls]) => ({ cls, name, value: phases[k] === null ? "—" : <Measure value={seconds(phases[k])} unit="秒" /> }));
+          return [
+            ...STAGES.map(([k, name, cls]) => ({ cls, name, value: phases[k] === null ? "—" : <Measure value={seconds(phases[k])} unit="秒" /> })),
+            ...(phases.background_transfer ? [{ cls: "bg-transfer", name: "后台传输", value: <Measure value={seconds(phases.background_transfer)} unit="秒" /> }] : []),
+          ];
         },
       }} />
     </figure>

@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { auditBatchSql, auditDeferral, deferrable, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -950,8 +950,21 @@ export async function leaseNextTask(
   };
 
   // 复核一次约一分钟，排在学习前面；棋谱充足时学习任务一个接一个，排在后面就永远轮不到。
-  // 分片抽检排在评测之后、对弈之前：它不挡训练，但积压会让学习节点退回同步审计。
-  for (const phase of ["verify", "learn", "evaluate", "audit", "play"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
+  // 分片抽检拆成两档：积满整批或等超 15 分钟的排在评测和对弈前先清，防止长评测把跨节点分片饿死；
+  // 没积满的新鲜零散分片不打断里程碑与对弈，等节点在各条线上都领不到更重任务时由末尾 audit_tail 兜底清。
+  type AuditShardRow = ShardRow & { created_at: string };
+  const auditRowsByRun = new Map<string, AuditShardRow[]>();
+  const getAuditRows = async (runId: string) => {
+    let cached = auditRowsByRun.get(runId);
+    if (!cached) {
+      cached = (await env.DB.prepare(auditBatchSql(`${SHARD_COLUMNS}, s.created_at`))
+        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso)
+        .all<AuditShardRow>()).results;
+      auditRowsByRun.set(runId, cached);
+    }
+    return cached;
+  };
+  for (const phase of ["verify", "learn", "audit", "evaluate", "play", "audit_tail"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
     const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning } = cand;
     const overrides = safeJsonParse(run.config_overrides_json);
 
@@ -1046,6 +1059,14 @@ export async function leaseNextTask(
       const granted = result.results[0];
       if (!granted) return null;
       return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, leaseExpiresIso, granted.leased_at, payload, discardSessions, supportsHandover) };
+    };
+    const grantAudit = async (rows: AuditShardRow[]) => {
+      if (!rows.length) return null;
+      const { shards, verifyModels } = await learnInputs(env.DB, run.id, rows, 0, run.current_round, reference);
+      const payload = { kind: "verify_shards", run: toRunSummary(run), shards, verify_models: verifyModels, config_overrides: overrides };
+      const res = await grant(payload, "evaluator", null, null);
+      if (!res) files.clear();
+      return res;
     };
 
     if (phase === "verify" || phase === "evaluate") {
@@ -1415,14 +1436,22 @@ export async function leaseNextTask(
       }
     }
 
-    if (phase === "audit") {
+    if (phase === "audit" || phase === "audit_tail") {
       if (!canAudit || (run.status !== "active" && run.status !== "completed")) continue;
-      const { results: rows } = await env.DB.prepare(auditBatchSql(SHARD_COLUMNS))
-        .bind(run.id, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso).all<ShardRow>();
+      let rows = await getAuditRows(run.id);
       if (!rows.length) continue;
-      const { shards, verifyModels } = await learnInputs(env.DB, run.id, rows, 0, run.current_round, reference);
-      const payload = { kind: "verify_shards", run: toRunSummary(run), shards, verify_models: verifyModels, config_overrides: overrides };
-      const result = await grant(payload, "evaluator", null, null);
+      const isUrgent = () =>
+        rows.length >= AUDIT_BATCH_SHARDS ||
+        now.getTime() - Date.parse(rows[0].created_at) >= AUDIT_DEFER_MS;
+      if (phase === "audit" && !isUrgent()) continue;
+      let result = await grantAudit(rows);
+      if (!result) {
+        auditRowsByRun.delete(run.id);
+        rows = await getAuditRows(run.id);
+        if (rows.length && (phase === "audit_tail" || isUrgent())) {
+          result = await grantAudit(rows);
+        }
+      }
       if (result) return result;
       continue;
     }
@@ -2261,11 +2290,11 @@ export async function completeLease(
     if (samplesTrained > Math.min(leasedSamples, leasedBalance)) return { status: 400, body: { error: "training_credit_exceeded" } };
     // 已经预领的下一轮按它领取时的每轮样本数训练（sample_credit_from_session），结转额度不能低于这份承诺；
     // 没有预领时按当前配置截断，在线调低的上限从下一次正常领取起生效。
-    const promised = await db.prepare(
-      `SELECT MAX(payload_json->>'$.samples_per_round') AS samples FROM task_leases
+    const successor = await db.prepare(
+      `SELECT COUNT(*) AS n, MAX(payload_json->>'$.samples_per_round') AS samples FROM task_leases
        WHERE run_id = ?1 AND status = 'leased' AND task_kind = 'learn_round' AND payload_json->>'$.predecessor_id' = ?2`,
-    ).bind(run.id, lease.id).first<number | null>("samples");
-    const credit = Math.min(Math.max(run.samples_per_round, promised ?? 0), leasedBalance - samplesTrained);
+    ).bind(run.id, lease.id).first<{ n: number; samples: number | null }>();
+    const credit = Math.min(Math.max(run.samples_per_round, successor?.samples ?? 0), leasedBalance - samplesTrained);
 
     const newTotalEvals = run.total_evals + evalsAdded;
     const newTotalGames = run.total_games + gamesAdded;
@@ -2278,8 +2307,13 @@ export async function completeLease(
       .all<{id:string;credited:number;audit_status:string|null;node_id:string;rows_count:number;model_round:number;telemetry_json:string|null}>();
     const byId = new Map(observations.results.map(s=>[s.id,s]));
     const actors = summarizeActors(ingested.map(v=>({...byId.get(v.shard_id)!,evals_verified:v.evals_verified,games_verified:v.games_verified})),run.current_round);
-    const roundTelemetry=JSON.stringify({learner:telemetry,actors,before_learning:run.learned_at
-      ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null});
+    const roundTelemetry=JSON.stringify({
+      learner:telemetry,
+      actors,
+      before_learning:run.learned_at
+        ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null,
+      ...(successor?.n ? { background_delivery: true } : {}),
+    });
     const retryOverhead = timings?.deliver_retries?.seconds ?? 0;
     // 预领的租约在上一轮交单前就领到了，用时从上一轮交单算起。
     const learnStart = Math.max(Date.parse(lease.leased_at), run.learned_at ? Date.parse(run.learned_at) : 0);

@@ -135,7 +135,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 - 每轮 `actors[].inference` 按节点累加已吸收分片上报的推理秒数，无有效上报时为 `null`。`actors[].avg_inference_batch` 只取上报了有效批量的分片，以各分片经校验的评估数为权重计算平均值。权重合计为零时返回 `null`。
 - `learner` 是本轮学习节点的观测，`actors` 按提交节点汇总实际吸收的分片。评估数、盘数使用校验结果，局面数是这些分片登记的根局面数。平均旧几轮按分片数取平均，基准是学习前的权重轮次。GPU 利用率按有采样任务的时长加权。忙碌比例只用同时记录了 total 和 wait_before 的任务，算作 total ÷ (total + wait_before)。
 - 每个任务的 `total` 从收到租约算到首次发出交单请求。空闲等待 `wait_before` 单列。`run` 用于对弈与评测，学习净计算用 `train`。校验细分为 `verify.replay`、`verify.recompute`、`verify.research`。重试耗时不再加进总和。`other_raw` 是 total 减去已记录的互斥环节，`other` 把负差额按零显示。
-- 按轮的 `phases.wait` 从上轮发布算到本轮学习领单，含等棋谱和停机时间。比如 wait 为 10 秒，学习任务 total 为 50 秒，其中校验 5 秒、训练 35 秒、压缩传输 8 秒、其余 2 秒，则该轮校验占 5 ÷ 60 = 8.3%，训练占 35 ÷ 60 = 58.3%。下棋节点彼此并行，下棋用时不能叠加进这 60 秒。
+- 按轮的 `phases.wait` 从上轮发布算到本轮学习领单，含等棋谱和停机时间。比如 wait 为 10 秒，学习任务 total 为 50 秒，其中校验 5 秒、训练 35 秒、压缩传输 8 秒、其余 2 秒，则该轮校验占 5 ÷ 60 = 8.3%，训练占 35 ÷ 60 = 58.3%。下棋节点彼此并行，下棋用时不能叠加进这 60 秒。若本轮预领了下一轮并转入后台交付（`background_delivery: true`），则产出压缩与上传（`compress` + `upload_grant` + `upload`）会单独记为 `phases.background_transfer`、不再计入 `phases.transfer`，使各阶段相加严格对应不被并发掩盖的实际每轮用时。
 
 Worker 每次请求记录一条结构化摘要，成功心跳和空闲领单按 10% 抽样，错误全量记录。只记匹配到的路由、状态、耗时、节点和租约编号及 D1 读写行数。关闭重复的自动调用日志。Cloudflare 按摄入的未压缩字节和保留量计费，付费套餐的共享额度为每账期 50 GB 摄入和 10 GB-month 存储，超出部分分别为每 GB 0.25 美元和每 GB-month 0.10 美元。[Cloudflare Observability 定价](https://developers.cloudflare.com/observability/pricing/)
 
