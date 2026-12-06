@@ -956,4 +956,81 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     const retired = await ctx.env.DB.prepare("SELECT round FROM uploads WHERE run_id=? AND kind='actor_model' AND retired_at IS NOT NULL ORDER BY round").bind(run.id).all<any>();
     expect(retired.results.map((r) => r.round)).toEqual([1]);
   });
+
+  it("validates SWA config overrides and gates them on client_version >= 15", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    const workerKey = ((await (
+      await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "w" } })
+    ).json()) as any).key;
+    const run = ((await (await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "SwaRun", game: "xiangqi", arm: "XQ_b6c512" },
+    })).json()) as any).run;
+
+    const patchOverrides = (config_overrides: Record<string, unknown>) =>
+      ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { config_overrides } });
+    const readOverrides = async () =>
+      JSON.parse((await ctx.env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id=?").bind(run.id).first<string>("config_overrides_json"))!);
+
+    // Basic value validation and cross-field consistency reject with 400 before version gating.
+    for (const bad of [
+      { swa_scale: -1 },
+      { swa_scale: 1.5 },
+      { swa_scale: "24" },
+      { swa_scale: true },
+      { publish_swa_actor: "true" },
+      { publish_swa_actor: "ON" },
+      { publish_swa_actor: "" },
+      { publish_swa_actor: true },
+      { publish_swa_actor: "on" },
+      { swa_scale: 0, publish_swa_actor: "on" },
+    ]) {
+      expect((await patchOverrides(bad)).status).toBe(400);
+    }
+
+    // Setting SWA overrides requires min_client_version >= 15 so v14 workers never reject the run.
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 14 } });
+    const needMin15 = await patchOverrides({ swa_scale: 24 });
+    expect(needMin15.status).toBe(409);
+    expect(await needMin15.json()).toEqual({ error: "client_upgrade_required" });
+    const needMin15Off = await patchOverrides({ publish_swa_actor: "off" });
+    expect(needMin15Off.status).toBe(409);
+    expect(await needMin15Off.json()).toEqual({ error: "client_upgrade_required" });
+
+    // Register a v14 learner and a v15 learner, then raise min_client_version to 15.
+    const v14Id = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: workerKey, body: { node_name: "learn-v14", machine_fingerprint: "fp-l14", roles: ["learner"], capabilities: { client_version: 14 } },
+    })).json()) as any).node_id;
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 15 } });
+    const v15Id = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: workerKey, body: { node_name: "learn-v15", machine_fingerprint: "fp-l15", roles: ["learner"], capabilities: { client_version: 15 } },
+    })).json()) as any).node_id;
+
+    // Active v14 learner session blocks v15 SWA overrides, while existing v10 overrides remain allowed.
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id='s14', session_node=? WHERE id=?").bind(v14Id, run.id).run();
+    const v14Blocked = await patchOverrides({ swa_scale: 24 });
+    expect(v14Blocked.status).toBe(409);
+    expect(await v14Blocked.json()).toEqual({ error: "learner_client_upgrade_required" });
+    expect((await patchOverrides({ n_evals_full: 64 })).status).toBe(200);
+
+    // Once active learner is on v15, staged swa_scale -> publish_swa_actor works and enforces merged invariants.
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id='s15', session_node=? WHERE id=?").bind(v15Id, run.id).run();
+    expect((await patchOverrides({ swa_scale: 24 })).status).toBe(200);
+    expect((await patchOverrides({ publish_swa_actor: "on" })).status).toBe(200);
+    expect(await readOverrides()).toEqual({ n_evals_full: 64, swa_scale: 24, publish_swa_actor: "on" });
+
+    // Cannot disable or drop swa_scale while publish_swa_actor stays "on".
+    expect((await patchOverrides({ swa_scale: 0 })).status).toBe(400);
+    expect((await patchOverrides({ swa_scale: null })).status).toBe(400);
+    expect(await readOverrides()).toEqual({ n_evals_full: 64, swa_scale: 24, publish_swa_actor: "on" });
+
+    // Turning publish_swa_actor off unlocks swa_scale=0; deleting via null works even if min_client_version drops.
+    expect((await patchOverrides({ publish_swa_actor: "off" })).status).toBe(200);
+    expect((await patchOverrides({ swa_scale: 0 })).status).toBe(200);
+    expect(await readOverrides()).toEqual({ n_evals_full: 64, swa_scale: 0, publish_swa_actor: "off" });
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 14 } });
+    expect((await patchOverrides({ publish_swa_actor: null, swa_scale: null })).status).toBe(200);
+    expect(await readOverrides()).toEqual({ n_evals_full: 64 });
+  });
 });

@@ -25,11 +25,13 @@ const PARAMS = [
 ] as const;
 
 /** 服务器认得的覆盖项（src/admin.ts），其余的会被拒绝。 */
-const OVERRIDE_NUMBERS = ["eval_mcts_evals", "eval_pairs", "n_parallel_sp", "n_evals_full", "root_buf_cap", "lr_decay_rounds"];
-const OVERRIDE_WORDS = ["compile_eval", "compile_train", "grad_checkpoint"];
+const OVERRIDE_NUMBERS = ["eval_mcts_evals", "eval_pairs", "n_parallel_sp", "n_evals_full", "root_buf_cap", "lr_decay_rounds", "swa_scale"];
+const OVERRIDE_WORDS = ["compile_eval", "compile_train", "grad_checkpoint", "publish_swa_actor"];
 const OVERRIDE_TIPS: Record<string, string> = {
   eval_mcts_evals: "里程碑评测（含复核）时天元每步的评估次数；手上的评测复核完再改",
   root_buf_cap: "0，或至少 16",
+  swa_scale: "SWA 平滑窗口，0 关闭；需最低客户端版本 ≥ 15",
+  publish_swa_actor: "on / off：是否发布 SWA 权重给自弈和评测；设 on 前需先设 swa_scale ≥ 1，且最低客户端版本 ≥ 15",
 };
 
 function StatusActions({ r }: { r: AdminRun }) {

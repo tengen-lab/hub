@@ -32,6 +32,7 @@ const ERRORS: Record<string, string> = {
   unauthorized: "请先登录",
   admin_required: "需要管理员权限",
   target_rounds_already_reached: "目标轮数要大于已经训到的轮数",
+  client_upgrade_required: "最低客户端版本太旧，请先在设置里升到 15 再改这几项",
   learner_client_upgrade_required: "学习机器的客户端太旧，升级后才能热改这几项",
   verification_gate_open: "自动停用总闸还开着，先在待办里恢复",
   import_pending: "导入的文件还没传完，暂时不能恢复",
