@@ -14,9 +14,10 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  typecheck-build:
+    name: typecheck & build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -31,17 +32,38 @@ jobs:
           key: hub-nm-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
       - if: steps.nm-cache.outputs.cache-hit != 'true'
         run: npm ci --no-audit --no-fund
-      - name: Run typecheck, build, and tests in parallel
+      - name: Run typecheck and production build in parallel
         run: |
           set -euo pipefail
           npm run typecheck &
           p_tc=$!
           npm run build &
           p_build=$!
-          npm test &
-          p_test=$!
           rc=0
           wait "$p_tc" || rc=1
           wait "$p_build" || rc=1
-          wait "$p_test" || rc=1
           exit "$rc"
+
+  test:
+    name: test ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - id: nm-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: hub-nm-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+      - run: npx vitest run --shard=${{ matrix.shard }}

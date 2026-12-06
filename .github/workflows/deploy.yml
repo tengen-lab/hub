@@ -135,15 +135,22 @@ jobs:
           wait "$p_tc" || rc=1
           wait "$p_test" || rc=1
           exit "$rc"
-      - name: Apply remote D1 migrations
-        run: npx wrangler d1 migrations apply tengen-hub --remote --force
       - id: deploy
-        name: Build and deploy Worker
+        name: Migrate D1, build, and deploy Worker
         run: |
           set -euo pipefail
           build_id=$(node -e 'console.log(Date.now())')
           echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
-          HUB_BUILD="$build_id" npm run deploy
+          # Run remote D1 migrations (explicit root config) and production build concurrently.
+          npx wrangler d1 migrations apply tengen-hub --config wrangler.jsonc --remote --force &
+          p_mig=$!
+          HUB_BUILD="$build_id" npm run build &
+          p_build=$!
+          rc=0
+          wait "$p_mig" || rc=1
+          wait "$p_build" || rc=1
+          [[ $rc == 0 ]]
+          npx wrangler deploy
       - name: Verify live deployment
         env:
           BUILD_ID: ${{ steps.deploy.outputs.build_id }}
