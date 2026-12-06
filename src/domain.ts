@@ -1,5 +1,7 @@
 // 领域类型：不依赖 Cloudflare 运行时，Worker 和前端（web/）共用。
 export type RegistrationMode = "approval" | "invite" | "open";
+export const VERIFICATION_MODES = ["all", "external", "off"] as const;
+export type VerificationMode = (typeof VERIFICATION_MODES)[number];
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "suspended";
 export type UserRole = "admin" | "contributor";
 export type WorkerRole = "actor" | "evaluator" | "learner";
@@ -22,6 +24,7 @@ export type CostCurrency = "CNY" | "USD";
 
 export interface ServiceSettings {
   registration_mode: RegistrationMode;
+  verification_mode: VerificationMode;
   spot_check_prob: number;
   min_client_version: number;
   /** 兜底每 GPU 小时单价；null 表示未设兜底价。 */

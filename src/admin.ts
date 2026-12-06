@@ -10,7 +10,7 @@ import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
 import { activeLadderNodes, applyLadderPresence, compareNodePresence } from "./public-ladder";
 import { NOTICE_KINDS } from "./types";
-import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode } from "./types";
+import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode, VerificationMode } from "./types";
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
@@ -91,6 +91,7 @@ export async function handleAdminSettingsPatch(
   admin: Identity,
   body: {
     registration_mode?: unknown;
+    verification_mode?: unknown;
     spot_check_prob?: unknown;
     min_client_version?: number;
     gpu_hour_rate?: unknown;
@@ -102,6 +103,10 @@ export async function handleAdminSettingsPatch(
   const mode = body.registration_mode;
   if (mode !== undefined && mode !== "approval" && mode !== "invite" && mode !== "open") {
     return Response.json({ error: "Invalid registration_mode" }, { status: 400 });
+  }
+  const verificationMode = body.verification_mode;
+  if (verificationMode !== undefined && verificationMode !== "all" && verificationMode !== "external" && verificationMode !== "off") {
+    return Response.json({ error: "Invalid verification_mode" }, { status: 400 });
   }
   if (body.min_client_version !== undefined && (!Number.isSafeInteger(body.min_client_version) || body.min_client_version < 0)) {
     return Response.json({ error: "min_client_version must be a non-negative integer" }, { status: 400 });
@@ -129,6 +134,7 @@ export async function handleAdminSettingsPatch(
   await updateServiceSettings(env.DB, {
     min_client_version: body.min_client_version,
     registration_mode: mode as RegistrationMode | undefined,
+    verification_mode: verificationMode as VerificationMode | undefined,
     spot_check_prob:
       body.spot_check_prob !== undefined ? Number(body.spot_check_prob) : undefined,
     gpu_hour_rate: rate as number | null | undefined,

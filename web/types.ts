@@ -14,10 +14,11 @@ import type {
   ServiceSettings,
   TrainingRunRow,
   UserRole,
+  VerificationMode,
   WorkerRole,
 } from "../src/domain";
 
-export type { CostCurrency, EvalMatch, GameCatalogEntry, GameLibrary, LadderGame, LadderPlayer, LibraryGame, NoticeKind, PublicLadder, RegistrationMode, WorkerRole };
+export type { CostCurrency, EvalMatch, GameCatalogEntry, GameLibrary, LadderGame, LadderPlayer, LibraryGame, NoticeKind, PublicLadder, RegistrationMode, VerificationMode, WorkerRole };
 
 export interface SampleGame {
   game_id: string;
