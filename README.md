@@ -49,7 +49,13 @@ TENGEN_BIN=/path/to/tengen npm run test:e2e
 3. 把 `wrangler.jsonc` 里的 `BETTER_AUTH_URL` 改成正式网址，`BOOTSTRAP_FIRST_USER_ADMIN` 改成 `"false"`，否则第一个注册的陌生人会成为管理员。没有开启邮件验证（`REQUIRE_EMAIL_VERIFICATION`）时，系统不核实邮箱归属，部署后请立刻自己用 `ADMIN_EMAIL` 注册，别让人抢先。
 4. 运行 `npx wrangler secret put ADMIN_EMAIL`，输入管理员邮箱。再运行 `npx wrangler secret put BETTER_AUTH_SECRET`，输入至少 32 个字符的会话密钥。
 
-之后每次：
+之后每次线上发布由 GitHub Actions 自动完成：
+
+1. 将改动合入 `main`（PR 和推送 `main` 会自动跑 `.github/workflows/ci.yml` 的类型检查、测试与构建）。
+2. 在 `main` 的目标提交上打 `v*` 标签并推送（例如 `git tag v0.1.0 && git push origin v0.1.0`），触发 `.github/workflows/deploy.yml`：校验提交在 `main` 上、跑完检查后进入受保护的 `production` 环境，自动执行远程 D1 迁移、`vite build && wrangler deploy`，并探活校验 `https://tengen.atoma.one` 的 `x-hub-build` 响应头生效。
+3. GitHub `production` 环境需配置 `CLOUDFLARE_API_TOKEN`（Account 级 `Workers Scripts: Edit`、`D1: Edit` 与 Zone 级 `Workers Routes: Edit`）和 `CLOUDFLARE_ACCOUNT_ID`。
+
+如需本机应急手动部署，仍可执行：
 
 ```bash
 npm run db:migrations:remote   # 先迁移，新代码依赖新表
