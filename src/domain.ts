@@ -143,6 +143,16 @@ export interface LadderLeaseItem {
   expires_at: string;
 }
 
+/** 一台机器连续下公开天梯的一段时间（ladder_activity），资源页的机器泳道用。 */
+export interface LadderSpan {
+  node_id: string;
+  started_at: string;
+  /** null 表示还在下 */
+  ended_at: string | null;
+  /** 还在下时手上的天梯租约数 */
+  games: number;
+}
+
 export interface LadderPlayer {
   id: string;
   /** 同一引擎的不同算力档位、同一条训练线的不同轮次归在一起 */

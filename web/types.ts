@@ -194,6 +194,8 @@ export interface ZoomMetric extends RoundMetric {
 export interface RunTiming {
   rounds: { round: number; phases: NonNullable<Phases> }[];
   rates: { node_id: string; role: WorkerRole; rate: number }[];
+  /** 泳道上的机器最近半小时下公开天梯的时段。旧服务器没有这个字段。 */
+  ladder?: import("../src/domain").LadderSpan[];
 }
 
 /** 评测留下的样局，按轮次。棋谱页取整条线，棋力页取选中的一轮。 */

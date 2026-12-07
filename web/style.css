@@ -2199,6 +2199,25 @@ input[type="radio"] {
   top: 7px;
   height: 24px;
 }
+/* 公开天梯：像白子，浅底一圈细墨边，比任务条高一圈。画在任务条底下，重叠时任务落在框里，上下各露出一点框。 */
+.lane-ladder {
+  position: absolute;
+  top: 5px;
+  height: 28px;
+  border: 1px solid var(--rule-2);
+  background: var(--paper-2);
+}
+.lane-ladder.open {
+  border-right-style: dashed;
+}
+.lane-ladder:hover {
+  border-color: var(--ink-2);
+}
+.key.res-ladder {
+  height: 9px;
+  border: 1px solid var(--rule-2);
+  background: var(--paper-2);
+}
 .lane-axis {
   height: 28px;
   border-bottom: 0;

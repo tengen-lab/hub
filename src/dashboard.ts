@@ -8,7 +8,7 @@ import { sampledMetrics } from "./metrics";
 import { estimateCostFromGpus } from "./cost";
 import { getServiceSettings } from "./settings";
 import { IDLE_OPPONENT, matchesForRow, samplesForRow } from "./strength";
-import { activeLadderNodes, applyLadderPresence, compareNodePresence } from "./public-ladder";
+import { activeLadderNodes, applyLadderPresence, compareNodePresence, ladderSpans } from "./public-ladder";
 import type { Env } from "./types";
 
 /**
@@ -220,7 +220,8 @@ export async function getRunTiming(env: Env, runId: string) {
   const run = await env.DB.prepare("SELECT current_round, EXISTS(SELECT 1 FROM run_imports WHERE run_id=?1) AS imported FROM training_runs WHERE id=?1")
     .bind(runId).first<{ current_round: number; imported: number }>();
   if (!run) return null;
-  const [metrics, evals] = await Promise.all([
+  const now = Date.now();
+  const [metrics, evals, ladder] = await Promise.all([
     sampledMetrics(env.DB, runId, Boolean(run.imported)),
     env.DB.prepare(
       `SELECT e.milestone, e.completed_at, e.eval_telemetry, report.created_at AS evaluated_at
@@ -228,6 +229,8 @@ export async function getRunTiming(env: Env, runId: string) {
        WHERE e.run_id = ? AND e.eval_telemetry IS NOT NULL AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
        ORDER BY e.milestone ASC`,
     ).bind(runId).all(),
+    // 机器泳道上的天梯时段：天梯不属于哪条线，这条线泳道上的机器在同一段时间下的都算。
+    ladderSpans(env.DB, new Date(now - RECENT_TASKS_MS).toISOString(), new Date(now).toISOString()),
   ]);
   const telemetry = metrics.map(m => ({ round: Number(m.round), t: overviewTelemetry(m.telemetry_json as string | null) }));
   const rates = new Map<string, { node_id: string; role: "learner" | "actor" | "evaluator"; rate: number }>();
@@ -236,6 +239,7 @@ export async function getRunTiming(env: Env, runId: string) {
   return {
     rounds: telemetry.flatMap(({ round, t }) => (t?.phases ? [{ round, phases: t.phases }] : [])),
     rates: [...rates.values()],
+    ladder,
   };
 }
 

@@ -1,7 +1,7 @@
 // 训练线的资源：现在顺不顺、时间花在哪、每台机器在干什么、钱花在哪。
 import { type ReactNode, useMemo, useState } from "react";
 import { cn, fmtP, hours, int, money, ROLE, timeOf } from "../format";
-import { type Lane, type LaneTask, machineLanes, WINDOW_MS } from "../machine-timing";
+import { type LadderBar, type Lane, type LaneTask, machineLanes, WINDOW_MS } from "../machine-timing";
 import type { RunDetail, RunTiming, ZoomMetric } from "../types";
 import { Ago, Facts, Measure, numeric, PagePending, Status, Table } from "../ui";
 import { useRunTiming, useZoom } from "../hooks";
@@ -134,36 +134,55 @@ const speed = ({ role, rate }: Lane): ReactNode =>
     : role === "learner" ? <Measure value={num3(rate)} unit="步/秒" />
     : <Measure value={num3(rate * 60)} unit="盘/分" />;
 const clock = (t: number) => timeOf(new Date(t).toISOString());
+const duration = (from: number, to: number) => {
+  const took = (to - from) / 1000;
+  return took >= 100 ? `${num3(took / 60)} 分钟` : `${int(took)} 秒`;
+};
+const pct = (v: number) => Math.round(v * 100);
+/** 忙碌的构成。两项相加等于忙碌，天梯只算没有训练任务的那部分。 */
+const busyParts = (lane: Lane) =>
+  lane.ladderBusy > 0 ? `训练任务 ${pct(lane.busy) - pct(lane.ladderBusy)}% · 天梯 ${pct(lane.ladderBusy)}%` : null;
+type Hover = { lane: Lane; task: LaneTask; bar?: never } | { lane: Lane; bar: LadderBar; task?: never };
 
 function Machines({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
   const { lanes, now } = useMemo(() => {
     const now = Date.now();
-    return { lanes: machineLanes(d, timing?.rates ?? [], now), now };
+    return { lanes: machineLanes(d, timing?.rates ?? [], now, timing?.ladder ?? []), now };
   }, [d, timing]);
-  const [hover, setHover] = useState<{ lane: Lane; task: LaneTask } | null>(null);
+  const [hover, setHover] = useState<Hover | null>(null);
   if (!lanes.length) return null;
   const start = now - WINDOW_MS;
   const at = (t: number) => ((t - start) / WINDOW_MS) * 100;
   const step = 5 * 60_000;
   const ticks = Array.from({ length: WINDOW_MS / step }, (_, i) => Math.ceil(start / step) * step + i * step).filter((t) => t < now);
-  const took = hover && (hover.task.to - hover.task.from) / 1000;
   return (
     <section className="res-sec">
       <div className="res-head">
         <h3>机器</h3>
-        {hover && took !== null ? (
-          <p className="res-read num">
-            <b>{hover.lane.name}</b> {hover.task.text} · {clock(hover.task.from)}{!hover.task.open && `–${clock(hover.task.to)}`} · {took >= 100 ? `${num3(took / 60)} 分钟` : `${int(took)} 秒`}
-            {hover.task.wasted && " · 未采用"}{hover.task.open && " · 进行中"}
-          </p>
-        ) : <Key items={[["学习", "res-learn"], ["对弈", "res-play"], ["评测", "res-eval"], ["失败", "res-wasted"]]} />}
+        {hover ? (() => {
+          const s = hover.task ?? hover.bar;
+          return (
+            <p className="res-read num">
+              <b>{hover.lane.name}</b> {hover.task ? hover.task.text : "公开天梯"} · {clock(s.from)}{!s.open && `–${clock(s.to)}`} · {duration(s.from, s.to)}
+              {hover.task?.wasted && " · 未采用"}{s.open && " · 进行中"}{hover.bar?.open && hover.bar.games > 0 && `，手上 ${hover.bar.games} 盘`}
+            </p>
+          );
+        })() : <Key items={[["学习", "res-learn"], ["对弈", "res-play"], ["评测", "res-eval"], ["天梯", "res-ladder"], ["失败", "res-wasted"]]} />}
       </div>
       <div className="lanes" onPointerLeave={() => setHover(null)}>
         {lanes.map((lane) => (
           <div className="lane" key={lane.id}>
             <b>{lane.name}</b>
-            <div className="lane-track" role="img" aria-label={`${lane.name}，最近半小时有任务的时间占 ${Math.round(lane.busy * 100)}%`}>
+            <div className="lane-track" role="img" aria-label={`${lane.name}，最近半小时忙碌 ${pct(lane.busy)}%${busyParts(lane) ? `：${busyParts(lane)}` : ""}`}>
               {ticks.map((t) => <i key={t} className="lane-tick" style={{ left: `${at(t)}%` }} />)}
+              {/* 天梯是一圈浅框，画在训练任务底下；重叠时任务落在框里，两样都看得见 */}
+              {lane.ladder.map((bar) => (
+                <i key={`ladder-${bar.from}`}
+                  className={`lane-ladder${bar.open ? " open" : ""}`}
+                  style={{ left: `${at(bar.from)}%`, width: `${at(bar.to) - at(bar.from)}%` }}
+                  onPointerEnter={() => setHover({ lane, bar })}
+                />
+              ))}
               {lane.tasks.map((task) => (
                 <i key={task.id}
                   className={`lane-task res-${task.wasted ? "wasted" : task.kind}${task.open ? " open" : ""}`}
@@ -173,7 +192,7 @@ function Machines({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
               ))}
             </div>
             <span className="num r">{speed(lane)}</span>
-            <span className="num r lane-busy">{Math.round(lane.busy * 100)}%</span>
+            <span className="num r lane-busy" title={busyParts(lane) ?? undefined}>{pct(lane.busy)}%</span>
           </div>
         ))}
         <div className="lane lane-axis" aria-hidden="true">

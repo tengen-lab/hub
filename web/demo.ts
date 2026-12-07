@@ -7,6 +7,7 @@ import type {
   Contributor,
   EvalMatch,
   EvalRow,
+  FinishedTask,
   LeaseRow,
   Notice,
   NoticeKind,
@@ -817,6 +818,27 @@ export function demoData(): DemoData {
       record: record("go1", "demo-go9_m128", 1),
     },
   };
+  // 资源页的机器泳道：最近半小时结束的任务，和这些机器下公开天梯的时段。
+  // wsl-4090 在两批对弈之间下了几盘天梯，最后一段和正在跑的对弈重叠；colab-l4 评测完以后一直在下天梯。
+  {
+    const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    const gm = details["demo-gm15"];
+    const done = (id: string, node: string, name: string, role: WorkerRole, from: number, to: number, more: Partial<FinishedTask> = {}): FinishedTask => ({
+      id, node_id: node, node_name: name, role, task_kind: null, model_round: 188, milestone: null, leased_at: at(from), completed_at: at(to), wasted: 0, ...more,
+    });
+    gm.recent_tasks = [
+      done("t_demo1", "node_demo1", "spin-a100-01", "learner", 31, 24, { model_round: 187 }),
+      done("t_demo2", "node_demo1", "spin-a100-01", "learner", 24, 12, { model_round: 188 }),
+      done("t_demo3", "node_demo2", "wsl-4090", "actor", 29, 21),
+      done("t_demo4", "node_demo2", "wsl-4090", "actor", 18.5, 9),
+      done("t_demo5", "node_demo5", "colab-l4", "evaluator", 33, 19, { milestone: 180, task_kind: "eval_milestone" }),
+    ];
+    timing["demo-gm15"].ladder = [
+      { node_id: "node_demo2", started_at: at(21), ended_at: at(18.5), games: 0 },
+      { node_id: "node_demo2", started_at: at(8.6), ended_at: at(4.5), games: 0 },
+      { node_id: "node_demo5", started_at: at(18.7), ended_at: null, games: 4 },
+    ];
+  }
   cache = { overview, details, timing, games: gamesOf };
   return cache;
 }
