@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, ROOT_OUTPUTS_MIN_CLIENT_VERSION, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -1561,9 +1561,9 @@ export async function leaseNextTask(
           run: toRunSummary(run),
           model_round: run.current_round,
           target_evals: playEvals,
-          // 上线开关：读取安全靠分片格式配对，这里只避免在能读格式 4 的学习节点上线前产出读不了的分片。
+          // shard_format：对弈机要写的分片格式，缺省为 3。上线开关：读取安全靠分片格式配对，这里只避免在能读格式 4 的学习节点上线前产出读不了的分片。
           ...(node.minimum >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && isVerificationExempt(node.verification_mode, identity.profile.role)
-            ? { root_outputs: true } : {}),
+            ? { shard_format: ROOT_OUTPUTS_SHARD_FORMAT } : {}),
           model_download: {
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,

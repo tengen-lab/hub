@@ -66,6 +66,9 @@ export const ROOT_OUTPUTS_MIN_CLIENT_VERSION = 17;
 /** 分片格式即分片 meta_json.schema_version。不上报格式的对弈机写的就是它，不声明可读格式的节点也只能读它。 */
 export const LEGACY_SHARD_FORMAT = 3;
 
+/** 带对弈机根输出（成员 root_outputs）的分片格式。 */
+export const ROOT_OUTPUTS_SHARD_FORMAT = 4;
+
 /** 节点注册时在 capabilities.shard_formats 声明能读的分片格式；没有声明或声明无效时只能读旧格式。 */
 export function readableShardFormats(capabilities: Record<string, unknown>): number[] {
   const declared = capabilities.shard_formats;

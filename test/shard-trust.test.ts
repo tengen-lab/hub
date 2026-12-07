@@ -106,7 +106,7 @@ describe("learn_round shard verification field", () => {
   });
 });
 
-describe("self_play_batch root_outputs flag", () => {
+describe("self_play_batch shard_format", () => {
   it("is off below min_client_version 17 and follows the exempt rule at 17", async () => {
     const { ctx, admin, learner, adminActor, extActor } = await trustSetup();
     await setMode(ctx, admin.cookie, "external");
@@ -116,13 +116,13 @@ describe("self_play_batch root_outputs flag", () => {
       expect(l.payload.kind).toBe("self_play_batch");
       await ctx.env.DB.prepare("UPDATE task_leases SET status = 'cancelled' WHERE id = ?").bind(l.lease_id).run();
       await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id = NULL WHERE id = ?").bind(n.nodeId).run();
-      return l.payload.root_outputs;
+      return l.payload.shard_format;
     };
     expect(await flag(adminActor)).toBeUndefined();
     expect(await flag(extActor)).toBeUndefined();
 
     expect((await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 17 } })).status).toBe(200);
-    expect(await flag(adminActor)).toBe(true);
+    expect(await flag(adminActor)).toBe(4);
     expect(await flag(extActor)).toBeUndefined();
 
     await setMode(ctx, admin.cookie, "all");
@@ -130,8 +130,8 @@ describe("self_play_batch root_outputs flag", () => {
     expect(await flag(extActor)).toBeUndefined();
 
     await setMode(ctx, admin.cookie, "off");
-    expect(await flag(adminActor)).toBe(true);
-    expect(await flag(extActor)).toBe(true);
+    expect(await flag(adminActor)).toBe(4);
+    expect(await flag(extActor)).toBe(4);
   });
 });
 
@@ -197,12 +197,12 @@ describe("lookahead learn_round", () => {
   });
 });
 
-/** 对弈机交一份分片并上报格式；format 缺省时按租约的 root_outputs 选 4 或 3，null 表示不上报（旧客户端）。 */
+/** 对弈机交一份分片并上报格式；format 缺省时按租约的 shard_format 写（缺省 3），null 表示不上报（旧客户端）。 */
 async function playFormat(ctx: Ctx, n: TestNode, format?: number | null) {
   const l = (await lease(ctx, n, "actor"))!;
   expect(l.payload.kind).toBe("self_play_batch");
   await upload(ctx, n, l.lease_id, "shard", `shard_${l.lease_id}`);
-  const shard_format = format === undefined ? (l.payload.root_outputs ? 4 : 3) : format;
+  const shard_format = format === undefined ? (l.payload.shard_format ?? 3) : format;
   const res = await ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, { key: n.key, body: { node_id: n.nodeId, report: {
     kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: l.payload.target_evals,
     rows_count: 1024, ...(shard_format === null ? {} : { shard_format }),
@@ -238,13 +238,13 @@ describe("shard format pairing", () => {
     // 升到 17：免检对弈机被要求写根输出，v16 领不到任务。
     expect((await setMin(ctx, admin.cookie, 17)).status).toBe(200);
     const raised = await playFormat(ctx, adminActor);
-    expect(raised.lease.payload.root_outputs).toBe(true);
+    expect(raised.lease.payload.shard_format).toBe(4);
     expect((await ctx.request("/api/v1/tasks/lease", { key: learner.key, body: { node_id: learner.nodeId, roles: ["learner"], games: [], driver: "pytorch", live_sessions: learner.sessions ?? [] } })).status).toBe(426);
 
     // 调回 16：v16 能领任务，但只拿到格式 3 的分片；格式 4 的分片留着待吸收，不拒收、不记证据。
     expect((await setMin(ctx, admin.cookie, 16)).status).toBe(200);
     const plain = await playFormat(ctx, adminActor);
-    expect(plain.lease.payload.root_outputs).toBeUndefined();
+    expect(plain.lease.payload.shard_format).toBeUndefined();
     const got = (await lease(ctx, learner, "learner"))!;
     expect(got.payload.shards.map((s: any) => [s.shard_id, s.shard_format])).toEqual([[plain.lease.lease_id, 3]]);
 
