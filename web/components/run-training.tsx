@@ -272,7 +272,7 @@ export function RunTraining({ d, history, outside = [] }: { d: RunDetail; histor
         one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, normal: { lo: d.run.reuse / 2, hi: d.run.reuse } }, false),
         one("t-rows", "每轮新局面", ms.map((m) => m.rows_added), (v) => cnText(v), { yMin: 0, yFmt: tickCn }),
         one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0, normal: { lo: 0, hi: d.run.max_model_lag_rounds / 4 } }),
-        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 0.5, alert: true } }),
+        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 1, alert: true } }),
         shown.length > 1 ? { ...stacked("t-sources", "来自哪台机器", [
           ...shown.map((id, i) => ({ name: names.get(id)!, cls: COLORS[i], of: (m: RoundMetric) => rowsOf(m, id) })),
           ...(others.length ? [{ name: "其他", cls: "other", of: (m: RoundMetric) => others.reduce((a, id) => a + rowsOf(m, id), 0) }] : []),
