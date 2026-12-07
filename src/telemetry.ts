@@ -25,6 +25,9 @@ const values = [
   ...seconds,
   "wait_before",
   "total",
+  // 学习轮自己量出的两段：foreground 从收到租约到交给后台交付（前台交付则到发出交单），background 是后台交付本身。
+  "foreground",
+  "background",
   "avg_game_length",
   "avg_batch_size",
   "avg_inference_batch",
@@ -318,10 +321,15 @@ export function overviewTelemetry(raw: string | null) {
     xIn = sum(inTransfer),
     xOut = sum(outTransfer),
     x = xIn === null && xOut === null ? null : (xIn ?? 0) + (xOut ?? 0);
-  const bg = background_delivery && xOut ? xOut : 0;
-  // 后台交付只占一个槽位：上一轮还没交完时，这一轮训练完要在这里等它。这段是这一轮真花掉的时间，单独画出来。
+  // 客户端量了这一轮自己的前台用时，就直接用它，后台交付是另量的一段；旧客户端只报 total，沿用按预领记录推断的算法。
+  const measured = t?.foreground !== undefined;
+  const bg = measured ? (t?.background ?? 0) : background_delivery && xOut ? xOut : 0;
+  const span = measured ? t?.foreground : t?.total;
+  // 后台交付只占一个槽位：上一轮还没交付完（含交单后的收尾），这一轮训练完要在这里等它。这段是这一轮真花掉的时间，单独画出来。
   const waitPredecessor = t?.wait_predecessor ?? 0;
-  const other = t?.total === undefined ? 0 : Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0) - waitPredecessor);
+  // 前台用时里没有后台交付的压缩上传。
+  const spent = measured && bg > 0 ? xIn : x;
+  const other = span === undefined ? 0 : Math.max(0, span - (v ?? 0) - (spent ?? 0) - (t?.train ?? 0) - waitPredecessor);
   // 新客户端把“其他”拆开报；旧客户端没有这些字段，返回的结构和以前完全一样。
   const split =
     t && learnerSteps.some((k) => t[k] !== undefined)

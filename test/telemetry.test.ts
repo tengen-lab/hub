@@ -480,3 +480,15 @@ it("splits a learner round's other time into the steps the client timed", () => 
   expect(round({ ...t, wait_predecessor: 0 })).not.toHaveProperty("wait_predecessor");
   expect(round({ ...t, diag: -1, setup: "x" }).other_parts).not.toHaveProperty("diag");
 });
+
+it("uses the client's own foreground time instead of guessing which uploads overlapped the next round", () => {
+  const base = { total: 60, train: 40, verify: { replay: 2 }, decompress: 1, compress: 1, upload_grant: 1, upload: 8 };
+  // 真在后台交付：前台 45 秒，后台交付 15 秒。即使 Hub 按预领记录以为是前台交付，也以客户端的量为准。
+  expect(round({ ...base, foreground: 45, background: 15 }, false)).toEqual({
+    wait: 0, verify: 2, train: 40, transfer: 1, other: 2, background_transfer: 15,
+  });
+  // 预领回复丢了，这一轮在前台上传：Hub 记着有下一轮，以前会把 10 秒上传藏进后台；客户端报的前台用时把它留在这一轮。
+  expect(round({ ...base, foreground: 60 }, true)).toEqual({ wait: 0, verify: 2, train: 40, transfer: 11, other: 7 });
+  // 没报这两项的客户端照旧推断。
+  expect(round(base, true)).toEqual({ wait: 0, verify: 2, train: 40, transfer: 1, other: 7, background_transfer: 10 });
+});
