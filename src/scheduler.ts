@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, readableSql, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, readableSql, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -359,7 +359,8 @@ async function learnInputs(
   for (const sh of rows) {
     // verification 在领任务这一刻定下，随租约冻结；audit 只管旁路抽检的安排，学习节点不再据它判断是否免检。
     const exempt = isVerificationExempt(verificationMode, sh.producer_role);
-    const sidecar = !exempt && deferrable(sh, auditable);
+    // auditable 只含 auditDeferral 从受信候选里筛出的分片。
+    const sidecar = !exempt && auditable?.has(sh.id) === true;
     const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), exempt);
     shards.push(wire);
     offered.push({
@@ -1843,7 +1844,8 @@ export async function prefetchLearnInputs(
   const { results: models } = await actorModels(env.DB, run.id, minModelRound, leaseRound, [...new Set(parsedRounds.flat())]);
   const url = (key: string) => issueBlobDownloadUrl(env, origin, key, now);
   const [shards, verifyModels] = await Promise.all([
-    // 免检标记和学习租约同一规则（learnInputs 去掉旁路抽检的部分）：客户端据此在预取时做后台检查，领到租约后核对一致才沿用。
+    // verification 和学习租约同一规则，校验模式不变时两者一致；audit 只给免检分片标 deferred，不判断旁路抽检，所以可能和租约不同。
+    // 客户端据此在预取时对免检分片做后台检查，领到租约后核对一致才沿用。
     Promise.all(pendingShards.map(async (sh) => {
       const exempt = isVerificationExempt(lease.verification_mode, sh.producer_role);
       return { ...shardInput(sh, await url(sh.object_key), exempt && withProducer, exempt), node_id: sh.node_id ?? "unknown_actor" };

@@ -29,7 +29,7 @@ export const nodeFormatsSql = (caps: string) => `COALESCE(${caps}->'$.shard_form
 
 /**
  * 可读性的唯一定义（SQL，分片表别名 s）：分片格式在读取方的可读格式（JSON 数组表达式）里。
- * 学习选片、预取、抽检选片、延后抽检的判断和对弈供给的计数都用它，不在别处另写。
+ * 学习选片（普通领取和预领）、预取、抽检选片和延后抽检的判断都用它，不在别处另写。
  */
 export const readableSql = (formats: string) => `s.shard_format IN (SELECT value FROM json_each(${formats}))`;
 
@@ -70,17 +70,15 @@ export async function auditDeferral(db: D1Database, run: TrainingRunRow, nowMs: 
   return new Set(JSON.parse(row.auditable) as string[]);
 }
 
-/**
- * 只延后管理员节点、未被对比标记、第一次计功的分片，而且要有生产者以外的评测机能审它。
- * 回退后重新吸收的分片已经计过功，证据也只在第一次计入，照旧在学习节点上同步审计。
- */
+/** 生产者在这个站点校验范围下免检：off 下所有人，external 下管理员账号。 */
 export const isVerificationExempt = (mode: VerificationMode, role: string | null | undefined) =>
   mode === "off" || (mode === "external" && role === "admin");
 
+/**
+ * 可以延后抽检的候选：管理员节点、未被对比标记、第一次计功的分片。回退后重新吸收的分片已经计过功，证据也只在第一次计入，
+ * 照旧在学习节点上同步审计。调用方只把这些候选交给 auditDeferral，它再筛出有生产者以外、能读其格式的在线评测机的分片。
+ */
 export const trustedShard = (s: AuditCandidate) => s.credited === 0 && s.producer_role === "admin" && s.check_level === "normal";
-export function deferrable(s: AuditCandidate, auditable: Set<string> | null) {
-  return auditable !== null && trustedShard(s) && auditable.has(s.id);
-}
 
 /**
  * 站点最低客户端版本达到这个值后，免检生产者的对弈租约才要求写入根输出（分片格式 4）。只是上线开关：
