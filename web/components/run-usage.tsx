@@ -124,9 +124,16 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
         tip: (x) => {
           const { phases } = points.find((m) => m.round === x)!;
           const parts = phases.other_parts;
-          return STAGES.flatMap(([k, name, cls]) => {
+          return STAGES.flatMap(([k, name, cls]): { cls: string; name: string; value: ReactNode }[] => {
             if (k === "wait_predecessor" && !phases.wait_predecessor) return [];
             const value = phases[k] ?? null;
+            // 后台校验与上一轮训练重叠，只在提示里列在校验旁边，不进柱子。
+            if (k === "verify" && phases.verify_background) {
+              return [
+                { cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> },
+                { cls: "bg-verify", name: "后台校验", value: <Measure value={seconds(phases.verify_background)} unit="秒" /> },
+              ];
+            }
             const row = { cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> };
             if (k !== "other" || !parts) return [row];
             return [row, ...OTHER_PARTS.flatMap(([p, label]) => {

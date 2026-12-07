@@ -28,6 +28,8 @@ const values = [
   // 学习轮自己量出的两段：foreground 从收到租约到交给后台交付（前台交付则到发出交单），background 是后台交付本身。
   "foreground",
   "background",
+  // 豁免分片在上一轮训练期间于后台校验的用时。与训练重叠，不计入任何前台阶段，也不从“其他”里扣。
+  "verify_background",
   "avg_game_length",
   "avg_batch_size",
   "avg_inference_batch",
@@ -345,6 +347,7 @@ export function overviewTelemetry(raw: string | null) {
           transfer: x === null ? null : bg > 0 ? (xIn ?? 0) : x,
           other,
           ...(bg > 0 ? { background_transfer: bg } : {}),
+          ...(t.verify_background ? { verify_background: t.verify_background } : {}),
           ...(waitPredecessor > 0 ? { wait_predecessor: waitPredecessor } : {}),
           ...(split
             ? {

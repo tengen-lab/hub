@@ -492,3 +492,15 @@ it("uses the client's own foreground time instead of guessing which uploads over
   // 没报这两项的客户端照旧推断。
   expect(round(base, true)).toEqual({ wait: 0, verify: 2, train: 40, transfer: 1, other: 7, background_transfer: 10 });
 });
+
+it("keeps background shard verification out of the round's phases and its 其他", () => {
+  const base = { total: 60, train: 40, verify: { replay: 2 }, decompress: 1, compress: 1, upload_grant: 1, upload: 8, foreground: 60 };
+  const without = round(base);
+  // 后台校验与训练重叠：不改任何前台阶段，也不从“其他”里扣，只作为附带的一项给提示用。
+  expect(round({ ...base, verify_background: 9.5 })).toEqual({ ...without, verify_background: 9.5 });
+  expect(cleanTimings({ verify_background: 9.5 })).toEqual({ verify_background: 9.5 });
+  const fields = timingFields(cleanTimings({ ...base, verify_background: 9.5 }));
+  expect(fields).toHaveProperty("verify_background", 9.5);
+  expect(fields.other_raw).toBe(timingFields(cleanTimings(base)).other_raw);
+  expect(cleanTimings({ verify_background: -1 })).toBeNull();
+});
