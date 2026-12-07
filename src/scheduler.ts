@@ -12,6 +12,16 @@ import {
   sessionOnlineSince,
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
+import {
+  DEFAULT_PROBE_PAIRS,
+  budgetRowsScaleFactor,
+  checkLongitudinalSaturation,
+  effectiveEvalsFull,
+  nextBudgetOnGrid,
+  shouldPromoteHorizontal,
+  summarizeInternalMilestone,
+} from "./auto-budget";
+import type { EvalMatch } from "./strength";
 import { TARGET_SHARD_SEC, learnerCanPlay, neededRows, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
   canCoRunActorWithSession,
@@ -499,6 +509,10 @@ type DispatchPayload = {
   upload_resume?: boolean;
   release_session?: boolean;
   is_milestone?: boolean;
+  probe_id?: number;
+  from_evals?: number;
+  to_evals?: number;
+  pairs?: number;
 };
 
 async function leasedTask(
@@ -1011,8 +1025,8 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards }: {
-        evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null; offeredShards?: OfferedShard[];
+      milestone: number | null, { evalId = null, probeId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards }: {
+        evalId?: number | null; probeId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null; offeredShards?: OfferedShard[];
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
@@ -1033,15 +1047,17 @@ export async function leaseNextTask(
           ? { config_overrides: overrides }
           : kind === "learn_round"
             ? { config_overrides: overrides, samples_per_round: run.samples_per_round, reuse: run.reuse }
-            : {}),
+            : kind === "eval_budget_probe"
+              ? { probe_id: payload.probe_id, from_evals: payload.from_evals, to_evals: payload.to_evals, pairs: payload.pairs }
+              : {}),
         report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
       };
       const db = env.DB;
       const stmts = [db.prepare(
         `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
-            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, driver,task_kind,wait_reason,versions_json)
+            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, probe_id, driver,task_kind,wait_reason,versions_json)
          SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-           strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?7, ?13, ?10, ?12, n.wait_reason, ?17
+           strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?7, ?13, ?24, ?10, ?12, n.wait_reason, ?17
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
          WHERE n.current_lease_id IS ?18 AND (?19 IS NULL OR n.idle_next_json->>'$.parent' IS NOT ?19)
            AND r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
@@ -1067,6 +1083,7 @@ export async function leaseNextTask(
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
            AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (SELECT COUNT(*) FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running') < ?23)
+           AND (?24 IS NULL OR EXISTS (SELECT 1 FROM budget_probes bp WHERE bp.id = ?24 AND bp.status = 'pending'))
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1
              AND ((r.session_node IS ?15 AND r.session_id IS ?16)
                OR (?22 = 1 AND r.current_round = r.latest_resume_round))
@@ -1080,7 +1097,7 @@ export async function leaseNextTask(
                SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                  AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, leaseExpiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency, probeId), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -1091,6 +1108,12 @@ export async function leaseNextTask(
              opponents_json = CASE WHEN ?1 = 'running' THEN ?6 ELSE opponents_json END
            WHERE id = ?4 AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?5)`,
         ).bind(kind === "verify_eval" ? "verifying" : "running", node.id, identity.id, evalId, leaseId, opponentsJson));
+      }
+      if (probeId !== null) {
+        stmts.push(db.prepare(
+          `UPDATE budget_probes SET status = 'running', node_id = ?1, user_id = ?2
+           WHERE id = ?3 AND status = 'pending' AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?4)`,
+        ).bind(node.id, identity.id, probeId, leaseId));
       }
       const [result] = await db.batch<{ leased_at: string }>(stmts);
       const granted = result.results[0];
@@ -1173,7 +1196,40 @@ export async function leaseNextTask(
         last_rejected_node: string | null;
         original_node_id: string | null;
       }>();
-      if (!e) continue;
+      if (!e) {
+        if (!verify && run.status === "active" && skipEvalVerify && Boolean(capabilities.budget_probe)) {
+          const bp = await env.DB.prepare(
+            `SELECT bp.* FROM budget_probes bp
+             JOIN uploads u ON u.id = bp.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
+             WHERE bp.run_id = ?1 AND bp.status = 'pending'
+             ORDER BY bp.milestone DESC, bp.id DESC LIMIT 1`,
+          ).bind(run.id).first<{
+            id: number; milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
+            from_evals: number; to_evals: number; pairs: number;
+          }>();
+          if (bp) {
+            const probePayload = {
+              kind: "eval_budget_probe",
+              run: toRunSummary(run),
+              probe_id: bp.id,
+              milestone: bp.milestone,
+              from_evals: bp.from_evals,
+              to_evals: bp.to_evals,
+              pairs: bp.pairs,
+              checkpoint_download: {
+                url: reference(bp.checkpoint_key),
+                sha256: bp.checkpoint_sha256,
+                size_bytes: bp.checkpoint_size,
+                filename: `model_r${bp.milestone}.pt`,
+              },
+              config_overrides: overrides,
+            };
+            const probeResult = await grant(probePayload, "evaluator", null, bp.milestone, { probeId: bp.id });
+            if (probeResult) return probeResult;
+          }
+        }
+        continue;
+      }
       let maxEvalConcurrency: number | null = null;
       if (!verify && run.status === "active") {
         const evalCounts = await env.DB.prepare(
@@ -2072,7 +2128,7 @@ export async function completeLease(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; driver: string; leased_at: string; versions_json:string|null; wait_reason:string|null }>();
+    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; probe_id: number | null; driver: string; leased_at: string; versions_json:string|null; wait_reason:string|null }>();
 
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
@@ -2204,6 +2260,7 @@ export async function completeLease(
     const evalId = lease.evaluation_id!;
     const submission = await db.prepare(
       `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json,
+              e.checkpoint_key, e.checkpoint_sha256, e.checkpoint_size,
               p.role AS evaluator_role,
               (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode
        FROM eval_results e JOIN uploads u
@@ -2212,7 +2269,7 @@ export async function completeLease(
          (NOT ?1 AND e.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
        LEFT JOIN user_profiles p ON p.user_id = e.user_id
        WHERE e.id = ?3`,
-    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string; evaluator_role: string | null; verification_mode: VerificationMode }>();
+    ).bind(Number(verify), lease.id, evalId).first<UploadRow & { node_id: string; user_id: string; attempt: number; opponents_json: string; checkpoint_key: string | null; checkpoint_sha256: string | null; checkpoint_size: number | null; evaluator_role: string | null; verification_mode: VerificationMode }>();
     if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
     let invalid: string | null = null;
     let code = "corrupt";
@@ -2264,6 +2321,44 @@ export async function completeLease(
           const prob = await db.prepare("SELECT spot_check_prob FROM service_settings WHERE id = 1").first<number>("spot_check_prob");
           if (Math.random() < prob!) stmts.push(scheduleRepeat(db, evalId, engine, run.game, nowIso));
         }
+        // idea-0044 Gate 1 (longitudinal saturation): when enabled on an active run,
+        // enqueue a horizontal same-model search-elasticity probe after consecutive
+        // milestones in the current budget era fail to beat predecessors (LCB95 <= 50%).
+        if (submission.attempt === 1 && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && submission.checkpoint_key && submission.checkpoint_sha256) {
+          const currM = effectiveEvalsFull(run.config_overrides_json);
+          const nextM = nextBudgetOnGrid(currM);
+          if (nextM !== null) {
+            const eraStart = Number(run.budget_changed_round ?? 0);
+            const pastRows = (await db.prepare(
+              `SELECT milestone, matches_json FROM eval_results
+               WHERE run_id = ?1 AND attempt = 1 AND status = 'completed'
+                 AND milestone > ?2 AND milestone < ?3 AND matches_json IS NOT NULL
+               ORDER BY milestone ASC`,
+            ).bind(run.id, eraStart, milestone).all<{ milestone: number; matches_json: string }>()).results;
+            const samples = pastRows
+              .map((r) => summarizeInternalMilestone(r.milestone, JSON.parse(r.matches_json) as EvalMatch[]))
+              .filter((x): x is NonNullable<typeof x> => x !== null);
+            const curSample = milestone > eraStart ? summarizeInternalMilestone(milestone, result.matches) : null;
+            if (curSample) samples.push(curSample);
+            const sat = checkLongitudinalSaturation(samples);
+            if (sat.saturated) {
+              const cooldownFloor = milestone - Math.max(1, run.milestone_interval) * 2;
+              const recentProbe = await db.prepare(
+                `SELECT id FROM budget_probes
+                 WHERE run_id = ?1 AND from_evals = ?2
+                   AND (status IN ('pending', 'running') OR milestone >= ?3)
+                 LIMIT 1`,
+              ).bind(run.id, currM, cooldownFloor).first<{ id: number }>();
+              if (!recentProbe) {
+                stmts.push(db.prepare(
+                  `INSERT OR IGNORE INTO budget_probes
+                     (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+                ).bind(run.id, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, DEFAULT_PROBE_PAIRS, nowIso));
+              }
+            }
+          }
+        }
       }
     }
     if (invalid) {
@@ -2275,6 +2370,97 @@ export async function completeLease(
         ).bind(submission.node_id, invalid,Number(verify),taskJson,evalId));
     }
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: [] },timingsJson,selfCheck,body.next);
+  }
+
+  if (kind === "budget_probe_done" && payload.kind === "eval_budget_probe") {
+    const probeId = lease.probe_id;
+    const fromEvals = Number(payload.from_evals);
+    const toEvals = Number(payload.to_evals);
+    const expectedPairs = Number(payload.pairs);
+    const games = Number(rep.games);
+    const pairs = Number(rep.pairs);
+    const wins = Number(rep.wins);
+    const draws = Number(rep.draws);
+    const losses = Number(rep.losses);
+    const score = Number(rep.score);
+    const pairedSe = rep.paired_se === null || rep.paired_se === undefined ? null : Number(rep.paired_se);
+    const pairedLcb95 = rep.paired_lcb95 === null || rep.paired_lcb95 === undefined ? null : Number(rep.paired_lcb95);
+    const wilsonLcb95 = Number(rep.wilson_lcb95);
+    const wallSec = Number(rep.wall_sec);
+    if (
+      probeId == null ||
+      !Number.isSafeInteger(pairs) || pairs < 1 || pairs !== expectedPairs ||
+      !Number.isSafeInteger(games) || games !== 2 * pairs ||
+      !Number.isSafeInteger(wins) || !Number.isSafeInteger(draws) || !Number.isSafeInteger(losses) ||
+      wins < 0 || draws < 0 || losses < 0 || wins + draws + losses !== games ||
+      !Number.isFinite(score) || score < 0 || score > 1 ||
+      (pairedSe !== null && (!Number.isFinite(pairedSe) || pairedSe < 0)) ||
+      (pairedLcb95 !== null && (!Number.isFinite(pairedLcb95) || pairedLcb95 < -1 || pairedLcb95 > 2)) ||
+      !Number.isFinite(wilsonLcb95) || wilsonLcb95 < 0 || wilsonLcb95 > 1 ||
+      !Number.isFinite(wallSec) || wallSec < 0
+    ) {
+      return { status: 400, body: { error: "invalid_budget_probe_result" } };
+    }
+    const currM = effectiveEvalsFull(run.config_overrides_json);
+    const canPromote =
+      run.status === "active" &&
+      Number(run.auto_scale_budget ?? 0) === 1 &&
+      currM === fromEvals &&
+      shouldPromoteHorizontal(pairs, pairedLcb95);
+    const reason = canPromote
+      ? "elasticity_confirmed"
+      : currM !== fromEvals
+        ? "budget_already_changed"
+        : "no_elasticity_gain";
+    const stmts: D1PreparedStatement[] = [
+      db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, eval_matches_contributed = eval_matches_contributed + ?, updated_at = ? WHERE user_id = ?")
+        .bind(wallSec, games, nowIso, identity.id),
+      db.prepare(
+        `UPDATE budget_probes
+         SET status = 'completed', games = ?1, wins = ?2, draws = ?3, losses = ?4,
+             score = ?5, paired_se = ?6, paired_lcb95 = ?7, wilson_lcb95 = ?8,
+             promoted = ?9, wall_sec = ?10, reason = ?11, completed_at = ?12
+         WHERE id = ?13 AND status = 'running'`,
+      ).bind(games, wins, draws, losses, score, pairedSe, pairedLcb95, wilsonLcb95, Number(canPromote), wallSec, reason, nowIso, probeId),
+    ];
+    if (canPromote) {
+      const patchJson = JSON.stringify({ n_evals_full: toEvals });
+      const scale = budgetRowsScaleFactor(fromEvals, toEvals);
+      const pct = (score * 100).toFixed(1);
+      const lcbPct = ((pairedLcb95 ?? 0) * 100).toFixed(1);
+      stmts.push(
+        db.prepare(
+          `UPDATE training_runs
+           SET config_overrides_json = json_patch(config_overrides_json, ?1),
+               budget_changed_round = current_round,
+               resume_requested_at = '1970-01-01T00:00:00.000Z',
+               config_patched_at = ?2,
+               updated_at = ?2
+           WHERE id = ?3 AND status = 'active' AND auto_scale_budget = 1
+             AND COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32) = ?4`,
+        ).bind(patchJson, nowIso, run.id, fromEvals),
+        db.prepare(
+          `UPDATE node_run_speeds
+           SET actor_rows = actor_rows * ?1
+           WHERE run_id = ?2 AND actor_rows > 0
+             AND COALESCE((SELECT json_extract(config_overrides_json, '$.n_evals_full') FROM training_runs WHERE id = ?2), 32) = ?3`,
+        ).bind(scale, run.id, toEvals),
+        auditStatement(db, identity, "system.budget.escalate", "training_run", run.id, {
+          probe_id: probeId, milestone: lease.milestone, from_evals: fromEvals, to_evals: toEvals,
+          games, wins, draws, losses, score, paired_lcb95: pairedLcb95, scale,
+        }),
+        db.prepare(
+          `INSERT INTO run_notices (run_id, kind, round, body, author_user_id, occurred_at, created_at)
+           VALUES (?1, 'hyperparam', ?2, ?3, NULL, ?4, ?4)`,
+        ).bind(
+          run.id,
+          run.current_round,
+          `自动涨搜门禁触发：第 ${lease.milestone} 轮同权重横向探针 M=${toEvals} 对 M=${fromEvals} 取得 ${wins}胜${draws}和${losses}负（得分率 ${pct}%，95% 配对置信下界 ${lcbPct}% > 50%），自对弈每步评估预算已自动由 ${fromEvals} 升档至 ${toEvals}。`,
+          nowIso,
+        ),
+      );
+    }
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, promoted: canPromote, to_evals: canPromote ? toEvals : fromEvals }, timingsJson, selfCheck, body.next);
   }
 
   if (kind === "verify_shards_done" && payload.kind === "verify_shards") {

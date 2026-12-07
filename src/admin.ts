@@ -2,6 +2,7 @@ import { importHistory } from "./import-history";
 import { onlineSince } from "./timing";
 import { actorBackend } from "./telemetry";
 import { runSupply } from "./supply";
+import { budgetRowsScaleFactor, effectiveEvalsFull } from "./auto-budget";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
 import { validateGpuRates } from "./cost";
@@ -300,6 +301,7 @@ const PATCH_FIELDS = [
   "samples_per_round",
   "reuse",
   "config_overrides",
+  "auto_scale_budget",
 ];
 
 /** 合并进现有覆盖项的 JSON（null 表示删掉该项），不合法时返回错误说明。 */
@@ -368,10 +370,20 @@ export async function handleAdminPatchRun(
   if (reuse !== undefined && (typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1)) {
     return Response.json({ error: "reuse must be a positive integer" }, { status: 400 });
   }
+  const autoScaleBudget = body.auto_scale_budget;
+  if (autoScaleBudget !== undefined && typeof autoScaleBudget !== "boolean") {
+    return Response.json({ error: "auto_scale_budget must be a boolean" }, { status: 400 });
+  }
   const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
   if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
   const requiresV15 = overrides?.requiresV15 ?? false;
   const minLearnerVersion = requiresV15 ? 15 : 10;
+  const prevRow = overrides
+    ? await env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id = ?")
+        .bind(runId)
+        .first<{ config_overrides_json: string }>()
+    : null;
+  const oldEvalsFull = prevRow ? effectiveEvalsFull(prevRow.config_overrides_json) : null;
   const nowIso = new Date().toISOString();
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
@@ -383,6 +395,11 @@ export async function handleAdminPatchRun(
        max_model_lag_rounds = COALESCE(?8, max_model_lag_rounds),
        samples_per_round = COALESCE(?9, samples_per_round),
        reuse = COALESCE(?10, reuse),
+       auto_scale_budget = COALESCE(?13, auto_scale_budget),
+       budget_changed_round = CASE WHEN ?6 IS NOT NULL
+         AND COALESCE(json_extract(json_patch(config_overrides_json, ?6), '$.n_evals_full'), 32)
+             IS NOT COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32)
+         THEN current_round ELSE budget_changed_round END,
        resume_requested_at = CASE WHEN
          (?6 IS NOT NULL AND json(json_patch(config_overrides_json, ?6)) IS NOT json(config_overrides_json))
          OR (?8 IS NOT NULL AND ?8 <> max_model_lag_rounds)
@@ -412,7 +429,7 @@ export async function handleAdminPatchRun(
              WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
                AND l.status = 'leased' AND l.expires_at > ?3 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < ?11
            )))`,
-  ).bind(status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null, maxLag ?? null, samples ?? null, reuse ?? null, minLearnerVersion, requiresV15 ? 1 : 0),
+  ).bind(status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null, maxLag ?? null, samples ?? null, reuse ?? null, minLearnerVersion, requiresV15 ? 1 : 0, autoScaleBudget === undefined ? null : Number(autoScaleBudget)),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
     const exists = await env.DB.prepare(
@@ -447,6 +464,18 @@ export async function handleAdminPatchRun(
       return Response.json({ error: "learner_client_upgrade_required" }, { status: 409 });
     }
     return Response.json({ error: "verification_gate_open" }, { status: 409 });
+  }
+  if (overrides && oldEvalsFull !== null) {
+    const afterRow = await env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id = ?")
+      .bind(runId)
+      .first<{ config_overrides_json: string }>();
+    const newEvalsFull = afterRow ? effectiveEvalsFull(afterRow.config_overrides_json) : oldEvalsFull;
+    if (newEvalsFull !== oldEvalsFull) {
+      const scale = budgetRowsScaleFactor(oldEvalsFull, newEvalsFull);
+      await env.DB.prepare(
+        "UPDATE node_run_speeds SET actor_rows = actor_rows * ?1 WHERE run_id = ?2 AND actor_rows > 0",
+      ).bind(scale, runId).run();
+    }
   }
   return Response.json({ ok: true });
 }

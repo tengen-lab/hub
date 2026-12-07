@@ -106,6 +106,8 @@ export interface TrainingRunRow {
   resume_requested_at: string | null;
   config_patched_at: string | null;
   config_overrides_json: string;
+  auto_scale_budget?: number;
+  budget_changed_round?: number;
   created_by: string | null;
   created_at: string;
   updated_at: string;
