@@ -2381,6 +2381,7 @@ export async function completeLease(
                   maxProbePairs(run.game),
                   run.auto_budget_probe_pairs ?? defaultProbePairs(run.game),
                 );
+                const expectedCompletedCount = eraRows.filter((r) => r.milestone !== milestone).length + 1;
                 stmts.push(db.prepare(
                   `INSERT OR IGNORE INTO budget_probes
                      (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
@@ -2390,8 +2391,10 @@ export async function completeLease(
                      WHERE r.id = ?1 AND r.status = 'active' AND r.auto_scale_budget = 1 AND r.epoch = ?2
                        AND COALESCE(json_extract(r.config_overrides_json, '$.n_evals_full'), 32) = ?7
                        AND COALESCE(r.auto_budget_max_evals, 257) >= ?8
-                       AND r.budget_changed_round < ?3
+                       AND r.budget_changed_round = ?12 AND r.budget_changed_round < ?3
                    )
+                     AND (SELECT COUNT(*) FROM eval_results er
+                          WHERE er.run_id = ?1 AND er.attempt = 1 AND er.status = 'completed' AND er.milestone > ?12) = ?13
                      AND NOT EXISTS (
                        SELECT 1 FROM eval_results er
                        WHERE er.run_id = ?1 AND er.attempt = 1 AND er.status = 'completed' AND er.milestone > ?3
@@ -2401,7 +2404,7 @@ export async function completeLease(
                        WHERE run_id = ?1 AND epoch = ?2 AND from_evals = ?7
                          AND (status IN ('pending', 'running') OR (status = 'completed' AND milestone >= ?11))
                      )`,
-                ).bind(run.id, run.epoch, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, probePairs, nowIso, cooldownFloor));
+                ).bind(run.id, run.epoch, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, probePairs, nowIso, cooldownFloor, eraStart, expectedCompletedCount));
               }
             }
           }
