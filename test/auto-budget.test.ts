@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   budgetRowsScaleFactor,
   checkLongitudinalSaturation,
+  defaultProbePairs,
   effectiveEvalsFull,
   GUMBEL_SH_GRID_K16,
   nextBudgetOnGrid,
@@ -27,6 +28,9 @@ describe("auto-budget pure logic", () => {
     expect(effectiveEvalsFull("{}")).toBe(32);
     expect(effectiveEvalsFull('{"n_evals_full":65}')).toBe(65);
     expect(budgetRowsScaleFactor(32, 65)).toBeCloseTo(35 / 68, 9);
+    expect(defaultProbePairs("go9")).toBe(50);
+    expect(defaultProbePairs("gomoku15_multirule")).toBe(60);
+    expect(defaultProbePairs("xiangqi")).toBe(64);
   });
 
   it("matches live XQ_b6c512 r3504..r4032 longitudinal saturation signal", () => {
@@ -232,5 +236,91 @@ describe("auto-budget D1 orchestration and EMA rescaling", () => {
     expect(notice?.round).toBe(64);
     expect(notice?.body).toContain("32");
     expect(notice?.body).toContain("49");
+  });
+
+  it("rescales actor_rows exactly once under repeated PATCH, allows admin probe under verification_mode=all, invalidates on rollback, and rejects contradictory stats", async () => {
+    const s = await setup({ milestone_interval: 16 });
+    const { ctx, admin, run } = s;
+    const db = ctx.env.DB;
+
+    // 1) Duplicate/repeated n_evals_full PATCH must rescale actor_rows only once (SQLite trigger is atomic on OLD != NEW).
+    const actor = await s.node("actor-dup", ["actor"], [], undefined, undefined, undefined, { client_version: 17 });
+    await db.prepare(
+      `INSERT INTO node_run_speeds (run_id, node_id, actor_seconds, actor_play_seconds, actor_evals, actor_rows)
+       VALUES (?, ?, 100, 90, 350000, 10000)`,
+    ).bind(run.id, actor.nodeId).run();
+
+    const [p1, p2] = await Promise.all([
+      ctx.request(`/api/v1/admin/runs/${run.id}`, {
+        cookie: admin.cookie,
+        method: "PATCH",
+        body: { config_overrides: { n_evals_full: 49 }, auto_scale_budget: true },
+      }),
+      ctx.request(`/api/v1/admin/runs/${run.id}`, {
+        cookie: admin.cookie,
+        method: "PATCH",
+        body: { config_overrides: { n_evals_full: 49 }, auto_scale_budget: true },
+      }),
+    ]);
+    expect(p1.status).toBe(200);
+    expect(p2.status).toBe(200);
+    const speedAfter = await db.prepare(
+      "SELECT actor_rows FROM node_run_speeds WHERE run_id = ? AND node_id = ?",
+    ).bind(run.id, actor.nodeId).first<{ actor_rows: number }>();
+    expect(speedAfter?.actor_rows).toBeCloseTo(10000 * (35 / 52), 3);
+
+    // 2) Under verification_mode = "all", admin evaluator CAN still lease eval_budget_probe.
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { verification_mode: "all" },
+    });
+    const learner = await s.node("learner-1", ["learner"], [], undefined, undefined, undefined, { client_version: 17 });
+    await learnRound(ctx, learner);
+    const modelUpload = await db.prepare(
+      "SELECT id, sha256, size_bytes FROM uploads WHERE run_id = ? AND status = 'committed' LIMIT 1",
+    ).bind(run.id).first<{ id: string; sha256: string; size_bytes: number }>();
+    expect(modelUpload).toBeTruthy();
+
+    const adminEval = await s.node("eval-admin-all", ["evaluator"], [], undefined, undefined, undefined, {
+      client_version: 17,
+      budget_probe: true,
+    });
+    const nowIso = new Date().toISOString();
+    await db.prepare("UPDATE training_runs SET current_round = 32 WHERE id = ?").bind(run.id).run();
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 32, ?, ?, ?, 49, 65, 64, ?)`,
+    ).bind(run.id, modelUpload!.id, modelUpload!.sha256, modelUpload!.size_bytes, nowIso).run();
+
+    const allModeLease = await lease(ctx, adminEval, "evaluator");
+    expect(allModeLease?.payload.kind).toBe("eval_budget_probe");
+
+    // 3) Contradictory stats (score != (wins + 0.5*draws)/games or paired_lcb95 > score) -> 400.
+    const badStats = await complete(ctx, adminEval, allModeLease!.lease_id, {
+      kind: "budget_probe_done",
+      games: 128,
+      pairs: 64,
+      wins: 64,
+      draws: 0,
+      losses: 64,
+      score: 0.9,
+      paired_se: 0.01,
+      paired_lcb95: 0.88,
+      wilson_lcb95: 0.85,
+      wall_sec: 5.0,
+    });
+    expect(badStats.status).toBe(400);
+
+    // 4) Rollback (epoch bump) invalidates running probe & cancels its lease via trigger.
+    await db.prepare("UPDATE training_runs SET epoch = epoch + 1 WHERE id = ?").bind(run.id).run();
+    const probeAfterRb = await db.prepare("SELECT status FROM budget_probes WHERE run_id = ? AND milestone = 32")
+      .bind(run.id)
+      .first<{ status: string }>();
+    const leaseAfterRb = await db.prepare("SELECT status FROM task_leases WHERE id = ?")
+      .bind(allModeLease!.lease_id)
+      .first<{ status: string }>();
+    expect(probeAfterRb?.status).toBe("failed");
+    expect(leaseAfterRb?.status).toBe("cancelled");
   });
 });

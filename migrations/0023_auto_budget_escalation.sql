@@ -54,6 +54,48 @@ BEGIN
   WHERE id = NEW.probe_id AND status = 'running';
 END;
 
+-- Atomically rescale actor_rows EMA exactly once whenever n_evals_full actually changes
+-- (eliminates concurrent double-scaling across manual PATCH and auto-escalation) and retire
+-- superseded pending probes from the old budget tier.
+CREATE TRIGGER rescale_actor_rows_on_budget_change AFTER UPDATE OF config_overrides_json ON training_runs
+WHEN COALESCE(json_extract(NEW.config_overrides_json, '$.n_evals_full'), 32)
+  IS NOT COALESCE(json_extract(OLD.config_overrides_json, '$.n_evals_full'), 32)
+BEGIN
+  UPDATE node_run_speeds
+  SET actor_rows = actor_rows * (
+    (COALESCE(json_extract(OLD.config_overrides_json, '$.n_evals_full'), 32) + 3.0) /
+    (COALESCE(json_extract(NEW.config_overrides_json, '$.n_evals_full'), 32) + 3.0)
+  )
+  WHERE run_id = NEW.id AND actor_rows > 0;
+
+  UPDATE budget_probes
+  SET status = 'failed', reason = 'budget_changed', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND status = 'pending'
+    AND from_evals <> COALESCE(json_extract(NEW.config_overrides_json, '$.n_evals_full'), 32);
+END;
+
+-- Retire pending probes if auto_scale_budget is turned off.
+CREATE TRIGGER cancel_probes_on_auto_scale_off AFTER UPDATE OF auto_scale_budget ON training_runs
+WHEN OLD.auto_scale_budget = 1 AND NEW.auto_scale_budget = 0
+BEGIN
+  UPDATE budget_probes
+  SET status = 'failed', reason = 'auto_scale_disabled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND status = 'pending';
+END;
+
+-- Invalidate pending/running probes and cancel their leases when a run rolls back (epoch increments).
+CREATE TRIGGER invalidate_probes_on_rollback AFTER UPDATE OF epoch ON training_runs
+WHEN NEW.epoch > OLD.epoch
+BEGIN
+  UPDATE budget_probes
+  SET status = 'failed', reason = 'rolled_back', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND status IN ('pending', 'running');
+
+  UPDATE task_leases
+  SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND probe_id IS NOT NULL AND status = 'leased';
+END;
+
 -- Exclude eval_budget_probe from the 24h fraud-gate data-submitter denominator.
 DROP TRIGGER IF EXISTS note_data_submitter;
 CREATE TRIGGER note_data_submitter AFTER UPDATE OF status ON task_leases

@@ -2,7 +2,6 @@ import { importHistory } from "./import-history";
 import { onlineSince } from "./timing";
 import { actorBackend } from "./telemetry";
 import { runSupply } from "./supply";
-import { budgetRowsScaleFactor, effectiveEvalsFull } from "./auto-budget";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
 import { validateGpuRates } from "./cost";
@@ -378,12 +377,6 @@ export async function handleAdminPatchRun(
   if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
   const requiresV15 = overrides?.requiresV15 ?? false;
   const minLearnerVersion = requiresV15 ? 15 : 10;
-  const prevRow = overrides
-    ? await env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id = ?")
-        .bind(runId)
-        .first<{ config_overrides_json: string }>()
-    : null;
-  const oldEvalsFull = prevRow ? effectiveEvalsFull(prevRow.config_overrides_json) : null;
   const nowIso = new Date().toISOString();
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
@@ -464,18 +457,6 @@ export async function handleAdminPatchRun(
       return Response.json({ error: "learner_client_upgrade_required" }, { status: 409 });
     }
     return Response.json({ error: "verification_gate_open" }, { status: 409 });
-  }
-  if (overrides && oldEvalsFull !== null) {
-    const afterRow = await env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id = ?")
-      .bind(runId)
-      .first<{ config_overrides_json: string }>();
-    const newEvalsFull = afterRow ? effectiveEvalsFull(afterRow.config_overrides_json) : oldEvalsFull;
-    if (newEvalsFull !== oldEvalsFull) {
-      const scale = budgetRowsScaleFactor(oldEvalsFull, newEvalsFull);
-      await env.DB.prepare(
-        "UPDATE node_run_speeds SET actor_rows = actor_rows * ?1 WHERE run_id = ?2 AND actor_rows > 0",
-      ).bind(scale, runId).run();
-    }
   }
   return Response.json({ ok: true });
 }

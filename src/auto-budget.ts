@@ -10,6 +10,14 @@ export const DEFAULT_CONSECUTIVE_SATURATED_K = 2;
 export const DEFAULT_MIN_LONGITUDINAL_GAMES = 16;
 export const DEFAULT_MIN_HORIZONTAL_PAIRS = 16;
 
+/** Per-game default probe pair count capped to each game's real opening library size. */
+export function defaultProbePairs(game: string): number {
+  if (game === "go9") return 50;
+  if (game === "gomoku15_multirule") return 60;
+  if (game === "xiangqi") return 64;
+  return 50;
+}
+
 const Z95_ONE_SIDED = 1.6448536269514722;
 
 /** Parse effective `n_evals_full` from a run's `config_overrides_json`. */

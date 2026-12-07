@@ -13,9 +13,10 @@ import {
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import {
-  DEFAULT_PROBE_PAIRS,
+  DEFAULT_MIN_LONGITUDINAL_GAMES,
   budgetRowsScaleFactor,
   checkLongitudinalSaturation,
+  defaultProbePairs,
   effectiveEvalsFull,
   nextBudgetOnGrid,
   shouldPromoteHorizontal,
@@ -1083,7 +1084,11 @@ export async function leaseNextTask(
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
            AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (SELECT COUNT(*) FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running') < ?23)
-           AND (?24 IS NULL OR EXISTS (SELECT 1 FROM budget_probes bp WHERE bp.id = ?24 AND bp.status = 'pending'))
+           AND (?24 IS NULL OR (r.auto_scale_budget = 1
+             AND NOT EXISTS (SELECT 1 FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running')
+             AND NOT EXISTS (SELECT 1 FROM budget_probes bp2 WHERE bp2.run_id = r.id AND bp2.status = 'running')
+             AND EXISTS (SELECT 1 FROM budget_probes bp WHERE bp.id = ?24 AND bp.status = 'pending'
+               AND bp.from_evals = COALESCE(json_extract(r.config_overrides_json, '$.n_evals_full'), 32))))
            AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1
              AND ((r.session_node IS ?15 AND r.session_id IS ?16)
                OR (?22 = 1 AND r.current_round = r.latest_resume_round))
@@ -1197,13 +1202,21 @@ export async function leaseNextTask(
         original_node_id: string | null;
       }>();
       if (!e) {
-        if (!verify && run.status === "active" && skipEvalVerify && Boolean(capabilities.budget_probe)) {
+        const canRunProbe = identity.profile.role === "admin" || skipEvalVerify;
+        if (!verify && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && canRunProbe && Boolean(capabilities.budget_probe)) {
+          const currM = effectiveEvalsFull(run.config_overrides_json);
+          // Retire any pending probe whose checkpoint was deleted/invalidated so future milestones aren't blocked.
+          await env.DB.prepare(
+            `UPDATE budget_probes SET status = 'failed', reason = 'checkpoint_unavailable', completed_at = ?1
+             WHERE run_id = ?2 AND status = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = budget_probes.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0)`,
+          ).bind(nowIso, run.id).run();
           const bp = await env.DB.prepare(
             `SELECT bp.* FROM budget_probes bp
              JOIN uploads u ON u.id = bp.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
-             WHERE bp.run_id = ?1 AND bp.status = 'pending'
+             WHERE bp.run_id = ?1 AND bp.status = 'pending' AND bp.from_evals = ?2
              ORDER BY bp.milestone DESC, bp.id DESC LIMIT 1`,
-          ).bind(run.id).first<{
+          ).bind(run.id, currM).first<{
             id: number; milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
             from_evals: number; to_evals: number; pairs: number;
           }>();
@@ -2327,8 +2340,9 @@ export async function completeLease(
         if (submission.attempt === 1 && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && submission.checkpoint_key && submission.checkpoint_sha256) {
           const currM = effectiveEvalsFull(run.config_overrides_json);
           const nextM = nextBudgetOnGrid(currM);
-          if (nextM !== null) {
-            const eraStart = Number(run.budget_changed_round ?? 0);
+          const eraStart = Number(run.budget_changed_round ?? 0);
+          const curSample = milestone > eraStart ? summarizeInternalMilestone(milestone, result.matches) : null;
+          if (nextM !== null && curSample !== null && curSample.games >= DEFAULT_MIN_LONGITUDINAL_GAMES) {
             const pastRows = (await db.prepare(
               `SELECT milestone, matches_json FROM eval_results
                WHERE run_id = ?1 AND attempt = 1 AND status = 'completed'
@@ -2338,24 +2352,21 @@ export async function completeLease(
             const samples = pastRows
               .map((r) => summarizeInternalMilestone(r.milestone, JSON.parse(r.matches_json) as EvalMatch[]))
               .filter((x): x is NonNullable<typeof x> => x !== null);
-            const curSample = milestone > eraStart ? summarizeInternalMilestone(milestone, result.matches) : null;
-            if (curSample) samples.push(curSample);
+            samples.push(curSample);
             const sat = checkLongitudinalSaturation(samples);
             if (sat.saturated) {
               const cooldownFloor = milestone - Math.max(1, run.milestone_interval) * 2;
-              const recentProbe = await db.prepare(
-                `SELECT id FROM budget_probes
-                 WHERE run_id = ?1 AND from_evals = ?2
-                   AND (status IN ('pending', 'running') OR milestone >= ?3)
-                 LIMIT 1`,
-              ).bind(run.id, currM, cooldownFloor).first<{ id: number }>();
-              if (!recentProbe) {
-                stmts.push(db.prepare(
-                  `INSERT OR IGNORE INTO budget_probes
-                     (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
-                ).bind(run.id, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, DEFAULT_PROBE_PAIRS, nowIso));
-              }
+              const probePairs = defaultProbePairs(run.game);
+              stmts.push(db.prepare(
+                `INSERT OR IGNORE INTO budget_probes
+                   (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM budget_probes
+                   WHERE run_id = ?1 AND from_evals = ?6
+                     AND (status IN ('pending', 'running') OR (status = 'completed' AND milestone >= ?10))
+                 )`,
+              ).bind(run.id, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, probePairs, nowIso, cooldownFloor));
             }
           }
         }
@@ -2377,41 +2388,69 @@ export async function completeLease(
     const fromEvals = Number(payload.from_evals);
     const toEvals = Number(payload.to_evals);
     const expectedPairs = Number(payload.pairs);
-    const games = Number(rep.games);
-    const pairs = Number(rep.pairs);
-    const wins = Number(rep.wins);
-    const draws = Number(rep.draws);
-    const losses = Number(rep.losses);
-    const score = Number(rep.score);
-    const pairedSe = rep.paired_se === null || rep.paired_se === undefined ? null : Number(rep.paired_se);
-    const pairedLcb95 = rep.paired_lcb95 === null || rep.paired_lcb95 === undefined ? null : Number(rep.paired_lcb95);
-    const wilsonLcb95 = Number(rep.wilson_lcb95);
-    const wallSec = Number(rep.wall_sec);
+    const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
     if (
       probeId == null ||
+      !isNum(rep.games) || !isNum(rep.pairs) || !isNum(rep.wins) || !isNum(rep.draws) || !isNum(rep.losses) ||
+      !isNum(rep.score) || !isNum(rep.wilson_lcb95) || !isNum(rep.wall_sec) ||
+      (rep.paired_se !== null && rep.paired_se !== undefined && !isNum(rep.paired_se)) ||
+      (rep.paired_lcb95 !== null && rep.paired_lcb95 !== undefined && !isNum(rep.paired_lcb95))
+    ) {
+      return { status: 400, body: { error: "invalid_budget_probe_result" } };
+    }
+    const { games, pairs, wins, draws, losses, wilson_lcb95: wilsonLcb95, wall_sec: wallSec } = rep;
+    const pairedSe = rep.paired_se == null ? null : rep.paired_se;
+    const pairedLcb95 = rep.paired_lcb95 == null ? null : rep.paired_lcb95;
+    const expectedScore = games > 0 ? (wins + 0.5 * draws) / games : NaN;
+    if (
       !Number.isSafeInteger(pairs) || pairs < 1 || pairs !== expectedPairs ||
       !Number.isSafeInteger(games) || games !== 2 * pairs ||
       !Number.isSafeInteger(wins) || !Number.isSafeInteger(draws) || !Number.isSafeInteger(losses) ||
       wins < 0 || draws < 0 || losses < 0 || wins + draws + losses !== games ||
-      !Number.isFinite(score) || score < 0 || score > 1 ||
-      (pairedSe !== null && (!Number.isFinite(pairedSe) || pairedSe < 0)) ||
-      (pairedLcb95 !== null && (!Number.isFinite(pairedLcb95) || pairedLcb95 < -1 || pairedLcb95 > 2)) ||
-      !Number.isFinite(wilsonLcb95) || wilsonLcb95 < 0 || wilsonLcb95 > 1 ||
-      !Number.isFinite(wallSec) || wallSec < 0
+      Math.abs(rep.score - expectedScore) > 1e-4 ||
+      (pairedSe !== null && pairedSe < 0) ||
+      (pairedLcb95 !== null && (pairedLcb95 < -1 || pairedLcb95 > expectedScore + 1e-4)) ||
+      wilsonLcb95 < 0 || wilsonLcb95 > expectedScore + 1e-4 ||
+      wallSec < 0
     ) {
       return { status: 400, body: { error: "invalid_budget_probe_result" } };
     }
+    const score = expectedScore;
+    const epochMatches = Number(payload.epoch) === run.epoch;
     const currM = effectiveEvalsFull(run.config_overrides_json);
-    const canPromote =
+    const wantsPromote =
+      epochMatches &&
       run.status === "active" &&
       Number(run.auto_scale_budget ?? 0) === 1 &&
       currM === fromEvals &&
       shouldPromoteHorizontal(pairs, pairedLcb95);
-    const reason = canPromote
+
+    // Execute the conditional promotion UPDATE first so `promoted`, audit log, and
+    // public notice strictly reflect whether THIS probe won the race (and the D1
+    // trigger rescales node_run_speeds.actor_rows exactly once).
+    let didPromote = false;
+    if (wantsPromote) {
+      const patchJson = JSON.stringify({ n_evals_full: toEvals });
+      const promoRes = await db.prepare(
+        `UPDATE training_runs
+         SET config_overrides_json = json_patch(config_overrides_json, ?1),
+             budget_changed_round = current_round,
+             resume_requested_at = '1970-01-01T00:00:00.000Z',
+             config_patched_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3 AND status = 'active' AND auto_scale_budget = 1 AND epoch = ?4
+           AND COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32) = ?5`,
+      ).bind(patchJson, nowIso, run.id, run.epoch, fromEvals).run();
+      didPromote = (promoRes.meta?.changes ?? 0) > 0;
+    }
+
+    const reason = didPromote
       ? "elasticity_confirmed"
-      : currM !== fromEvals
-        ? "budget_already_changed"
-        : "no_elasticity_gain";
+      : !epochMatches
+        ? "rolled_back"
+        : wantsPromote || currM !== fromEvals
+          ? "budget_already_changed"
+          : "no_elasticity_gain";
     const stmts: D1PreparedStatement[] = [
       db.prepare("UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, eval_matches_contributed = eval_matches_contributed + ?, updated_at = ? WHERE user_id = ?")
         .bind(wallSec, games, nowIso, identity.id),
@@ -2421,30 +2460,13 @@ export async function completeLease(
              score = ?5, paired_se = ?6, paired_lcb95 = ?7, wilson_lcb95 = ?8,
              promoted = ?9, wall_sec = ?10, reason = ?11, completed_at = ?12
          WHERE id = ?13 AND status = 'running'`,
-      ).bind(games, wins, draws, losses, score, pairedSe, pairedLcb95, wilsonLcb95, Number(canPromote), wallSec, reason, nowIso, probeId),
+      ).bind(games, wins, draws, losses, score, pairedSe, pairedLcb95, wilsonLcb95, Number(didPromote), wallSec, reason, nowIso, probeId),
     ];
-    if (canPromote) {
-      const patchJson = JSON.stringify({ n_evals_full: toEvals });
+    if (didPromote) {
       const scale = budgetRowsScaleFactor(fromEvals, toEvals);
       const pct = (score * 100).toFixed(1);
       const lcbPct = ((pairedLcb95 ?? 0) * 100).toFixed(1);
       stmts.push(
-        db.prepare(
-          `UPDATE training_runs
-           SET config_overrides_json = json_patch(config_overrides_json, ?1),
-               budget_changed_round = current_round,
-               resume_requested_at = '1970-01-01T00:00:00.000Z',
-               config_patched_at = ?2,
-               updated_at = ?2
-           WHERE id = ?3 AND status = 'active' AND auto_scale_budget = 1
-             AND COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32) = ?4`,
-        ).bind(patchJson, nowIso, run.id, fromEvals),
-        db.prepare(
-          `UPDATE node_run_speeds
-           SET actor_rows = actor_rows * ?1
-           WHERE run_id = ?2 AND actor_rows > 0
-             AND COALESCE((SELECT json_extract(config_overrides_json, '$.n_evals_full') FROM training_runs WHERE id = ?2), 32) = ?3`,
-        ).bind(scale, run.id, toEvals),
         auditStatement(db, identity, "system.budget.escalate", "training_run", run.id, {
           probe_id: probeId, milestone: lease.milestone, from_evals: fromEvals, to_evals: toEvals,
           games, wins, draws, losses, score, paired_lcb95: pairedLcb95, scale,
@@ -2460,7 +2482,7 @@ export async function completeLease(
         ),
       );
     }
-    return finishLease(db, lease.id, nowIso, stmts, { ok: true, promoted: canPromote, to_evals: canPromote ? toEvals : fromEvals }, timingsJson, selfCheck, body.next);
+    return finishLease(db, lease.id, nowIso, stmts, { ok: true, promoted: didPromote, to_evals: didPromote ? toEvals : fromEvals }, timingsJson, selfCheck, body.next);
   }
 
   if (kind === "verify_shards_done" && payload.kind === "verify_shards") {
