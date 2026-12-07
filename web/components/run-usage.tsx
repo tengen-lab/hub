@@ -124,21 +124,16 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
         tip: (x) => {
           const { phases } = points.find((m) => m.round === x)!;
           const parts = phases.other_parts;
-          return STAGES.flatMap(([k, name, cls]): { cls: string; name: string; value: ReactNode }[] => {
+          const row = (cls: string, name: string, value: number | null) => ({ cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> });
+          return STAGES.flatMap(([k, name, cls]) => {
             if (k === "wait_predecessor" && !phases.wait_predecessor) return [];
-            const value = phases[k] ?? null;
+            const shown = row(cls, name, phases[k] ?? null);
             // 后台校验与上一轮训练重叠，只在提示里列在校验旁边，不进柱子。
-            if (k === "verify" && phases.verify_background) {
-              return [
-                { cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> },
-                { cls: "bg-verify", name: "后台校验", value: <Measure value={seconds(phases.verify_background)} unit="秒" /> },
-              ];
-            }
-            const row = { cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> };
-            if (k !== "other" || !parts) return [row];
-            return [row, ...OTHER_PARTS.flatMap(([p, label]) => {
+            if (k === "verify" && phases.verify_background) return [shown, row("bg-verify", "后台校验", phases.verify_background)];
+            if (k !== "other" || !parts) return [shown];
+            return [shown, ...OTHER_PARTS.flatMap(([p, label]) => {
               const v = parts[p];
-              return v === undefined || v <= 0 ? [] : [{ cls: "other-part", name: label, value: <Measure value={seconds(v)} unit="秒" /> }];
+              return v === undefined || v <= 0 ? [] : [row("other-part", label, v)];
             })];
           });
         },
