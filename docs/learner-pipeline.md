@@ -93,8 +93,8 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 现有的轮差判断改用剩余轮差，代替 `max_model_lag_rounds`：
 
 - `supplyLimit`（`src/dispatch.ts:6-18`）；
-- `shardFitsLag`（`src/dispatch.ts:35-46`）；
-- `runSupply` 里的调用（`src/supply.ts:132-137`、`:141-146`）。
+- `shardFitsLag`（`src/dispatch.ts:36-46`）；
+- `runSupply` 里的调用（`src/supply.ts:113-119`、`:132-137`）。
 
 具体效果：
 
