@@ -34,7 +34,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 
 | 操作 | 请求 | 字段 |
 |---|---|---|
-| 看全部状态 | `GET /api/v1/admin/state` | 返回设置、用户、邀请码、训练线、节点；`comparisons` 为需四倍抽查的节点，`disputes` 列出有争议的两份成绩及其报告 |
+| 看全部状态 | `GET /api/v1/admin/state` | 返回设置、用户、邀请码、训练线、节点；`comparisons` 为需四倍抽查的节点，`disputes` 列出有争议的两份成绩及其报告，`budget_probes` 列出最近 50 条自动涨搜横向探针记录 |
 | 看存储 | `GET /api/v1/admin/storage` | 总占用、按线及文件种类的份数与字节数、逐份权重和存档的保护原因、最近核对的未登记对象。费用以当前占用估算，每月前 10 GB 免费，其余每 GB 0.015 美元 |
 | 预览或执行清理 | `POST /api/v1/admin/storage/cleanup` | `file_ids` 为 1 到 500 个明确的文件 id，`dry_run` 必填。返回 `count`、`bytes`、`file_ids`、`rejected`、`makes_unrecoverable`、`unrecoverable_files` 和 `unregistered_files` |
 | 看操作记录 | `GET /api/v1/admin/audit` | `limit` 1 到 200，默认 50；翻页用 `before=<上一页最后一条的 id>`。系统停用节点的操作为 `system.node.quarantine`，详情中 `source` 为 `system` |

@@ -359,6 +359,30 @@ export interface AdminState {
   comparisons: { run_id: string; title: string; node_id: string; games: number; p: number; threshold: number }[];
   disputes: { id: number; title: string; milestone: number; repeat_p: number; first_matches: string; second_matches: string;
     first_node: string; second_node: string }[];
+  budget_probes?: {
+    id: number;
+    run_id: string;
+    epoch: number;
+    milestone: number;
+    from_evals: number;
+    to_evals: number;
+    status: string;
+    node_id: string | null;
+    pairs: number;
+    games: number | null;
+    wins: number | null;
+    draws: number | null;
+    losses: number | null;
+    score: number | null;
+    paired_se: number | null;
+    paired_lcb95: number | null;
+    wilson_lcb95: number | null;
+    promoted: number;
+    wall_sec: number | null;
+    reason: string | null;
+    created_at: string;
+    completed_at: string | null;
+  }[];
 }
 
 /** GET /api/v1/admin/audit 的一条，新的在前。 */

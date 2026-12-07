@@ -31,6 +31,7 @@ import {
 import type { EvalMatch } from "./strength";
 import { TARGET_SHARD_SEC, learnerCanPlay, neededRows, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
+  EVAL_YIELD_MAX_WAIT_SEC,
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
   planEvaluation,
@@ -965,6 +966,9 @@ export async function leaseNextTask(
       const canPlayExt = !engine || (Array.isArray(extEngines) && extEngines.includes(engine));
       const intEval = caps.internal_eval === true;
       const oppPairs = intEval && caps.eval_opponent_pairs === true;
+      const canProbe =
+        caps.budget_probe === true &&
+        (r.user_role === "admin" || isVerificationExempt(node.verification_mode, r.user_role));
       const nodeSupportsHandover = clientVer >= HANDOVER_MIN_CLIENT_VERSION;
       const nodeSessionCutoff = nodeSupportsHandover ? v12SessionCutoff : legacySessionCutoff;
       const canLearn =
@@ -996,6 +1000,7 @@ export async function leaseNextTask(
         can_play_external: canPlayExt,
         internal_eval: intEval,
         eval_opponent_pairs: oppPairs,
+        budget_probe: canProbe,
         can_handover: nodeSupportsHandover,
         busy: isSelf ? false : r.status === "online",
         holds_other_session: holdsOtherSession,
@@ -1148,15 +1153,13 @@ export async function leaseNextTask(
                  AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = s.report_key
                    AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
            ))
-           AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (
+           AND (?12 NOT IN ('eval_milestone', 'eval_budget_probe') OR ?23 IS NULL OR (
              SELECT COUNT(*) FROM task_leases active_ev
-             WHERE active_ev.run_id = r.id AND active_ev.task_kind = 'eval_milestone'
+             WHERE active_ev.run_id = r.id AND active_ev.role = 'evaluator'
+               AND active_ev.task_kind IN ('eval_milestone', 'eval_budget_probe')
                AND active_ev.status = 'leased' AND active_ev.expires_at > ?6
            ) < ?23)
            AND (?24 IS NULL OR (r.auto_scale_budget = 1
-             AND NOT EXISTS (SELECT 1 FROM eval_results er WHERE er.run_id = r.id AND er.slice_count = 0 AND er.status = 'running')
-             AND NOT EXISTS (SELECT 1 FROM task_leases active_ev WHERE active_ev.run_id = r.id AND active_ev.task_kind = 'eval_milestone'
-               AND active_ev.status = 'leased' AND active_ev.expires_at > ?6)
              AND NOT EXISTS (SELECT 1 FROM budget_probes bp2 WHERE bp2.run_id = r.id AND bp2.status = 'running')
              AND EXISTS (SELECT 1 FROM budget_probes bp WHERE bp.id = ?24 AND bp.status = 'pending'
                AND bp.epoch = r.epoch AND bp.milestone > r.budget_changed_round
@@ -1275,13 +1278,19 @@ export async function leaseNextTask(
           env.DB.prepare(
             `SELECT
                (SELECT COUNT(*) FROM task_leases
-                WHERE run_id = ?1 AND task_kind = 'eval_milestone' AND status = 'leased' AND expires_at > ?2) AS running,
+                WHERE run_id = ?1 AND role = 'evaluator'
+                  AND task_kind IN ('eval_milestone', 'eval_budget_probe')
+                  AND status = 'leased' AND expires_at > ?2) AS running,
                (SELECT COUNT(*) FROM eval_results
                 WHERE run_id = ?1 AND status = 'pending' AND slice_count = 0 AND rejections < 3) +
                (SELECT COUNT(*) FROM eval_slices s JOIN eval_results er ON er.id = s.evaluation_id
                 WHERE er.run_id = ?1 AND er.status = 'running' AND er.slice_count > 0
-                  AND s.status = 'pending' AND s.rejections < 3) AS pending`,
-          ).bind(run.id, nowIso).first<{ running: number | null; pending: number | null }>(),
+                  AND s.status = 'pending' AND s.rejections < 3) +
+               (SELECT COUNT(*) FROM budget_probes bp JOIN training_runs r ON r.id = bp.run_id
+                WHERE ?3 = 1 AND bp.run_id = ?1 AND r.auto_scale_budget = 1 AND bp.status = 'pending'
+                  AND bp.epoch = r.epoch AND bp.milestone > r.budget_changed_round
+                  AND bp.from_evals = COALESCE(json_extract(r.config_overrides_json, '$.n_evals_full'), 32)) AS pending`,
+          ).bind(run.id, nowIso, Number(supportsBudgetProbe(run.game))).first<{ running: number | null; pending: number | null }>(),
           getRunCluster(cand, true),
           // 评测代价要用各机器实测的评测速度（同棋种近 7 天，兼容未切片父行与已完成切片）和谁在下公开天梯。
           env.DB.prepare(
@@ -1326,6 +1335,7 @@ export async function leaseNextTask(
         originalNodeId: string | null;
         canRunInternalOnly: boolean;
         sliced: boolean;
+        probe?: boolean;
         pendingOverride?: number;
       }): Promise<{ allow: boolean; maxConcurrency: number | null }> => {
         if (verify || run.status !== "active") return { allow: true, maxConcurrency: null };
@@ -1334,9 +1344,11 @@ export async function leaseNextTask(
           const canRunForTarget =
             n.can_evaluate &&
             n.roles.includes("evaluator") &&
-            (opts.sliced
-              ? n.internal_eval && n.eval_opponent_pairs
-              : !engine || n.can_play_external || (opts.canRunInternalOnly && n.internal_eval && n.eval_opponent_pairs)) &&
+            (opts.probe
+              ? Boolean(n.budget_probe)
+              : opts.sliced
+                ? n.internal_eval && n.eval_opponent_pairs
+                : !engine || n.can_play_external || (opts.canRunInternalOnly && n.internal_eval && n.eval_opponent_pairs)) &&
             (n.id === node.id || opts.lastRejectedNode !== n.id) &&
             (opts.attempt === 1 || opts.originalNodeId !== n.id);
           return {
@@ -1362,6 +1374,7 @@ export async function leaseNextTask(
           reservedLearnerId: ctx.cluster.learnerPlan.bestNodeId,
           currentRunId: run.id,
           sliced: opts.sliced,
+          probe: opts.probe,
         });
         if (ctx.activeEvalCount >= evalPlan.maxConcurrency) {
           return { allow: false, maxConcurrency: evalPlan.maxConcurrency };
@@ -1372,7 +1385,105 @@ export async function leaseNextTask(
         return { allow: true, maxConcurrency: evalPlan.maxConcurrency };
       };
 
-      let sawPendingSlices = false;
+      const tryProbeDispatch = async (): Promise<{ lease: { status: number; body: Record<string, unknown> }; reserved?: never } | { lease?: never; reserved: boolean }> => {
+        if (verify || run.status !== "active" || Number(run.auto_scale_budget ?? 0) !== 1 || !supportsBudgetProbe(run.game)) {
+          return { reserved: false };
+        }
+        const pendingProbes = (await env.DB.prepare(
+          `SELECT bp.id, bp.epoch, bp.milestone, bp.checkpoint_key, bp.checkpoint_sha256, bp.checkpoint_size,
+                  bp.from_evals, bp.to_evals, bp.pairs, bp.created_at,
+                  (u.id IS NOT NULL) AS checkpoint_ready,
+                  EXISTS (SELECT 1 FROM budget_probes bp2 WHERE bp2.run_id = ?1 AND bp2.status = 'running') AS has_running
+           FROM budget_probes bp
+           LEFT JOIN uploads u ON u.id = bp.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
+           WHERE bp.run_id = ?1 AND bp.status = 'pending'
+           ORDER BY bp.milestone DESC, bp.id DESC`,
+        ).bind(run.id).all<{
+          id: number;
+          epoch: number;
+          milestone: number;
+          checkpoint_key: string;
+          checkpoint_sha256: string;
+          checkpoint_size: number;
+          from_evals: number;
+          to_evals: number;
+          pairs: number;
+          created_at: string;
+          checkpoint_ready: number;
+          has_running: number;
+        }>()).results;
+        if (!pendingProbes.length) return { reserved: false };
+        if (pendingProbes.some((p) => !p.checkpoint_ready)) {
+          // Retire any pending probe whose checkpoint was deleted/invalidated so future milestones aren't blocked.
+          await env.DB.prepare(
+            `UPDATE budget_probes SET status = 'failed', reason = 'checkpoint_unavailable', completed_at = ?1
+             WHERE run_id = ?2 AND status = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = budget_probes.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0)`,
+          ).bind(nowIso, run.id).run();
+        }
+        const currM = effectiveEvalsFull(run.config_overrides_json);
+        const eraStart = Number(run.budget_changed_round ?? 0);
+        const bp = pendingProbes.find(
+          (p) => Boolean(p.checkpoint_ready) && p.epoch === run.epoch && p.from_evals === currM && p.milestone > eraStart,
+        );
+        if (!bp || Boolean(bp.has_running)) return { reserved: false };
+
+        const canRunProbe = (identity.profile.role === "admin" || skipEvalVerify) && Boolean(capabilities.budget_probe);
+        if (canRunProbe) {
+          const plan = await decideEvalPlan({
+            createdAt: bp.created_at,
+            attempt: 1,
+            lastRejectedNode: null,
+            originalNodeId: null,
+            canRunInternalOnly: true,
+            sliced: false,
+            probe: true,
+          });
+          if (plan.allow) {
+            files.clear();
+            const probePayload = {
+              kind: "eval_budget_probe" as const,
+              run: toRunSummary(run),
+              probe_id: bp.id,
+              milestone: bp.milestone,
+              from_evals: bp.from_evals,
+              to_evals: bp.to_evals,
+              pairs: bp.pairs,
+              checkpoint_download: {
+                url: reference(bp.checkpoint_key),
+                sha256: bp.checkpoint_sha256,
+                size_bytes: bp.checkpoint_size,
+                filename: `model_r${bp.milestone}.pt`,
+              },
+              config_overrides: overrides,
+            };
+            const probeResult = await grant(probePayload, "evaluator", null, bp.milestone, {
+              probeId: bp.id,
+              maxEvalConcurrency: plan.maxConcurrency,
+            });
+            if (probeResult) return { lease: probeResult };
+            files.clear();
+          }
+        }
+        const probeWaitSec = Math.max(0, (now.getTime() - Date.parse(bp.created_at)) / 1000);
+        if (probeWaitSec >= EVAL_YIELD_MAX_WAIT_SEC) return { reserved: false };
+        const cluster = evalPlanCtx ? evalPlanCtx.cluster : await getRunCluster(cand, true);
+        const hasOnlineProbeEvaluator = cluster.nodes.some(
+          (n) =>
+            n.can_evaluate &&
+            n.roles.includes("evaluator") &&
+            !n.holds_other_session &&
+            Boolean(n.budget_probe) &&
+            n.id !== cluster.learnerPlan.bestNodeId &&
+            (!n.busy || n.active_role === "actor" || !n.active_run_id || n.active_run_id === run.id),
+        );
+        return { reserved: hasOnlineProbeEvaluator };
+      };
+
+      const probeOutcome = await tryProbeDispatch();
+      if (probeOutcome.lease) return probeOutcome.lease;
+      if (probeOutcome.reserved) continue;
+
       const trySliceDispatch = async () => {
         if (!internalEval || !opponentPairs) return null;
         if (!verify && !canAssignPairs) return null;
@@ -1425,7 +1536,6 @@ export async function leaseNextTask(
           opponent_size: number;
         }>()).results;
         if (!slices.length) return null;
-        sawPendingSlices = true;
         if (verify && holding && await hasOtherVerifier(true, true, true)) return null;
         const first = slices[0];
         const plan = await decideEvalPlan({
@@ -1539,48 +1649,7 @@ export async function leaseNextTask(
         last_rejected_node: string | null;
         original_node_id: string | null;
       }>();
-      if (!e) {
-        const canRunProbe = identity.profile.role === "admin" || skipEvalVerify;
-        if (!verify && !sawPendingSlices && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && supportsBudgetProbe(run.game) && canRunProbe && Boolean(capabilities.budget_probe)) {
-          const currM = effectiveEvalsFull(run.config_overrides_json);
-          // Retire any pending probe whose checkpoint was deleted/invalidated so future milestones aren't blocked.
-          await env.DB.prepare(
-            `UPDATE budget_probes SET status = 'failed', reason = 'checkpoint_unavailable', completed_at = ?1
-             WHERE run_id = ?2 AND status = 'pending'
-               AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.id = budget_probes.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0)`,
-          ).bind(nowIso, run.id).run();
-          const bp = await env.DB.prepare(
-            `SELECT bp.* FROM budget_probes bp
-             JOIN uploads u ON u.id = bp.checkpoint_key AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
-             WHERE bp.run_id = ?1 AND bp.epoch = ?3 AND bp.status = 'pending' AND bp.from_evals = ?2 AND bp.milestone > ?4
-             ORDER BY bp.milestone DESC, bp.id DESC LIMIT 1`,
-          ).bind(run.id, currM, run.epoch, Number(run.budget_changed_round ?? 0)).first<{
-            id: number; milestone: number; checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number;
-            from_evals: number; to_evals: number; pairs: number;
-          }>();
-          if (bp) {
-            const probePayload = {
-              kind: "eval_budget_probe",
-              run: toRunSummary(run),
-              probe_id: bp.id,
-              milestone: bp.milestone,
-              from_evals: bp.from_evals,
-              to_evals: bp.to_evals,
-              pairs: bp.pairs,
-              checkpoint_download: {
-                url: reference(bp.checkpoint_key),
-                sha256: bp.checkpoint_sha256,
-                size_bytes: bp.checkpoint_size,
-                filename: `model_r${bp.milestone}.pt`,
-              },
-              config_overrides: overrides,
-            };
-            const probeResult = await grant(probePayload, "evaluator", null, bp.milestone, { probeId: bp.id });
-            if (probeResult) return probeResult;
-          }
-        }
-        continue;
-      }
+      if (!e) continue;
       const assigned = JSON.parse(e.opponents_json) as EvalOpponent[];
       const assignedPairs = assigned.some(o => o.pairs !== undefined);
       if (verify && holding && await hasOtherVerifier(assigned.length > 0, assignedPairs, true)) continue;
