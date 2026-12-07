@@ -10,7 +10,9 @@ import {
   summarizeInternalMilestone,
   wilsonOneSidedLcb95,
 } from "../src/auto-budget";
-import { complete, learnRound, lease, setup } from "./training";
+import { planEvaluation, type ClusterNode, type GpuSpeedPriors } from "../src/planner";
+import { upload } from "./helpers";
+import { complete, learnRound, lease, playShard, setup } from "./training";
 
 describe("auto-budget pure logic", () => {
   it("steps cleanly along K=16 Gumbel SH grid and computes exact supply rescale factor", () => {
@@ -544,5 +546,414 @@ describe("auto-budget D1 orchestration and EMA rescaling", () => {
       body: { auto_scale_budget: true },
     });
     expect(enableOth.status).toBe(400);
+  });
+});
+
+describe("unified budget probe planner and priority scheduling", () => {
+  const emptyPriors: GpuSpeedPriors = {
+    learnerSecondsByGpu: new Map(),
+    actorRpsByGpu: new Map(),
+  };
+
+  function plannerNode(id: string, overrides: Partial<ClusterNode> = {}): ClusterNode {
+    return {
+      id,
+      gpu_name: "RTX 2080 Ti",
+      gpu_vram_mb: 11264,
+      roles: ["actor", "evaluator"],
+      can_learn: false,
+      can_evaluate: true,
+      can_evaluate_current: true,
+      can_play_external: false,
+      internal_eval: true,
+      eval_opponent_pairs: true,
+      budget_probe: true,
+      busy: false,
+      active_role: null,
+      active_run_id: null,
+      actor_rows_per_sec: 120,
+      learner_seconds: null,
+      eval_rate: 4000,
+      ladder: false,
+      ...overrides,
+    };
+  }
+
+  it("allocates a concurrent probe slot only when supply >= 0.80x and honors probe capability for learner reservation", () => {
+    const learner = plannerNode("a100", {
+      gpu_name: "A100",
+      gpu_vram_mb: 40960,
+      roles: ["learner", "evaluator"],
+      can_learn: true,
+      can_evaluate_current: false,
+      budget_probe: false,
+      actor_rows_per_sec: null,
+      learner_seconds: 40,
+      busy: false,
+    });
+    const evProbe = plannerNode("ev-probe", { actor_rows_per_sec: 400, eval_rate: 4000, budget_probe: true });
+    const evActive = plannerNode("ev-active", {
+      actor_rows_per_sec: 120,
+      eval_rate: 4000,
+      busy: true,
+      active_role: "evaluator",
+      active_run_id: "run_1",
+      can_evaluate_current: false,
+      budget_probe: false,
+    });
+
+    // Healthy remaining actor supply (400 vs 16384/40 = 409.6 -> ~0.98x >= 0.80x) permits running a
+    // budget probe alongside one active milestone evaluation.
+    const healthyPlan = planEvaluation({
+      requestingNode: evProbe,
+      allNodes: [learner, evProbe, evActive],
+      runStatus: "active",
+      activeEvalCount: 1,
+      pendingEvalCount: 1,
+      rowsPerRound: 16384,
+      roundSeconds: 40,
+      priors: emptyPriors,
+      reservedLearnerId: "a100",
+      currentRunId: "run_1",
+      probe: true,
+    });
+    expect(healthyPlan.maxConcurrency).toBe(2);
+    expect(healthyPlan.shouldYield).toBe(false);
+
+    // Tight supply (< 0.80x) caps concurrency back to 1 so activeEvalCount=1 waits.
+    const tightPlan = planEvaluation({
+      requestingNode: evProbe,
+      allNodes: [learner, { ...evProbe, actor_rows_per_sec: 100 }, evActive],
+      runStatus: "active",
+      activeEvalCount: 1,
+      pendingEvalCount: 1,
+      rowsPerRound: 16384,
+      roundSeconds: 40,
+      priors: emptyPriors,
+      reservedLearnerId: "a100",
+      currentRunId: "run_1",
+      probe: true,
+    });
+    expect(tightPlan.maxConcurrency).toBe(1);
+    expect(tightPlan.shouldYield).toBe(true);
+
+    // Reserved learner yields probe iff another node can actually run probes (can_evaluate_current=true).
+    const learnerYields = planEvaluation({
+      requestingNode: { ...learner, can_evaluate_current: true, budget_probe: true },
+      allNodes: [{ ...learner, can_evaluate_current: true, budget_probe: true }, evProbe],
+      runStatus: "active",
+      activeEvalCount: 0,
+      pendingEvalCount: 1,
+      rowsPerRound: 16384,
+      roundSeconds: 40,
+      priors: emptyPriors,
+      reservedLearnerId: "a100",
+      currentRunId: "run_1",
+      probe: true,
+    });
+    expect(learnerYields.shouldYield).toBe(true);
+
+    const learnerAlone = planEvaluation({
+      requestingNode: { ...learner, can_evaluate_current: true, budget_probe: true },
+      allNodes: [
+        { ...learner, can_evaluate_current: true, budget_probe: true },
+        { ...evActive, busy: false, active_role: null, can_evaluate_current: false },
+      ],
+      runStatus: "active",
+      activeEvalCount: 0,
+      pendingEvalCount: 1,
+      rowsPerRound: 16384,
+      roundSeconds: 40,
+      priors: emptyPriors,
+      reservedLearnerId: "a100",
+      currentRunId: "run_1",
+      probe: true,
+    });
+    expect(learnerAlone.shouldYield).toBe(false);
+  });
+
+  it("prioritizes pending budget_probe ahead of queued milestones/slices, reserves tight slots, runs concurrently when healthy, falls back when probe nodes go offline, and exposes budget_probes in admin/state", async () => {
+    const s = await setup({
+      game: "xiangqi",
+      arm: "XQ_b6c512",
+      target_rounds: 12,
+      milestone_interval: 1,
+      max_model_lag_rounds: 0,
+    });
+    const { ctx, admin, run, learner, actor } = s;
+    const db = ctx.env.DB;
+
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { verification_mode: "external" },
+    });
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { auto_scale_budget: true },
+    });
+
+    // Restrict setup's default actor to actor-only so test evaluators control eval scheduling cleanly.
+    await db.prepare(`UPDATE worker_nodes SET roles_json = '["actor"]' WHERE id = ?`).bind(actor.nodeId).run();
+
+    // Generate 4 milestones with real committed actor_model uploads (r1..r4).
+    await learnRound(ctx, learner);
+    for (let r = 2; r <= 4; r++) {
+      await playShard(ctx, actor, 1024);
+      await learnRound(ctx, learner);
+    }
+    await db.prepare("UPDATE eval_results SET status = 'completed' WHERE run_id = ? AND milestone <= 2").bind(run.id).run();
+    // Mark r3/r4 completed momentarily while ev-probe completes one self-play batch with ["actor","evaluator"] so it is registered in online node_presence.
+    await db.prepare("UPDATE eval_results SET status = 'completed' WHERE run_id = ? AND milestone IN (3, 4)").bind(run.id).run();
+    const evProbe = await s.node("ev-probe", ["actor", "evaluator"], [], undefined, true, true, {
+      client_version: 17,
+      budget_probe: true,
+    });
+    const evPlain1 = await s.node("ev-plain-1", ["actor", "evaluator"], [], undefined, true, true, {
+      client_version: 17,
+      budget_probe: false,
+    });
+    const evPlain2 = await s.node("ev-plain-2", ["actor", "evaluator"], [], undefined, true, true, {
+      client_version: 17,
+      budget_probe: false,
+    });
+
+    const leaseRoles = async (n: typeof evProbe, roles: string[]) => {
+      const res = await ctx.request("/api/v1/tasks/lease", {
+        key: n.key,
+        body: { node_id: n.nodeId, roles, games: [], driver: "pytorch", live_sessions: n.sessions ?? [] },
+      });
+      return ((await res.json()) as { lease: { lease_id: string; payload: Record<string, any> } | null }).lease;
+    };
+
+    for (const n of [evProbe, evPlain1, evPlain2]) {
+      const sp = await leaseRoles(n, ["actor", "evaluator"]);
+      expect(sp?.payload.kind).toBe("self_play_batch");
+      await upload(ctx, n, sp!.lease_id, "shard", `warm_${n.nodeId}`);
+      expect((await complete(ctx, n, sp!.lease_id, {
+        kind: "self_play_done",
+        epoch: 0,
+        model_rounds: [sp!.payload.model_round],
+        evals_spent: sp!.payload.target_evals,
+        rows_count: 256,
+      })).status).toBe(200);
+    }
+
+    // Re-open r3 and r4 as pending milestones.
+    await db.prepare("UPDATE eval_results SET status = 'pending' WHERE run_id = ? AND milestone IN (3, 4)").bind(run.id).run();
+
+    // Seed node_run_speeds so actor supply is tight (< 0.80x demand: learner demand = 1024/30 = 34.13 rps vs 10 rps total actors -> maxConcurrency = 1).
+    for (const [id, lSec, aSec, aRows] of [
+      [learner.nodeId, 30, 0, 0],
+      [actor.nodeId, null, 100, 300],
+      [evProbe.nodeId, null, 100, 300],
+      [evPlain1.nodeId, null, 100, 200],
+      [evPlain2.nodeId, null, 100, 200],
+    ] as const) {
+      await db.prepare(
+        `INSERT INTO node_run_speeds (run_id, node_id, learner_seconds, actor_seconds, actor_rows)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, node_id) DO UPDATE SET learner_seconds=excluded.learner_seconds, actor_seconds=excluded.actor_seconds, actor_rows=excluded.actor_rows`,
+      ).bind(run.id, id, lSec, aSec, aRows).run();
+    }
+
+    // 1) evPlain1 starts r3 -> materializes r3 slices (slice_0 running, slice_1 pending, r4 pending).
+    const r3Slice0 = await lease(ctx, evPlain1, "evaluator");
+    expect(r3Slice0?.payload.kind).toBe("eval_milestone");
+    expect(r3Slice0?.payload.milestone).toBe(3);
+
+    // 2) Enqueue Gate 1 budget_probe for milestone r2 (32 -> 49) while r3 has pending slices and r4 is pending.
+    const r2Row = await db.prepare("SELECT checkpoint_key, checkpoint_sha256, checkpoint_size FROM eval_results WHERE run_id = ? AND milestone = 2")
+      .bind(run.id).first<{ checkpoint_key: string; checkpoint_sha256: string; checkpoint_size: number }>();
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 0, 2, ?, ?, ?, 32, 49, 64, ?)`,
+    ).bind(run.id, r2Row!.checkpoint_key, r2Row!.checkpoint_sha256, r2Row!.checkpoint_size, new Date().toISOString()).run();
+
+    // 3) Under tight supply (maxConcurrency=1) and active r3Slice0, neither evPlain2 nor evProbe can start a 2nd concurrent evaluation
+    // (evProbe yields/caps in evaluate and falls through to self_play_batch instead of running concurrently).
+    expect(await lease(ctx, evPlain2, "evaluator")).toBeNull();
+    const tightProbePlay = await leaseRoles(evProbe, ["actor", "evaluator"]);
+    expect(tightProbePlay?.payload.kind).toBe("self_play_batch");
+    expect((await ctx.request(`/api/v1/tasks/${tightProbePlay!.lease_id}/fail`, {
+      key: evProbe.key,
+      body: { node_id: evProbe.nodeId, error: "abort_play" },
+    })).status).toBe(200);
+
+    // 4) Fail evPlain1's slice so activeEvalCount returns to 0.
+    // Even with r3 slices & r4 still pending, evPlain2 cannot take r3 ahead of the online evProbe's probe reservation,
+    // and evProbe immediately gets eval_budget_probe (NOT r3 slice_1 or r4)!
+    expect((await ctx.request(`/api/v1/tasks/${r3Slice0!.lease_id}/fail`, {
+      key: evPlain1.key,
+      body: { node_id: evPlain1.nodeId, error: "abort" },
+    })).status).toBe(200);
+    expect(await lease(ctx, evPlain2, "evaluator")).toBeNull();
+
+    const probeLease1 = await leaseRoles(evProbe, ["actor", "evaluator"]);
+    expect(probeLease1?.payload.kind).toBe("eval_budget_probe");
+    expect(probeLease1?.payload.milestone).toBe(2);
+
+    // Verify admin/state surfaces the running budget probe.
+    const adminRunning = (await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json()) as any;
+    expect(adminRunning.budget_probes.some((p: any) => p.run_id === run.id && p.milestone === 2 && p.status === "running")).toBe(true);
+
+    // Return the probe via fail, raise actor supply well above 0.80x demand, let evPlain1 grab r3 slice when evProbe is offline,
+    // then bring evProbe back online and verify evProbe STILL leases the pending probe CONCURRENTLY alongside running r3!
+    expect((await ctx.request(`/api/v1/tasks/${probeLease1!.lease_id}/fail`, {
+      key: evProbe.key,
+      body: { node_id: evProbe.nodeId, error: "transient" },
+    })).status).toBe(200);
+    await db.prepare("UPDATE node_run_speeds SET actor_rows = 20000 WHERE run_id = ? AND node_id = ?").bind(run.id, actor.nodeId).run();
+
+    // First test non-blocking fallback when no probe-capable node is online; hide evProbe briefly (clearing current_lease_id so node_presence.last_seen_at expires) then restore it.
+    await db.prepare("UPDATE worker_nodes SET last_seen_at = '2000-01-01T00:00:00.000Z', current_lease_id = NULL WHERE id = ?").bind(evProbe.nodeId).run();
+    const sliceWhileProbeOffline = await lease(ctx, evPlain1, "evaluator");
+    expect(sliceWhileProbeOffline?.payload.kind).toBe("eval_milestone");
+    expect(sliceWhileProbeOffline?.payload.milestone).toBe(3);
+
+    // Restore evProbe online while evPlain1 is running r3 -> evProbe concurrently takes eval_budget_probe!
+    await db.prepare("UPDATE worker_nodes SET last_seen_at = ? WHERE id = ?").bind(new Date().toISOString(), evProbe.nodeId).run();
+    const probeLease2 = await leaseRoles(evProbe, ["actor", "evaluator"]);
+    expect(probeLease2?.payload.kind).toBe("eval_budget_probe");
+    expect(probeLease2?.payload.milestone).toBe(2);
+
+    // Complete probe positively -> promotes 32 -> 49 and admin/state reflects promoted = 1.
+    const promoRes = await complete(ctx, evProbe, probeLease2!.lease_id, {
+      kind: "budget_probe_done",
+      games: 128,
+      pairs: 64,
+      wins: 88,
+      draws: 4,
+      losses: 36,
+      score: 90 / 128,
+      paired_se: 0.032,
+      paired_lcb95: 0.65,
+      wilson_lcb95: wilsonOneSidedLcb95(90, 128),
+      wall_sec: 8.5,
+    });
+    expect(promoRes.status).toBe(200);
+    expect(((await promoRes.json()) as { promoted: boolean; to_evals: number }).promoted).toBe(true);
+
+    const adminDone = (await (await ctx.request("/api/v1/admin/state", { cookie: admin.cookie })).json()) as any;
+    expect(adminDone.budget_probes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ run_id: run.id, milestone: 2, status: "completed", promoted: 1, from_evals: 32, to_evals: 49 }),
+      ]),
+    );
+
+    // Subsequent leases continue draining pending r3 slices cleanly.
+    const nextSlice = await lease(ctx, evPlain2, "evaluator");
+    expect(nextSlice?.payload.kind).toBe("eval_milestone");
+    expect(nextSlice?.payload.milestone).toBe(3);
+  });
+
+  it("honors yieldAsLearner, evalCosts opportunity-cost yield, and 900s max-wait fallback for budget probes", async () => {
+    const s = await setup({ milestone_interval: 1 });
+    const { ctx, admin, run, learner, actor } = s;
+    const db = ctx.env.DB;
+
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { verification_mode: "external" },
+    });
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { auto_scale_budget: true },
+    });
+
+    await learnRound(ctx, learner);
+    const up = await db.prepare("SELECT id, sha256, size_bytes FROM uploads WHERE run_id = ? AND kind = 'actor_model' AND status = 'committed' LIMIT 1")
+      .bind(run.id).first<{ id: string; sha256: string; size_bytes: number }>();
+    // Pause r1 milestone evaluation momentarily while warming nodes' dispatch_json.
+    await db.prepare("UPDATE eval_results SET status = 'completed' WHERE run_id = ? AND milestone = 1").bind(run.id).run();
+
+    // Register dual-role learner and two evaluators: expensive/fast actor (cost > 0) vs pure cheap evaluator (cost = 0).
+    await db.prepare(`UPDATE worker_nodes SET roles_json = '["actor"]' WHERE id = ?`).bind(actor.nodeId).run();
+    await db.prepare(
+      `UPDATE worker_nodes
+       SET roles_json = '["learner","evaluator"]',
+           capabilities_json = json_set(capabilities_json, '$.budget_probe', json('true'))
+       WHERE id = ?`,
+    ).bind(learner.nodeId).run();
+    const expensiveEv = await s.node("ev-expensive", ["actor", "evaluator"], [], undefined, true, true, {
+      client_version: 17,
+      budget_probe: true,
+    });
+    const cheapEv = await s.node("ev-cheap", ["evaluator"], [], undefined, true, true, {
+      client_version: 17,
+      budget_probe: true,
+    });
+
+    const leaseRoles = async (n: typeof expensiveEv, roles: string[]) => {
+      const res = await ctx.request("/api/v1/tasks/lease", {
+        key: n.key,
+        body: { node_id: n.nodeId, roles, games: [], driver: "pytorch", live_sessions: n.sessions ?? [] },
+      });
+      return ((await res.json()) as { lease: { lease_id: string; payload: Record<string, any> } | null }).lease;
+    };
+
+    // Warm dispatch_json on all nodes before opening probe & pending milestone (256 rows < needed_rows=1024).
+    const spExp = await leaseRoles(expensiveEv, ["actor", "evaluator"]);
+    expect(spExp?.payload.kind).toBe("self_play_batch");
+    await upload(ctx, expensiveEv, spExp!.lease_id, "shard", "warm_exp");
+    expect((await complete(ctx, expensiveEv, spExp!.lease_id, {
+      kind: "self_play_done",
+      epoch: 0,
+      model_rounds: [1],
+      evals_spent: 64,
+      rows_count: 256,
+    })).status).toBe(200);
+    expect(await leaseRoles(cheapEv, ["evaluator"])).toBeNull();
+    expect(await leaseRoles(learner, ["learner", "evaluator"])).toBeNull();
+
+    // Seed speeds: supplyRatio < 0.80 (learner demand 1024/10=102.4 rps vs 51 rps) so maxConcurrency=1 and expensiveEv has cost > 0 while cheapEv has cost = 0.
+    await db.prepare(
+      `INSERT INTO node_run_speeds (run_id, node_id, learner_seconds, actor_seconds, actor_rows)
+       VALUES (?, ?, 10, 0, 0), (?, ?, NULL, 100, 100), (?, ?, NULL, 100, 5000)
+       ON CONFLICT(run_id, node_id) DO UPDATE SET learner_seconds=excluded.learner_seconds, actor_seconds=excluded.actor_seconds, actor_rows=excluded.actor_rows`,
+    ).bind(run.id, learner.nodeId, run.id, actor.nodeId, run.id, expensiveEv.nodeId).run();
+
+    // Enqueue pending milestone (r1) + pending probe (r1) simultaneously while current_round = latest_resume_round = 1.
+    await db.prepare("UPDATE eval_results SET status = 'pending' WHERE run_id = ? AND milestone = 1").bind(run.id).run();
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 0, 1, ?, ?, ?, 32, 49, 64, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, new Date().toISOString()).run();
+
+    // 1) Reserved learner polling ["learner", "evaluator"] yields both probe AND pending r1 milestone to evaluators.
+    expect(await leaseRoles(learner, ["learner", "evaluator"])).toBeNull();
+
+    // 2) Actor+evaluator yields fresh probe (< 900s wait) to idle cheap pure evaluator and falls through to self_play_batch (never bypasses probe for r1 milestone).
+    const expFresh = await leaseRoles(expensiveEv, ["actor", "evaluator"]);
+    expect(expFresh?.payload.kind).toBe("self_play_batch");
+    expect((await ctx.request(`/api/v1/tasks/${expFresh!.lease_id}/fail`, {
+      key: expensiveEv.key,
+      body: { node_id: expensiveEv.nodeId, error: "free_node" },
+    })).status).toBe(200);
+
+    const cheapLease = await leaseRoles(cheapEv, ["evaluator"]);
+    expect(cheapLease?.payload.kind).toBe("eval_budget_probe");
+
+    // 3) Return probe, push created_at past EVAL_YIELD_MAX_WAIT_SEC (900s), and equalize eval_rate so EVAL_FAST_IDLE_RATIO (2x) is not triggered.
+    expect((await ctx.request(`/api/v1/tasks/${cheapLease!.lease_id}/fail`, {
+      key: cheapEv.key,
+      body: { node_id: cheapEv.nodeId, error: "busy" },
+    })).status).toBe(200);
+    const agedIso = new Date(Date.now() - 950_000).toISOString();
+    await db.prepare("UPDATE budget_probes SET created_at = ? WHERE run_id = ?").bind(agedIso, run.id).run();
+    await db.prepare(
+      `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, node_id, completed_at, created_at, eval_telemetry)
+       VALUES (?, 101, ?, ?, ?, 'completed', ?, ?, ?, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, cheapEv.nodeId, new Date().toISOString(), agedIso, JSON.stringify({ timings: { evals: 4000, run: 1 } })).run();
+    await db.prepare(
+      `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, node_id, completed_at, created_at, eval_telemetry)
+       VALUES (?, 102, ?, ?, ?, 'completed', ?, ?, ?, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, expensiveEv.nodeId, new Date().toISOString(), agedIso, JSON.stringify({ timings: { evals: 4000, run: 1 } })).run();
+
+    const agedLease = await leaseRoles(expensiveEv, ["actor", "evaluator"]);
+    expect(agedLease?.payload.kind).toBe("eval_budget_probe");
   });
 });

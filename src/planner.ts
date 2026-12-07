@@ -22,6 +22,7 @@ export interface ClusterNode {
   can_play_external: boolean;
   internal_eval: boolean;
   eval_opponent_pairs: boolean;
+  budget_probe?: boolean;
   /** Whether this node supports v12+ handover/release_session/discard_sessions. */
   can_handover?: boolean;
   /** Whether this node currently holds an active non-expired lease on any run. */
@@ -550,6 +551,8 @@ export function planEvaluation(input: {
   ladderNodeCount?: number;
   /** True when dispatching fine-grained per-opponent evaluation slices (~1-2 min each). */
   sliced?: boolean;
+  /** True when dispatching an urgent Gate 1 horizontal search-budget probe. */
+  probe?: boolean;
 }): EvalPlan {
   if (input.runStatus === "completed") {
     return { maxConcurrency: Number.MAX_SAFE_INTEGER, shouldYield: false };
@@ -589,6 +592,9 @@ export function planEvaluation(input: {
     !n.ladder;
 
   const pureEvaluatorCount = input.allNodes.filter(isPureEvaluator).length;
+  const anyEvaluators = input.allNodes.filter(
+    (n) => n.id !== input.reservedLearnerId && !n.holds_other_session && n.can_evaluate && n.roles.includes("evaluator"),
+  ).length;
   const eligibleEvaluators = input.allNodes.filter(
     (n) => n.id !== input.reservedLearnerId && !n.holds_other_session && canRunThisEval(n),
   ).length;
@@ -599,13 +605,17 @@ export function planEvaluation(input: {
     input.sliced && totalEvalWork >= 2 && eligibleEvaluators >= 2 && supplyRatio >= 0.8
       ? Math.min(totalEvalWork, eligibleEvaluators, supplyRatio >= 1.25 ? 4 : 3)
       : 1;
+  // Allow a second evaluator to run a pending control probe alongside one active milestone when supply is healthy.
+  const probeActorConcurrency =
+    input.probe && totalEvalWork >= 2 && anyEvaluators >= 2 && eligibleEvaluators >= 1 && supplyRatio >= 0.8 ? 2 : 1;
   const actorConcurrency = Math.max(
     slicedActorConcurrency,
+    probeActorConcurrency,
     totalOnline >= 4 && supplyRatio >= 1.25 && input.pendingEvalCount >= 3
       ? Math.min(input.pendingEvalCount, 4, 1 + Math.floor((supplyRatio - 1) / 0.25))
       : 1,
   );
-  const pureWorkCount = input.sliced ? totalEvalWork : input.pendingEvalCount;
+  const pureWorkCount = input.sliced || input.probe ? totalEvalWork : input.pendingEvalCount;
   const maxConcurrency =
     isPureEvaluator(input.requestingNode) && pureWorkCount >= 2
       ? Math.min(pureWorkCount, Math.max(2, pureEvaluatorCount, actorConcurrency))

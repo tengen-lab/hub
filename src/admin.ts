@@ -15,7 +15,7 @@ import type { ApprovalStatus, CostCurrency, Env, NoticeKind, RegistrationMode, V
 
 export async function getAdminState(env: Env) {
   const settings = await getServiceSettings(env.DB);
-  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, ladderNodes, { results: comparisons }, { results: disputes }, gate, { results: blockedEvals }] =
+  const [{ results: users }, { results: invites }, { results: runs }, { results: nodes }, ladderNodes, { results: comparisons }, { results: disputes }, gate, { results: blockedEvals }, { results: budgetProbes }] =
     await Promise.all([
       env.DB.prepare(
         `SELECT u.id, u.email, u.name, p.display_name, p.role, p.approval_status,
@@ -61,6 +61,13 @@ export async function getAdminState(env: Env) {
          WHERE e.status = 'running' AND e.slice_count > 0 AND s.status = 'pending' AND s.rejections >= 3
          GROUP BY e.id, r.title, e.milestone, e.attempt`,
       ).all(),
+      env.DB.prepare(
+        `SELECT id, run_id, epoch, milestone, from_evals, to_evals, status, node_id, pairs,
+                games, wins, draws, losses, score, paired_se, paired_lcb95, wilson_lcb95,
+                promoted, wall_sec, reason, created_at, completed_at
+         FROM budget_probes
+         ORDER BY id DESC LIMIT 50`,
+      ).all(),
     ]);
 
   return {
@@ -73,7 +80,7 @@ export async function getAdminState(env: Env) {
         applyLadderPresence({ ...n, actor_backend: actorBackend(n.actor_backend), status: effective_status }, ladderNodes),
       )
       .sort(compareNodePresence),
-    comparisons, disputes, gate, blocked_evaluations: blockedEvals,
+    comparisons, disputes, gate, blocked_evaluations: blockedEvals, budget_probes: budgetProbes,
   };
 }
 
