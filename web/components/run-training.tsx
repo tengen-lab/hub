@@ -83,7 +83,7 @@ const ABOUT: Record<string, string> = {
   "t-reuse": "最近 10 轮平均。底色是计划的一半到计划值：高于它容易死记硬背，低于它是棋谱用不完。",
   "t-rows": "每轮收到多少新局面。忽多忽少是因为几台机器交棋谱的时间不同。",
   "t-age": "这一轮的棋谱是几轮以前的模型下的，越小越新鲜。底色是正常范围。",
-  "t-deviation": "学习机抽查重算，和上报的数差多少。到 100% 就退回那批棋谱。底色是正常范围。",
+  "t-deviation": "学习机抽查局面重算，取本轮最大一处浮点微差占容差上限的比例。不同机器舍入略有差异，100% 以内（底色）都属正常；超过 100% 说明有棋谱超限被退回。",
   "t-sources": "每段时间里，各台机器交的棋谱占多少。",
 };
 
@@ -272,7 +272,7 @@ export function RunTraining({ d, history, outside = [] }: { d: RunDetail; histor
         one("t-reuse", `每个新局面学几遍，计划 ${d.run.reuse}`, times, (v) => v.toFixed(1), { yMin: 0, normal: { lo: d.run.reuse / 2, hi: d.run.reuse } }, false),
         one("t-rows", "每轮新局面", ms.map((m) => m.rows_added), (v) => cnText(v), { yMin: 0, yFmt: tickCn }),
         one("t-age", "棋谱落后", learn("model_age"), (v) => <Measure value={v.toFixed(1)} unit="轮" />, { yMin: 0, normal: { lo: 0, hi: d.run.max_model_lag_rounds / 4 } }),
-        one("t-deviation", "复算偏差，占允许值", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 1, alert: true } }),
+        one("t-deviation", "抽查浮点差，占容差上限", learn("max_deviation_ratio"), percent, { yMin: 0, yFmt: percent, normal: { lo: 0, hi: 1, alert: true } }),
         shown.length > 1 ? { ...stacked("t-sources", "来自哪台机器", [
           ...shown.map((id, i) => ({ name: names.get(id)!, cls: COLORS[i], of: (m: RoundMetric) => rowsOf(m, id) })),
           ...(others.length ? [{ name: "其他", cls: "other", of: (m: RoundMetric) => others.reduce((a, id) => a + rowsOf(m, id), 0) }] : []),
