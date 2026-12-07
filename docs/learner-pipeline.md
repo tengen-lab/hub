@@ -1,6 +1,6 @@
 # 学习轮流水线：提交与发布分开（v17 设计稿）
 
-本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。hub 端已按本文实现（迁移 `0024_deferred_publish.sql`），引擎端按文末清单实现。
+本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。hub 端已按本文实现（迁移 `0026_deferred_publish.sql`），引擎端按文末清单实现。
 
 ## 为什么改
 
@@ -156,7 +156,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 
 ## hub 端实现
 
-- **迁移 `0024_deferred_publish.sql`**：
+- **迁移 `0026_deferred_publish.sql`**：
   - 视图 `pending_publish`，并作为 `storage_files` 的保护原因；
   - 修改 `grant_active_upload`，完成后可以为回执里的那条记录重领链接。
 - **`/complete`**：
