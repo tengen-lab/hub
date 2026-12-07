@@ -1,6 +1,6 @@
-# 学习轮流水线：提交与发布分开（v17 设计稿）
+# 学习轮流水线：提交与发布分开（v19 设计稿）
 
-本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。hub 端已按本文实现（迁移 `0026_deferred_publish.sql`），引擎端按文末清单实现。
+本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。hub 端已按本文实现（迁移 `0027_deferred_publish.sql`），引擎端按文末清单实现。
 
 ## 为什么改
 
@@ -20,7 +20,7 @@ PR #12 让同一条训练线同时存在两份学习租约，第二份建立在 
 
 这样不会出现“训练线已 completed、权重永远等不来”，交接也不会被慢上传拖过会话存活期。hub 在 `/complete` 时按同一条件判断，拒绝不符合条件的延后请求（400 `deferral_not_allowed`）。
 
-v17 学习节点训完第 M 轮、且本会话会继续时：
+v19 学习节点训完第 M 轮、且本会话会继续时：
 
 1. 本地打包权重，计算 sha256 和大小；能传 delta 时，按租约的 `delta_base` 算 delta。基底如果是本机刚登记、还在上传的完整权重，直接用本地那份打包文件，不重新打包。
 2. 等自己第 M−1 轮的发布完成（本地后台任务）。
@@ -126,7 +126,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 ## 兼容
 
 - **不加版本闸门。** 开关就是报告里的 `"actor_model": "deferred"`。不带这个字段时，`/complete` 和今天完全一样，提交时就已发布，所以新规则对 v16 恒成立。
-- **v16 的 `/lookahead`（`src/scheduler.ts:1842-1997`）原样保留**，`min_client_version` 升到 17 后删除。学习租约的构造代码不增加副本。
+- **v16 的 `/lookahead`（`src/scheduler.ts:1842-1997`）原样保留**，`min_client_version` 升到 19 后删除。学习租约的构造代码不增加副本。
 - **对弈载荷格式不变**，内容是已发布的权重。
 - **hub#11 的分片格式能力与本设计无关。**
 
@@ -136,7 +136,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 - **后台**（`/publish` 请求体）：只算真正的后台上传和重领链接，即 `upload`、`upload_regrant` 和合计 `background`。hub 在发布事务里写进该轮 `round_metrics.telemetry_json`，hub#10 据此算 `background_transfer`。幂等重复的 `/publish` 不再写入。
 - **与 hub#10 的配合（已完成）**：hub#10 在有后台计时时会把所有输出压缩和领链接时间排除出前台传输；对 deferred 轮次，`compress` 和 `upload_grant` 仍算前台传输，`background_transfer` 取 `published.background`。
 
-## 引擎要改的（`hub_client_version` 16 → 17）
+## 引擎要改的（`hub_client_version` 18 → 19）
 
 1. **删除 lookahead 相关代码**：`Lookahead`、`ask_for_successor`、`LOOKAHEAD_DELAY`、`moved_anchor` / `force_full`，以及退回子租约的逻辑。
 2. **会话继续时**（不是最后一轮、没有 `release_session`）：
@@ -155,7 +155,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 
 ## hub 端实现
 
-- **迁移 `0026_deferred_publish.sql`**：
+- **迁移 `0027_deferred_publish.sql`**：
   - 视图 `pending_publish`，并作为 `storage_files` 的保护原因；
   - 触发器 `pin_publish_receipt`：延后发布的交单在同一次写入里要求回执记录仍是 `issued`。
 - **`/complete`**：
