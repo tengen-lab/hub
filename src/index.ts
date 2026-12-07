@@ -37,7 +37,7 @@ import {
 import { getDashboardOverview, getRunDetail, getRunGames, getRunMetrics, getRunTiming } from "./dashboard";
 import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
-import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, releaseLadderLeases, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
+import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, releaseLadderLeases, pruneLadderActivity, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
 import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseLookaheadLearn, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
@@ -649,9 +649,11 @@ export default {
     await reconcileStorage(env,now,new Date(now).getUTCHours()===0);
     await Promise.all([
       sweepExpiredLeases(env.DB),
-      sweepExpiredLadderLeases(env.DB, now).catch((err) => {
-        console.error("ladder lease sweep failed:", err);
-      }),
+      sweepExpiredLadderLeases(env.DB, now)
+        .then(() => pruneLadderActivity(env.DB, now))
+        .catch((err) => {
+          console.error("ladder lease sweep failed:", err);
+        }),
     ]);
     const [deleted, archived] = await Promise.all([
       sweepArtifacts(env, now),

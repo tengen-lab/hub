@@ -2,7 +2,7 @@
 import type { Identity } from "./auth";
 import { auditStatement } from "./audit";
 import { fit, sigmoid, type Obs } from "./bradley-terry";
-import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type PublicLadder } from "./domain";
+import { LADDER_MIN_GAMES, type LadderConditions, type LadderGame, type LadderLeaseItem, type LadderPair, type LadderPlayer, type LadderSpan, type PublicLadder } from "./domain";
 import { GAME_CATALOG } from "./games";
 import { ladderErrors, preciseEnough, ratedPairs, sameFamily } from "./ladder-rating";
 import { issueBlobDownloadUrl } from "./storage";
@@ -438,12 +438,43 @@ export async function saveLadderResults(env: Env, body: Record<string, unknown>)
   return Response.json({ ok: true, added });
 }
 
-/** 清理已过期的公开天梯租约，走 ladder_leases_expires 索引。 */
+/** 清理已过期的公开天梯租约，走 ladder_leases_expires 索引。按 RETURNING 计数：meta.changes 还含 ladder_activity_end 触发器的写入。 */
 export async function sweepExpiredLadderLeases(db: D1Database, now = Date.now()): Promise<number> {
-  const res = await db.prepare("DELETE FROM ladder_leases WHERE expires_at <= ?1")
+  const { results } = await db.prepare("DELETE FROM ladder_leases WHERE expires_at <= ?1 RETURNING id")
     .bind(new Date(now).toISOString())
-    .run();
-  return res.meta.changes ?? 0;
+    .all();
+  return results.length;
+}
+
+/** 机器泳道只画最近半小时；结束超过一小时的天梯时段由每小时的定时任务删掉。 */
+export const LADDER_ACTIVITY_KEEP_MS = 60 * 60_000;
+
+export async function pruneLadderActivity(db: D1Database, now = Date.now()): Promise<number> {
+  const { results } = await db.prepare("DELETE FROM ladder_activity WHERE ended_at < ?1 RETURNING node_id")
+    .bind(new Date(now - LADDER_ACTIVITY_KEEP_MS).toISOString())
+    .all();
+  return results.length;
+}
+
+/**
+ * 最近半小时各台机器下天梯的时段（ladder_activity，触发器维护，只留最近一小时，几十行）。
+ * 不按训练线筛：按线找机器要扫 task_leases，比这张小表贵得多；网页只画在已有泳道的机器上。
+ * 还没结束、但租约都已过期而清理还没跑的，按最后一份租约的到期时间收尾。盘数只数节点主人自己的租约。
+ */
+export async function ladderSpans(db: D1Database, since: string, nowIso: string): Promise<LadderSpan[]> {
+  const { results } = await db.prepare(
+    `SELECT a.node_id, a.started_at, a.ended_at,
+            CASE WHEN a.ended_at IS NULL THEN (SELECT COUNT(*) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id AND l.expires_at > ?2) ELSE 0 END AS games,
+            CASE WHEN a.ended_at IS NULL THEN (SELECT MAX(l.expires_at) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id) END AS last_expiry
+     FROM ladder_activity a JOIN worker_nodes n ON n.id = a.node_id
+     WHERE a.ended_at IS NULL OR a.ended_at > ?1
+     ORDER BY a.node_id, a.started_at`,
+  ).bind(since, nowIso).all<LadderSpan & { last_expiry: string | null }>();
+  return results.map(({ last_expiry, ...s }) => ({
+    ...s,
+    ended_at: s.ended_at ?? (s.games > 0 ? null : last_expiry),
+    games: Number(s.games ?? 0),
+  }));
 }
 
 /** 续租仍有效且归属当前节点的公开天梯对局租约，防止长批次计算中途过期重发。 */
@@ -493,16 +524,18 @@ export async function releaseLadderLeases(
   ) {
     return bad("invalid_lease_ids");
   }
-  const res = lease_ids !== undefined
+  // 按 RETURNING 计数：meta.changes 还含 ladder_activity_end 触发器的写入。
+  const { results } = lease_ids !== undefined
     ? await env.DB.prepare(
         `DELETE FROM ladder_leases
          WHERE node_id = ?1 AND user_id = ?2
-           AND id IN (SELECT value FROM json_each(?3))`,
-      ).bind(node_id, identity.id, JSON.stringify(lease_ids)).run()
+           AND id IN (SELECT value FROM json_each(?3))
+         RETURNING id`,
+      ).bind(node_id, identity.id, JSON.stringify(lease_ids)).all()
     : await env.DB.prepare(
-        `DELETE FROM ladder_leases WHERE node_id = ?1 AND user_id = ?2`,
-      ).bind(node_id, identity.id).run();
-  return Response.json({ ok: true, released: res.meta.changes ?? 0 });
+        `DELETE FROM ladder_leases WHERE node_id = ?1 AND user_id = ?2 RETURNING id`,
+      ).bind(node_id, identity.id).all();
+  return Response.json({ ok: true, released: results.length });
 }
 
 interface PairRowWithMask extends LadderPair {
