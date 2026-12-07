@@ -39,6 +39,11 @@ import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef
 const DELTA_MIN_CLIENT_VERSION = 11;
 /** 支持对弈后台收尾、旁路抽检和学习预领下一轮的客户端版本。 */
 export const PIPELINE_MIN_CLIENT_VERSION = 14;
+/**
+ * 学习轮接续（docs/learner-pipeline.md）：训完一轮就放到后台交付，用普通领任务请求接着领下一轮，
+ * delta 锚点按轮次定义。旧的 /lookahead 只留给 14–16 版，min_client_version 升到 17 后删除。
+ */
+export const CHAIN_MIN_CLIENT_VERSION = 17;
 
 
 /** target_rounds 为 0 表示一直训，直到管理员暂停或归档。 */
@@ -364,14 +369,61 @@ async function learnInputs(
   return { shards, offered, models, verifyModels };
 }
 
-/** 这一轮能否只传相对锚点的 delta 权重；能的话返回锚点。里程碑、存档轮和锚点轮必须传完整权重。 */
-function deltaBaseFor(run: TrainingRunRow, targetRound: number, minimum: number, clientVersion: number) {
-  const ok = minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION && targetRound > 1 &&
-    targetRound % DELTA_ANCHOR_INTERVAL !== 0 &&
-    Boolean(run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size) &&
-    run.latest_actor_anchor_round !== null && targetRound - run.latest_actor_anchor_round < DELTA_ANCHOR_INTERVAL;
-  return ok ? { round: run.latest_actor_anchor_round!, sha256: run.latest_actor_anchor_sha256!, size_bytes: run.latest_actor_anchor_size! } : null;
+/** delta 锚点：某一轮之前最后一个以完整权重提交的轮次。还没提交（正在后台交付的上一轮）时没有 sha256 和大小。 */
+type Anchor = { round: number; sha256: string | null; size_bytes: number | null };
+
+function committedAnchor(run: TrainingRunRow): Anchor | null {
+  return run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size && run.latest_actor_anchor_round !== null
+    ? { round: run.latest_actor_anchor_round, sha256: run.latest_actor_anchor_sha256, size_bytes: run.latest_actor_anchor_size }
+    : null;
 }
+
+/**
+ * 第 targetRound 轮能否只传相对锚点的 delta 权重；能的话返回锚点。里程碑、存档轮和锚点轮必须传完整权重，调用方另行排除。
+ * 锚点还没提交时只给轮次，旧客户端的 DeltaBaseHint 要求 sha256，只发给 v17 及以上。
+ */
+function deltaBaseFor(anchor: Anchor | null, targetRound: number, minimum: number, clientVersion: number) {
+  const ok = minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION && targetRound > 1 &&
+    targetRound % DELTA_ANCHOR_INTERVAL !== 0 && anchor !== null && targetRound - anchor.round < DELTA_ANCHOR_INTERVAL &&
+    (anchor.sha256 !== null || clientVersion >= CHAIN_MIN_CLIENT_VERSION);
+  if (!ok) return null;
+  return anchor.sha256 !== null && anchor.size_bytes !== null
+    ? { round: anchor.round, sha256: anchor.sha256, size_bytes: anchor.size_bytes }
+    : { round: anchor.round };
+}
+
+/** 本机正在后台交付、下一轮要接在它后面的学习租约，以及它实际训练的计数。 */
+type ChainParent = {
+  id: string; run_id: string; round: number; leased_at: string; epoch: number; session_id: string | null;
+  release: boolean; upload_resume: boolean; full_model: boolean; rows: number; samples: number; reuse: number;
+};
+
+/** 上一轮提交之后的训练线：轮次、训练额度和累计局面数按上一轮实际训练的计数推算。 */
+function afterPredecessor(run: TrainingRunRow, p: ChainParent): TrainingRunRow {
+  const balance = run.sample_credit + p.rows * p.reuse;
+  return { ...run, current_round: p.round, sample_credit: Math.min(run.samples_per_round, balance - p.samples), total_rows: run.total_rows + p.rows };
+}
+
+/** 下一轮的锚点：上一轮传完整权重时就是上一轮，否则不变。 */
+function anchorAfter(run: TrainingRunRow, p: ChainParent | null): Anchor | null {
+  return p?.full_model ? { round: p.round, sha256: null, size_bytes: null } : committedAnchor(run);
+}
+
+/** 上一轮自己传存档、且配置没在它领取后改过时，它提交时会重置存档计时，下一轮不必再传。 */
+async function resumeDueAfter(db: D1Database, run: TrainingRunRow, p: ChainParent | null) {
+  if (p?.upload_resume && !(run.config_patched_at && run.config_patched_at > p.leased_at)) return false;
+  return resumeTimerDue(db, run);
+}
+
+/** 没能接着发下一轮的原因，记在上一轮租约上；只在原因变化时写，上一轮提交时转入该轮的 round telemetry。 */
+function noteSuccessorWait(db: D1Database, leaseId: string, reason: string) {
+  return db.prepare(
+    `UPDATE task_leases SET payload_json = json_set(payload_json, '$.successor_wait', ?2)
+     WHERE id = ?1 AND status = 'leased' AND payload_json->>'$.successor_wait' IS NOT ?2`,
+  ).bind(leaseId, reason).run();
+}
+
+const isCount = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
 
 /** 距上次存档是否已满存档间隔。 */
 async function resumeTimerDue(db: D1Database, run: TrainingRunRow) {
@@ -400,8 +452,13 @@ export interface LeaseRequest {
   exclude_runs?: string[];
   driver?: string;
   live_sessions?: LiveSession[];
-  /** 本节点正在后台收尾（自检、上传、交单）的对弈租约；领新任务时不回收它，但它仍占账号的在途名额。 */
+  /**
+   * 本节点正在后台收尾（自检、上传、交单）的租约；领新任务时不回收它，但它仍占账号的在途名额。
+   * v17 起也可以是训完、正在后台交付的学习租约，此时必须带 finalizing_learn，下一轮接在它后面发。
+   */
   finalizing_lease_id?: string | null;
+  /** 后台交付中的学习轮实际训练的计数，和它随后 /complete 报告里的值相同。 */
+  finalizing_learn?: { rows_added?: unknown; samples_trained?: unknown } | null;
 }
 type NodeRow = {
   id: string;
@@ -476,7 +533,7 @@ type DispatchPayload = {
   shards?: { shard_id: string; node_id: string | null; model_rounds: number[]; rows_count: number; url: string; config_overrides?: Record<string, unknown>; audit?: "deferred" }[];
   verify_models?: { url: string; delta_base?: { url: string } }[];
   model_download?: { url: string; delta_base?: { url: string } };
-  delta_base?: { round: number; sha256: string; size_bytes: number } | null;
+  delta_base?: { round: number; sha256?: string; size_bytes?: number } | null;
   resume_download?: { url: string } | null;
   resume_replay_chunks?: { url: string; sha256: string; size_bytes: number; filename: string }[];
   chunked_resume?: boolean;
@@ -487,6 +544,7 @@ type DispatchPayload = {
   upload_resume?: boolean;
   release_session?: boolean;
   is_milestone?: boolean;
+  predecessor_id?: string;
 };
 
 async function leasedTask(
@@ -571,6 +629,22 @@ export async function leaseNextTask(
   env: Env, origin: string, identity: Identity, body: LeaseRequest,
   parent: string | null = null, receivedAt = new Date().toISOString(),
 ): Promise<{ status: number; body: Record<string, unknown> }> {
+  const chain: { pred: string | null; wait: string | null } = { pred: null, wait: null };
+  const res = await dispatchTask(env, origin, identity, body, parent, receivedAt, chain);
+  if (chain.pred && res.status === 200) {
+    const lease = res.body.lease as { payload?: { kind?: string; predecessor_id?: string } } | null;
+    const reason = lease
+      ? lease.payload?.kind === "learn_round" && lease.payload.predecessor_id === chain.pred ? null : `other_task:${lease.payload?.kind}`
+      : chain.wait ?? String(res.body.reason);
+    if (reason) await noteSuccessorWait(env.DB, chain.pred, reason);
+  }
+  return res;
+}
+
+async function dispatchTask(
+  env: Env, origin: string, identity: Identity, body: LeaseRequest,
+  parent: string | null, receivedAt: string, chain: { pred: string | null; wait: string | null },
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const access=await eligibleNode(env,identity,body.node_id,body.roles);
   if("denied" in access)return access.denied;
   const {node,capabilities}=access;
@@ -586,6 +660,36 @@ export async function leaseNextTask(
     ? new Date(now.getTime() + LEARN_LEASE_TTL_SEC * 1000).toISOString()
     : expiresIso;
   const handoverGraceIso = new Date(now.getTime() - 120_000).toISOString();
+
+  // 学习轮接续（v17）：训完正在后台交付的上一轮，下一轮按它提交之后的状态用同一段代码发，见 docs/learner-pipeline.md。
+  let pred: ChainParent | null = null;
+  if (clientVersion >= CHAIN_MIN_CLIENT_VERSION && body.finalizing_lease_id) {
+    const row = await env.DB.prepare(
+      `SELECT l.id, l.run_id, l.model_round, l.leased_at, l.payload_json, r.sample_credit FROM task_leases l JOIN training_runs r ON r.id = l.run_id
+       WHERE l.id = ? AND l.node_id = ? AND l.user_id = ? AND l.status = 'leased' AND l.task_kind = 'learn_round' AND l.expires_at > ?`,
+    ).bind(body.finalizing_lease_id, node.id, identity.id, nowIso)
+      .first<{ id: string; run_id: string; model_round: number; leased_at: string; payload_json: string; sample_credit: number }>();
+    if (row) {
+      const p = safeJsonParse(row.payload_json) as {
+        epoch?: number; session_id?: string | null; release_session?: boolean; upload_resume?: boolean; delta_base?: unknown;
+        shards?: { rows_count: number }[]; samples_per_round?: number; reuse?: number;
+      };
+      const rows = body.finalizing_learn?.rows_added, samples = body.finalizing_learn?.samples_trained;
+      const reuse = p.reuse ?? 1;
+      const offered = (p.shards ?? []).reduce((n, s) => n + s.rows_count, 0);
+      // 和交单时的检查一致：吸收的行数不超过分到的，训练样本不超过这份租约的每轮上限和可用额度。
+      if (!isCount(rows) || !isCount(samples) || rows > offered ||
+          samples > Math.min(p.samples_per_round ?? Infinity, row.sample_credit + rows * reuse)) {
+        return { status: 400, body: { error: "invalid_finalizing_learn" } };
+      }
+      pred = {
+        id: row.id, run_id: row.run_id, round: row.model_round, leased_at: row.leased_at, epoch: p.epoch ?? -1,
+        session_id: p.session_id ?? null, release: Boolean(p.release_session), upload_resume: Boolean(p.upload_resume),
+        full_model: !p.delta_base, rows, samples, reuse,
+      };
+      chain.pred = row.id;
+    }
+  }
 
   const locals = body.live_sessions ?? [];
   if ((!Array.isArray(body.live_sessions) && body.roles.includes("learner")) ||
@@ -613,11 +717,11 @@ export async function leaseNextTask(
   // 真正保住的收尾租约记为新租约的 predecessor_id：同一台机器两单重叠的时间只计一次（account_finished_lease）。
   const busy = await env.DB.prepare(
     `SELECT COUNT(*) AS cnt,
-       json_group_array(id) FILTER (WHERE node_id=?2 AND task_kind IS NOT 'import' AND NOT (id IS ?3 AND role='actor') AND NOT (${delivering})) AS own,
+       json_group_array(id) FILTER (WHERE node_id=?2 AND task_kind IS NOT 'import' AND NOT (id IS ?3 AND (role='actor' OR id IS ?6)) AND NOT (${delivering})) AS own,
        json_group_array(run_id) FILTER (WHERE node_id=?2 AND ${delivering}) AS delivering,
-       MAX(id) FILTER (WHERE node_id=?2 AND id IS ?3 AND role='actor' AND task_kind IS NOT 'import') AS kept
+       MAX(id) FILTER (WHERE node_id=?2 AND id IS ?3 AND (role='actor' OR id IS ?6) AND task_kind IS NOT 'import') AS kept
      FROM task_leases WHERE user_id=?1 AND status='leased'`
-  ).bind(identity.id, node.id, body.finalizing_lease_id || null, Number(clientVersion >= PIPELINE_MIN_CLIENT_VERSION), JSON.stringify(locals))
+  ).bind(identity.id, node.id, body.finalizing_lease_id || null, Number(clientVersion >= PIPELINE_MIN_CLIENT_VERSION), JSON.stringify(locals), pred?.id ?? null)
     .first<{ cnt: number; own: string; delivering: string; kept: string | null }>();
   const keptFinalizingId = busy?.kept ?? null;
   const deliveringRuns = new Set<string>(JSON.parse(busy?.delivering ?? "[]"));
@@ -700,17 +804,21 @@ export async function leaseNextTask(
   const internalEval = capabilities.internal_eval === true;
   const opponentPairs = internalEval && capabilities.eval_opponent_pairs === true;
 
-  type RunCandidate = Awaited<ReturnType<typeof runSupply>> & { run: TrainingRunRow; hasLocal: boolean };
+  type RunCandidate = Awaited<ReturnType<typeof runSupply>> & { run: TrainingRunRow; hasLocal: boolean; chain: ChainParent | null };
   const candidates: RunCandidate[] = [];
   for (let run of runs) {
     if (excludedRuns.has(run.id) || (body.run_id && run.id !== body.run_id) || (wantedGames.size && !wantedGames.has(run.game)) ||
         (Array.isArray(capabilities.supported_games) && capabilities.supported_games.length && !capabilities.supported_games.includes(run.game)) ||
         (smoke && run.arm !== SMOKE_ARM) || (run.worker_driver && run.worker_driver !== driver)) continue;
-    const hasLocal = run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
-      x.epoch === run.epoch && x.round === run.current_round);
+    // 下一轮接在后台交付的上一轮后面：上一轮仍是这台机器热会话上的下一轮，本地会话已经练到它的目标轮。
+    const chain = pred && pred.run_id === run.id && run.status === "active" && !pred.release && pred.epoch === run.epoch &&
+      pred.round === run.current_round + 1 && run.session_node === node.id && pred.session_id !== null && pred.session_id === run.session_id &&
+      locals.some((x) => x.run_id === run.id && x.session_id === run.session_id && x.epoch === run.epoch && x.round === pred.round) ? pred : null;
+    const hasLocal = chain !== null || (run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
+      x.epoch === run.epoch && x.round === run.current_round));
     if (!hasLocal && wantedRoles.has("learner") && run.status === "active" && run.current_round > run.latest_resume_round)
       run = await rollbackIfUnavailable(env.DB, run, nowIso) ?? run;
-    candidates.push({ run, hasLocal, ...await runSupply(env.DB, run, now.getTime(), node.id) });
+    candidates.push({ run, hasLocal, chain, ...await runSupply(env.DB, run, now.getTime(), node.id) });
   }
   // Inform v12+ clients about any resident learning sessions that are no longer owned by this node
   // (e.g. after a zero-rollback handover, rollback, or completion) while preserving paused runs' sessions.
@@ -847,8 +955,11 @@ export async function leaseNextTask(
     c: RunCandidate,
     hasPendingEval = false,
   ): Promise<RunClusterContext> => {
+    // 接续的下一轮按上一轮提交后的状态规划：会话练到了上一轮，那一轮的存档还没传上去。
+    const resumeSynced = !c.chain && c.run.current_round === c.run.latest_resume_round;
+    const cacheable = !hasPendingEval && !c.chain;
     const cached = clusterByRun.get(c.run.id);
-    if (cached && !hasPendingEval) return cached;
+    if (cached && cacheable) return cached;
     const loadSpeeds = async (): Promise<SpeedSampleRow[]> => {
       const existing = speedRowsByRun.get(c.run.id);
       if (existing) return existing;
@@ -962,14 +1073,14 @@ export async function leaseNextTask(
       nodes: clusterNodes,
       sessionNodeId: sessionLive ? c.run.session_node : null,
       requestingNodeId: node.id,
-      resumeSynced: c.run.current_round === c.run.latest_resume_round,
+      resumeSynced,
       rowsPerRound: Math.ceil(c.run.samples_per_round / Math.max(1, c.run.reuse)),
       priors,
       hasPendingEval,
       currentRunId: c.run.id,
     });
     const ctx = { nodes: clusterNodes, priors, learnerPlan, sessionLive };
-    if (!hasPendingEval) clusterByRun.set(c.run.id, ctx);
+    if (cacheable) clusterByRun.set(c.run.id, ctx);
     return ctx;
   };
 
@@ -998,8 +1109,10 @@ export async function leaseNextTask(
       return key;
     };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards }: {
+      milestone: number | null, { evalId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards, after = null }: {
         evalId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null; offeredShards?: OfferedShard[];
+        /** 学习轮接在这份还在后台交付的上一轮后面。 */
+        after?: string | null;
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
@@ -1008,7 +1121,7 @@ export async function leaseNextTask(
       const stored = {
         ...(parent ? { parent, reply: payload } : {}),
         ...(discardSessions.length > 0 ? { discard_sessions: discardSessions } : {}),
-        ...(keptFinalizingId ? { predecessor_id: keptFinalizingId } : {}),
+        ...(after ?? keptFinalizingId ? { predecessor_id: after ?? keptFinalizingId } : {}),
         kind, epoch: run.epoch, files: [...files], target_evals: payload.target_evals, estimated_rows: role === "actor" ? (actorEstimatedRows ?? estimatedRows) : undefined,
         shards: offeredShards ?? (payload.shards && storedShards(payload.shards)),
         ...(payload.delta_base ? { delta_base: payload.delta_base } : {}),
@@ -1054,7 +1167,7 @@ export async function leaseNextTask(
              AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
                AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
            AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (SELECT COUNT(*) FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running') < ?23)
-           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1
+           AND (?12 <> 'learn_round' OR (r.current_round = ?3 - 1 - (?24 IS NOT NULL)
              AND ((r.session_node IS ?15 AND r.session_id IS ?16)
                OR (?22 = 1 AND r.current_round = r.latest_resume_round))
              AND (r.target_rounds = 0 OR ?3 < r.target_rounds OR (?3 = r.target_rounds AND ?4 IS NOT NULL AND json_extract(?5, '$.upload_resume') = 1))
@@ -1065,9 +1178,18 @@ export async function leaseNextTask(
                WHERE s.id IS NULL OR s.status<>'pending')
              AND NOT EXISTS (
                SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
-                 AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'))) RETURNING leased_at`,
+                 AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.id IS NOT ?24)
+             -- 接续：上一轮仍是本机热会话上在途的下一轮；本机没有别的在途租约（每台机器最多一份后台交付）；分片不和上一轮重叠。
+             AND (?24 IS NULL OR (r.session_node = n.id
+               AND EXISTS (SELECT 1 FROM task_leases c WHERE c.id = ?24 AND c.run_id = r.id AND c.node_id = n.id AND c.status = 'leased'
+                 AND c.expires_at > ?6 AND c.task_kind = 'learn_round' AND c.model_round = ?3 - 1 AND c.payload_json->>'$.epoch' = r.epoch
+                 AND c.payload_json->>'$.session_id' = r.session_id AND COALESCE(c.payload_json->>'$.release_session', 0) = 0)
+               AND NOT EXISTS (SELECT 1 FROM task_leases l WHERE l.node_id = n.id AND l.status = 'leased' AND l.task_kind IS NOT 'import'
+                 AND l.id <> ?24 AND l.expires_at > ?6)
+               AND NOT EXISTS (SELECT 1 FROM json_each(?5, '$.shards') j, task_leases c, json_each(c.payload_json, '$.shards') k
+                 WHERE c.id = ?24 AND k.value->>'$.shard_id' = j.value->>'$.shard_id'))))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, leaseExpiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency, after), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
@@ -1307,10 +1429,14 @@ export async function leaseNextTask(
     }
 
     // 2. Learner round step (strictly single active learner lease per run)
-    if (phase === "learn" && wantedRoles.has("learner") && run.status === "active" && hasMoreRounds(run) &&
+    // 学习租约只在这里构造。接续时（cand.chain）按上一轮提交之后的训练线（view）构造，其余一致。
+    const after = phase === "learn" ? cand.chain : null;
+    const view = after ? afterPredecessor(run, after) : run;
+    if (after && !hasMoreRounds(view)) chain.wait = "final_round";
+    if (phase === "learn" && wantedRoles.has("learner") && run.status === "active" && hasMoreRounds(view) &&
         (hasLocal || run.current_round === run.latest_resume_round)) {
       let awaitingHandoverCommit = false;
-      if (hasLocal && run.latest_resume_round < run.current_round) {
+      if (!after && hasLocal && run.latest_resume_round < run.current_round) {
         const currentMatches =
           node.current_status === "completed" &&
           node.current_run_id === run.id &&
@@ -1337,7 +1463,9 @@ export async function leaseNextTask(
       }
 
       const isBootstrap = run.current_round === 0 && !run.latest_actor_model_key;
-      if (!isLearning && (isBootstrap || supply.pending_rows >= supply.needed_rows)) {
+      // 接续时在途的学习租约就是上一轮；所需行数按上一轮提交后的训练额度算，下面按实际可选的分片判断。
+      const needRows = after ? neededRows(view.samples_per_round, view.reuse, view.sample_credit) : supply.needed_rows;
+      if (after || (!isLearning && (isBootstrap || supply.pending_rows >= supply.needed_rows))) {
         let releaseSession = false;
         let preemptSession = false;
 
@@ -1348,6 +1476,7 @@ export async function leaseNextTask(
             if (plan.shouldHandover) {
               if (plan.canPreemptNow) {
                 // Resume is already synced on R2 and the better learner is idle: yield immediately.
+                // 接续时上一轮的存档还没传上去（resumeSynced 为 false），不会走到这里，交接改由下一轮带 release_session 完成。
                 continue;
               }
               // Run one final round with forced resume upload and session release so the better
@@ -1376,8 +1505,9 @@ export async function leaseNextTask(
           }
         }
 
-        const minModelRound = Math.max(0, run.current_round - run.max_model_lag_rounds);
-        if (minModelRound > 0) {
+        const minModelRound = Math.max(0, view.current_round - run.max_model_lag_rounds);
+        // 接续时不在这里隔离过旧的分片，那要等上一轮真的提交；这里只是不选它们。
+        if (minModelRound > 0 && !after) {
           // 隔离时间由 shard_settled 写入，供清理任务使用，见 docs/d1-triggers.md。
           await env.DB.prepare(
             `UPDATE selfplay_shards
@@ -1392,13 +1522,14 @@ export async function leaseNextTask(
           clientVersion >= PIPELINE_MIN_CLIENT_VERSION);
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
-        if (isBootstrap || pendingRows >= supply.needed_rows) {
-          const targetRound = run.current_round + 1;
+        if (after && pendingRows < needRows) chain.wait = "waiting_for_shards";
+        if (isBootstrap || pendingRows >= needRows) {
+          const targetRound = view.current_round + 1;
           const selectedShards = isBootstrap ? [] : pendingShards;
           const isMilestone =
             targetRound === run.target_rounds ||
             (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0);
-          const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeTimerDue(env.DB, run);
+          const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeDueAfter(env.DB, run, after);
           // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向；免抽检模式下直接跳过事后抽检。
           const canDeferClient = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
           const auditors = node.verification_mode === "all" && selectedShards.some(trustedShard)
@@ -1430,11 +1561,11 @@ export async function leaseNextTask(
             continue;
           }
           const canChunkResume = node.minimum >= DELTA_MIN_CLIENT_VERSION && clientVersion >= DELTA_MIN_CLIENT_VERSION;
-          const deltaBase = isMilestone || uploadResume ? null : deltaBaseFor(run, targetRound, node.minimum, clientVersion);
+          const deltaBase = isMilestone || uploadResume ? null : deltaBaseFor(anchorAfter(run, after), targetRound, node.minimum, clientVersion);
           const payload = {
             kind: "learn_round" as const,
-            run: toRunSummary(run),
-            from_round: run.current_round,
+            run: toRunSummary(view),
+            from_round: view.current_round,
             target_round: targetRound,
             shards: shardInputs,
             verify_models: verifyModels,
@@ -1454,10 +1585,13 @@ export async function leaseNextTask(
             ...(resumeReplayChunks.length ? { resume_replay_chunks: resumeReplayChunks } : {}),
             is_milestone: isMilestone,
             config_overrides: overrides,
+            // 训练额度以会话里上一轮实际剩下的为准；交单要等上一轮先提交。
+            ...(after ? { sample_credit_from_session: true, predecessor_id: after.id } : {}),
           };
 
-          const result = await grant(payload, "learner", targetRound, isMilestone ? targetRound : null, { preemptSession, offeredShards });
+          const result = await grant(payload, "learner", targetRound, isMilestone ? targetRound : null, { preemptSession, offeredShards, after: after?.id ?? null });
           if (result) return result;
+          if (after) chain.wait = "lease_conflict";
         }
       }
     }
@@ -1880,27 +2014,29 @@ export async function leaseLookaheadLearn(
     .first<{ id: string; run_id: string; status: string; expires_at: string; model_round: number | null; task_kind: string | null; payload_json: string }>();
   if (!parent) return { status: 404, body: { error: "lease_not_found" } };
   if (parent.status !== "leased" || parent.expires_at <= nowIso || parent.task_kind !== "learn_round") return none("predecessor_not_active");
+  // 拒绝原因记在上一轮上（只在变化时写），上一轮提交时转入 round telemetry 的 successor_wait。
+  const decline = async (reason: string) => (await noteSuccessorWait(db, parent.id, reason), none(reason));
   const run = await db.prepare("SELECT * FROM training_runs WHERE id = ?").bind(parent.run_id).first<TrainingRunRow>();
   const cur = safeJsonParse(parent.payload_json) as {
     epoch?: number; session_id?: string | null; release_session?: boolean; delta_base?: unknown; predecessor_id?: string;
     samples_per_round?: number; shards?: { rows_count: number }[];
   };
-  if (!run || run.status !== "active") return none("run_not_active");
+  if (!run || run.status !== "active") return decline("run_not_active");
   if (parent.model_round !== run.current_round + 1 || cur.epoch !== run.epoch || !cur.session_id ||
       cur.session_id !== run.session_id || run.session_node !== node.id) {
-    return none("session_not_hot");
+    return decline("session_not_hot");
   }
-  if (cur.release_session) return none("handover_round");
+  if (cur.release_session) return decline("handover_round");
   // 整台机器（不分角色）最多一份前台、一份后台租约：上一轮进入后台交付后，这台机器上不能还有别的在途租约（比如收尾中的对弈）。
   // 写入时在 INSERT 里再原子复核一次。
-  if (await db.prepare(BACKGROUND_BUSY_SQL).bind(node.id, parent.id, nowIso).first()) return none("background_busy");
+  if (await db.prepare(BACKGROUND_BUSY_SQL).bind(node.id, parent.id, nowIso).first()) return decline("background_busy");
   const targetRound = run.current_round + 2;
-  if (run.target_rounds > 0 && targetRound >= run.target_rounds) return none("final_round");
+  if (run.target_rounds > 0 && targetRound >= run.target_rounds) return decline("final_round");
   // 上一轮传完整权重会换锚点，下一轮手里的 delta 锚点就过期了；里程碑、存档轮和锚点轮本身也要传完整权重。
-  const deltaBase = deltaBaseFor(run, targetRound, node.minimum, clientVersion);
+  const deltaBase = deltaBaseFor(committedAnchor(run), targetRound, node.minimum, clientVersion);
   if (!cur.delta_base || !deltaBase || (run.milestone_interval > 0 && targetRound % run.milestone_interval === 0) ||
       await resumeTimerDue(db, run)) {
-    return none("full_model_round");
+    return decline("full_model_round");
   }
   // 训练额度按上一轮交单后的值算；上一轮和下一轮交单时，Hub 都按已提交的额度复核。
   const balance = run.sample_credit + accepted * run.reuse;
@@ -1911,17 +2047,17 @@ export async function leaseLookaheadLearn(
   const creditAfter = Math.min(run.samples_per_round, balance - planned);
   // 预领期间学习节点不再普通轮询：有待复核的评测就让它回去领；有别的学习节点在线时，隔一轮回去重新规划交接。
   if (await db.prepare("SELECT 1 FROM eval_results WHERE status = 'awaiting_verification' AND rejections < 3 LIMIT 1").first()) {
-    return none("verification_pending");
+    return decline("verification_pending");
   }
   const chained = cur.predecessor_id ? await db.prepare("SELECT 1 FROM task_leases WHERE id = ? AND task_kind = 'learn_round'")
     .bind(cur.predecessor_id).first() : null;
-  if (chained && await otherLearnerOnline(db, node.id, now.getTime())) return none("handover_check");
+  if (chained && await otherLearnerOnline(db, node.id, now.getTime())) return decline("handover_check");
 
   // 下一轮开训时模型是 current_round + 1，太旧的分片先不选；不在这里隔离，那要等这一轮真的提交。
   const minModelRound = Math.max(0, run.current_round + 1 - run.max_model_lag_rounds);
   const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true);
   if (rows.reduce((n, s) => n + s.rows_count, 0) < neededRows(run.samples_per_round, run.reuse, creditAfter)) {
-    return none("waiting_for_shards");
+    return decline("waiting_for_shards");
   }
   const files = new Set<string>();
   const reference = (key: string) => (files.add(key), key);
@@ -1992,7 +2128,7 @@ export async function leaseLookaheadLearn(
     ).bind(leaseId, nowIso, node.id),
   ]);
   const granted = inserted.results[0];
-  if (!granted) return (await replay()) ?? none("lookahead_unavailable");
+  if (!granted) return (await replay()) ?? decline("lookahead_unavailable");
   return { status: 200, body: await leasedTask(env, origin, leaseId, run.id, expiresIso, granted.leased_at, payload) };
 }
 
@@ -2009,7 +2145,7 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
     ...extraReceipt,
     ...(next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
       driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions,
-      finalizing_lease_id: next.finalizing_lease_id } } : {}),
+      finalizing_lease_id: next.finalizing_lease_id, finalizing_learn: next.finalizing_learn } } : {}),
   };
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
@@ -2264,12 +2400,13 @@ export async function completeLease(
 
   if (kind === "learn_done" && payload.kind === "learn_round") {
     const newRound = lease.model_round!;
-    // 预领的下一轮要等上一轮先交单成功。前驱是后台收尾的对弈租约时只用于计时去重，不必等。
-    if (payload.predecessor_id && await db.prepare(
-      "SELECT 1 FROM task_leases WHERE id = ? AND task_kind = 'learn_round' AND status <> 'completed'",
-    ).bind(payload.predecessor_id).first()) {
-      return { status: 409, body: { error: "predecessor_not_completed" } };
-    }
+    // 接在上一轮后面的这一轮要等上一轮先交单成功；上一轮失败或过期后这一轮不能提交。
+    // 前驱是后台收尾的对弈租约或别的训练线时只用于计时去重，不必等。
+    const before = payload.predecessor_id ? await db.prepare(
+      "SELECT status FROM task_leases WHERE id = ? AND run_id = ? AND task_kind = 'learn_round'",
+    ).bind(payload.predecessor_id, run.id).first<string>("status") : null;
+    if (before === "leased") return { status: 409, body: { error: "predecessor_not_completed" } };
+    if (before !== null && before !== "completed") return { status: 409, body: { error: "predecessor_failed" } };
     if (run.current_round !== newRound - 1) {
       return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
@@ -2346,6 +2483,7 @@ export async function completeLease(
       before_learning:run.learned_at
         ? Math.max(0,(Date.parse(lease.leased_at)-Date.parse(run.learned_at))/1000) : null,
       ...(successor?.n ? { background_delivery: true } : {}),
+      ...(payload.successor_wait ? { successor_wait: payload.successor_wait } : {}),
     });
     const retryOverhead = timings?.deliver_retries?.seconds ?? 0;
     // 预领的租约在上一轮交单前就领到了，用时从上一轮交单算起。

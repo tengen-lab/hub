@@ -377,12 +377,15 @@ function validExcludedRuns(value: unknown) {
 }
 
 const validFinalizingLease = (value: unknown) => value == null || (typeof value === "string" && value.length <= 64);
+/** 后台交付中的学习轮的计数；具体数值在调度时按那份租约核对。 */
+const validFinalizingLearn = (value: unknown) => value == null || (typeof value === "object" && !Array.isArray(value));
 
 app.post("/api/v1/tasks/lease", async (c) => {
   const body = await readJson<LeaseRequest>(c.req.raw);
   if (!body?.node_id || !Array.isArray(body.roles) || !Array.isArray(body.games)) return c.json({ error: "Invalid lease request" }, 400);
   if (!validExcludedRuns(body.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
   if (!validFinalizingLease(body.finalizing_lease_id)) return c.json({ error: "invalid_finalizing_lease_id" }, 400);
+  if (!validFinalizingLearn(body.finalizing_learn)) return c.json({ error: "invalid_finalizing_learn" }, 400);
   const origin = new URL(c.env.BETTER_AUTH_URL).origin;
   const res = await leaseNextTask(c.env, origin, c.get("identity"), body, null, c.get("leaseReceivedAt"));
   const lease=res.body.lease as {lease_id?:string}|null;
@@ -391,7 +394,8 @@ app.post("/api/v1/tasks/lease", async (c) => {
   return Response.json(res.body, { status: res.status });
 });
 
-// 学习预领下一轮（v14）：常驻会话上的学习租约快训完时领下一轮，上一轮在后台交单。
+// 学习预领下一轮（v14–16）：常驻会话上的学习租约快训完时领下一轮，上一轮在后台交单。
+// v17 起改为训完后用 /tasks/lease 接着领（docs/learner-pipeline.md），min_client_version 升到 17 后删除。
 app.post("/api/v1/tasks/:id/lookahead", async (c) => {
   const body = await readJson<{ node_id?: string; accepted_rows?: unknown; planned_samples?: unknown }>(c.req.raw);
   if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
@@ -447,6 +451,7 @@ app.post("/api/v1/tasks/:id/complete", async (c) => {
   }
   if (!validExcludedRuns(body.next?.exclude_runs)) return c.json({ error: "invalid_exclude_runs" }, 400);
   if (!validFinalizingLease(body.next?.finalizing_lease_id)) return c.json({ error: "invalid_finalizing_lease_id" }, 400);
+  if (!validFinalizingLearn(body.next?.finalizing_learn)) return c.json({ error: "invalid_finalizing_learn" }, 400);
   const identity = c.get("identity");
   const res = await completeLease(c.env, identity, c.req.param("id"), body);
   let requested = body.next;

@@ -28,7 +28,7 @@ npm run dev
 
 日常管理（建训练线、发公告、审批、邀请码、单价等）可以在网页的管理页做，也可以让 agent 用管理密钥调接口，见 [docs/admin-api.md](docs/admin-api.md)。管理密钥在管理页生成和撤销。
 
-权重和棋谱怎么上传、核对、清理，见 [产物文档](docs/artifacts.md)。租约、校验停用与训练回退涉及的数据库规则，见 [D1 触发器](docs/d1-triggers.md)。
+权重和棋谱怎么上传、核对、清理，见 [产物文档](docs/artifacts.md)。学习节点训完一轮后怎么在后台交付、接着领下一轮，见 [学习轮接续](docs/learner-pipeline.md)。租约、校验停用与训练回退涉及的数据库规则，见 [D1 触发器](docs/d1-triggers.md)。
 
 客户端安装包使用独立的 R2 桶 `tengen-releases`，建桶和发布步骤见[客户端发布](docs/releases.md)。
 

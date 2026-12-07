@@ -55,12 +55,13 @@ export async function requestUpload(
     `SELECT id, run_id, role, model_round, milestone, status,
        COALESCE(task_kind, json_extract(payload_json, '$.kind')) AS task_kind,
        json_extract(payload_json, '$.upload_resume') AS upload_resume,
-       json_extract(payload_json, '$.epoch') AS epoch
+       json_extract(payload_json, '$.epoch') AS epoch,
+       json_extract(payload_json, '$.predecessor_id') AS predecessor_id
      FROM task_leases
      WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, nodeId, identity.id)
-    .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null }>();
+    .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null; predecessor_id: string | null }>();
   if (!lease) return fail(404, "lease_not_found");
   // 抽检任务只读已有分片和权重，不产出任何文件。
   if (lease.task_kind === "verify_shards") return fail(403, "upload_not_allowed_for_task");
@@ -124,6 +125,13 @@ export async function requestUpload(
     }
     const baseSha = String(body.delta_base_sha256).trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(baseSha)) return fail(400, "invalid_delta_base_sha256");
+    // 锚点按轮次定义：这一轮的锚点是它之前最后一个以完整权重提交的轮次。接在后台交付的上一轮后面时，
+    // 要等上一轮提交，锚点才定下来（docs/learner-pipeline.md）。
+    if (lease.predecessor_id && await env.DB.prepare(
+      "SELECT 1 FROM task_leases WHERE id = ? AND run_id = ? AND task_kind = 'learn_round' AND status = 'leased'",
+    ).bind(lease.predecessor_id, lease.run_id).first()) {
+      return fail(409, "predecessor_not_completed");
+    }
     const anchor = await env.DB.prepare(
       `SELECT r.latest_actor_anchor_key, r.latest_actor_anchor_sha256, r.latest_actor_anchor_round,
               u.status AS base_status, u.invalidated AS base_invalidated, u.deleting AS base_deleting, u.delta_base_key AS base_delta,
