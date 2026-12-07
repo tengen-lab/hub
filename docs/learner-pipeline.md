@@ -42,7 +42,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 ## 发布回执与 `/publish`
 
 - **回执固定在提交事务里**，内容是 `epoch` 和那条上传记录的 `upload_id`。该记录在这次写入时必须仍是 `issued`；如果已被同一租约的新登记取代，整笔交单不生效（409 `artifact_registration_changed`）。之后重领链接和 `/publish` 都只认这一条记录。今天普通轮完成后，回执会替换租约原载荷，而且不带 epoch（`src/scheduler.ts:2017`，只有存档轮保留 epoch，`:2524`）；登记也可以被同一租约的新 sha 取代（`src/uploads.ts:178-182`）。所以必须用回执来区分。
-- **完成后重领链接。** 链接 15 分钟过期（`src/storage.ts:4`）。对已完成租约，只对仍在等待发布的回执记录重签链接：沿用原大小、摘要和 delta 基底，只增加签发次数和时间，不改上传状态，也不走首次登记的替换和插入流程。记录已发布后返回 409 `already_published`，已发布的记录不受影响。
+- **完成后重领链接。** 链接 15 分钟过期（`src/storage.ts:4`）。对已完成租约，只对仍在等待发布的回执记录重签链接：沿用原大小、摘要和 delta 基底，只增加签发次数和时间，不改上传状态，也不走首次登记的替换和插入流程。没有待发布的记录可签时按实际情况答复：记录已发布返回 409 `already_published`，epoch 已变（回退）返回 409 `stale_round`；已发布的记录不受影响。
 - **`/publish` 的检查**：
   - 回执 epoch 等于训练线当前 epoch；
   - 上一轮已发布；
@@ -135,7 +135,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 
 - **前台**（`/complete` 的 timings）：包括打包压缩（`compress`）和首次登记（`upload_grant`），计入前台输出传输；等上一轮发布记为 `wait_predecessor`；`foreground` 包含以上各项。
 - **后台**（`/publish` 请求体）：只算真正的后台上传和重领链接，即 `upload`、`upload_regrant` 和合计 `background`。hub 在发布事务里写进该轮 `round_metrics.telemetry_json`，hub#10 据此算 `background_transfer`。幂等重复的 `/publish` 不再写入。
-- **hub#10 要配合改一处**：有后台计时时，它目前把所有输出压缩和领链接时间排除出前台传输。对 deferred 轮次，`compress` 和 `upload_grant` 应算前台传输。
+- **与 hub#10 的配合（已完成）**：hub#10 在有后台计时时会把所有输出压缩和领链接时间排除出前台传输；对 deferred 轮次，`compress` 和 `upload_grant` 仍算前台传输，`background_transfer` 取 `published.background`。
 
 ## 引擎要改的（`hub_client_version` 16 → 17）
 
@@ -146,7 +146,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
    - 后台每次只有一个发布任务。
 3. **会话结束的轮次**（最后一轮、交接轮）照今天同步交付。
 4. **delta 基底**：用本机刚登记、还在上传的那份完整权重打包文件；不要等 PUT 成功后写入缓存再找，那样会缓存未命中、重新打包。
-5. **重领链接**：上传链接过期时，对已完成的租约再调一次 `POST /uploads`（`kind: actor_model`），hub 按回执里的记录重签；返回 `already_published` 说明已经发布过了。
+5. **重领链接**：上传链接过期时，对已完成的租约再调一次 `POST /uploads`（`kind: actor_model`），hub 按回执里的记录重签；返回 `already_published` 说明已经发布过了，返回 `stale_round` 按回退处理。
 6. **出错处理**：
    - `/publish` 返回 `stale_round`，或发布最终失败时，只丢弃该 run、该 epoch 的会话，并对依赖它的学习租约调 `/fail`。现有的会话丢弃函数只按 run ID 清理，要加上 epoch。
    - `/complete` 返回 `previous_round_unpublished` 时，等本地发布完成后重试。
@@ -167,7 +167,7 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
   - 200 `{ ok: true }`，包括幂等的重复调用；
   - 409 `stale_round`、`publish_not_allowed`、`previous_round_unpublished`、`delta_base_unavailable`；
   - 400 `missing_artifact`、`artifact_size_mismatch`、`publish_not_expected`。
-- **重领链接**：`POST /tasks/:id/uploads`（`kind: actor_model`）对已完成租约只重签仍在等待发布的回执记录，不改状态；已发布返回 409 `already_published`，资格不符返回 `stale_round` 或 `publish_not_allowed`。
+- **重领链接**：`POST /tasks/:id/uploads`（`kind: actor_model`）对已完成租约只重签仍在等待发布的回执记录，不改状态；已发布返回 409 `already_published`，epoch 已变返回 `stale_round`，资格不符返回 `publish_not_allowed`。
 - **对弈派单和预取**：从已发布上传记录取轮次、文件和 delta 基底；`runSupply` 用剩余轮差算 `limit_rows` 和 `fitsLag`。
 - **`pruneTrainingHistory`**：跳过 `pending_publish` 里的租约。
 - **计时**：已发布轮次的 telemetry 带 `published`；`overviewTelemetry` 据此把 `compress` 和 `upload_grant` 计入前台传输，`background_transfer` 取 `published.background`，`wait_predecessor`（hub#10）照常单列。

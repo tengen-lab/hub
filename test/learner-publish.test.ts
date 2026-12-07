@@ -122,6 +122,18 @@ describe("deferred publish", () => {
     expect((await lease(ctx, actor, "actor"))!.payload.model_round).toBe(2);
   });
 
+  it("answers a re-grant with what actually happened when no pending record is left", async () => {
+    const { ctx, learner, actor } = await publishSetup();
+    await playShard(ctx, actor);
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    await commitDeferred(ctx, learner, r2);
+    const id = JSON.parse((await row(ctx, "task_leases", r2.lease_id)).payload_json).publish.upload_id;
+    // 记录不再待发布、也没有提交（例如回退竞争中失效）：不能答“已经发布”。
+    await ctx.env.DB.prepare("UPDATE uploads SET status = 'superseded' WHERE id = ?").bind(id).run();
+    expect(await (await declare(ctx, learner, r2)).json()).toEqual({ error: "stale_round" });
+    expect(await row(ctx, "uploads", id)).toMatchObject({ status: "superseded" });
+  });
+
   it("pins the receipted registration in the completion write and publishes only when that record is committed", async () => {
     const { ctx, run, learner, actor } = await publishSetup();
     const r1Key = (await row(ctx, "training_runs", run.id)).latest_actor_model_key;

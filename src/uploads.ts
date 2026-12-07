@@ -99,7 +99,12 @@ export async function requestUpload(
       if (String(err).includes("daily_upload_quota_exceeded")) return fail(429, "daily_upload_quota_exceeded");
       throw err;
     }
-    if (!record) return fail(409, "already_published");
+    if (!record) {
+      // 没有待发布的记录可签：按实际情况答复，和 /publish 一致。
+      const now = await env.DB.prepare("SELECT r.epoch, u.status FROM training_runs r, uploads u WHERE r.id = ? AND u.id = ?")
+        .bind(lease.run_id, lease.publish_upload_id).first<{ epoch: number; status: string }>();
+      return fail(409, now?.epoch === lease.publish_epoch && now.status === "committed" ? "already_published" : "stale_round");
+    }
     return Response.json(await issueBlobUpload(env, origin, { key: record.object_key, size: record.size_bytes, sha256: record.sha256 }), { status: 201 });
   }
   if (lease.status !== "leased") {
