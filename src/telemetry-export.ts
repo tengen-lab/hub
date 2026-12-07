@@ -190,6 +190,41 @@ export async function exportEvaluations(db: D1Database, id: string, q: URLSearch
           .all<Record<string, unknown>>()
       ).results
     : [];
+  const slicedIds = rows.filter((r) => Number(r.slice_count ?? 0) > 0).map((r) => Number(r.id));
+  const slicesByEval = new Map<number, Record<string, unknown>[]>();
+  if (slicedIds.length) {
+    const sliceRows = (
+      await db
+        .prepare(
+          `SELECT evaluation_id, slice_index, opponent_milestone, pairs, status, node_id, report_key, wall_sec,
+                  eval_telemetry, verify_telemetry, rejections, rejection_reason, completed_at
+           FROM eval_slices
+           WHERE evaluation_id IN (SELECT value FROM json_each(?1))
+           ORDER BY evaluation_id, slice_index`,
+        )
+        .bind(JSON.stringify(slicedIds))
+        .all<Record<string, unknown>>()
+    ).results;
+    for (const s of sliceRows) {
+      const eid = Number(s.evaluation_id);
+      const list = slicesByEval.get(eid) ?? [];
+      list.push({
+        slice_index: s.slice_index,
+        opponent_milestone: s.opponent_milestone,
+        pairs: s.pairs,
+        status: s.status,
+        node_id: s.node_id,
+        report_key: s.report_key,
+        wall_sec: s.wall_sec,
+        eval_telemetry: parsed(s.eval_telemetry),
+        verify_telemetry: parsed(s.verify_telemetry),
+        rejections: s.rejections,
+        rejection_reason: s.rejection_reason,
+        completed_at: s.completed_at,
+      });
+      slicesByEval.set(eid, list);
+    }
+  }
   return Response.json({
     evaluations: rows.map(({ sample_games_json: _games, summary_json, matches_json, opponents_json, eval_telemetry, verify_telemetry, ...e }) => ({
       ...e,
@@ -198,6 +233,7 @@ export async function exportEvaluations(db: D1Database, id: string, q: URLSearch
       opponents: parsed(opponents_json),
       eval_telemetry: parsed(eval_telemetry),
       verify_telemetry: parsed(verify_telemetry),
+      ...(slicesByEval.has(Number(e.id)) ? { slices: slicesByEval.get(Number(e.id)) } : {}),
     })),
     next_from: next,
   });

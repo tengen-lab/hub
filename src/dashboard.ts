@@ -18,7 +18,23 @@ import type { Env } from "./types";
 const LIVE_LEASE_START = `MAX(l.leased_at, COALESCE((SELECT CASE WHEN p.status IN ('completed','failed') THEN p.completed_at ELSE p.heartbeat_at END
                FROM task_leases p WHERE p.id = json_extract(l.payload_json, '$.predecessor_id')), ''))`;
 
-const evalStatus = `CASE WHEN e.rejections >= 3 THEN 'needs_review'
+const evalStatus = `CASE
+  WHEN e.rejections >= 3 OR (e.slice_count > 0 AND e.status = 'running' AND EXISTS (
+    SELECT 1 FROM eval_slices s WHERE s.evaluation_id = e.id AND s.rejections >= 3
+  )) THEN 'needs_review'
+  WHEN e.slice_count > 0 AND e.status = 'running' THEN CASE
+    WHEN EXISTS (SELECT 1 FROM task_leases t WHERE t.run_id = e.run_id AND t.role = 'evaluator'
+      AND t.evaluation_id = e.id AND t.status = 'leased' AND t.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      THEN 'running'
+    WHEN EXISTS (SELECT 1 FROM task_leases t WHERE t.run_id = e.run_id AND t.role = 'learner'
+      AND t.evaluation_id = e.id AND t.status = 'leased' AND t.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      THEN 'verifying'
+    WHEN EXISTS (SELECT 1 FROM eval_slices s WHERE s.evaluation_id = e.id AND s.status IN ('pending','running'))
+      THEN 'pending'
+    WHEN EXISTS (SELECT 1 FROM eval_slices s WHERE s.evaluation_id = e.id AND s.status IN ('awaiting_verification','verifying'))
+      THEN 'awaiting_verification'
+    ELSE 'running'
+  END
   WHEN e.status IN ('running','verifying') AND NOT EXISTS(SELECT 1 FROM task_leases t WHERE t.run_id=e.run_id
     AND t.role=CASE WHEN e.status='running' THEN 'evaluator' ELSE 'learner' END AND t.evaluation_id=e.id AND t.status='leased'
     AND t.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')) THEN CASE WHEN e.status='running' THEN 'pending' ELSE 'awaiting_verification' END
@@ -224,10 +240,18 @@ export async function getRunTiming(env: Env, runId: string) {
   const [metrics, evals, ladder] = await Promise.all([
     sampledMetrics(env.DB, runId, Boolean(run.imported)),
     env.DB.prepare(
-      `SELECT e.milestone, e.completed_at, e.eval_telemetry, report.created_at AS evaluated_at
-       FROM eval_results e LEFT JOIN uploads report ON report.id = e.report_key
-       WHERE e.run_id = ? AND e.eval_telemetry IS NOT NULL AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
-       ORDER BY e.milestone ASC`,
+      `SELECT milestone, completed_at, eval_telemetry, evaluated_at FROM (
+         SELECT e.milestone, e.completed_at, e.eval_telemetry, report.created_at AS evaluated_at
+         FROM eval_results e LEFT JOIN uploads report ON report.id = e.report_key
+         WHERE e.run_id = ?1 AND e.slice_count = 0 AND e.eval_telemetry IS NOT NULL
+           AND (e.status = 'completed' OR (e.attempt = 1 AND e.status <> 'retired'))
+         UNION ALL
+         SELECT e.milestone, s.completed_at, s.eval_telemetry, report.created_at AS evaluated_at
+         FROM eval_slices s
+         JOIN eval_results e ON e.id = s.evaluation_id
+         LEFT JOIN uploads report ON report.id = s.report_key
+         WHERE e.run_id = ?1 AND s.eval_telemetry IS NOT NULL AND e.status <> 'retired'
+       ) ORDER BY milestone ASC, COALESCE(evaluated_at, completed_at, '') ASC`,
     ).bind(runId).all(),
     // 机器泳道上的天梯时段：天梯不属于哪条线，这条线泳道上的机器在同一段时间下的都算。
     ladderSpans(env.DB, new Date(now - RECENT_TASKS_MS).toISOString(), new Date(now).toISOString()),
@@ -294,7 +318,10 @@ export async function getRunDetail(env: Env, runId: string) {
     getServiceSettings(env.DB),
     sampledMetrics(env.DB, runId,run.import_round!==null),
     env.DB.prepare(
-      `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner, report.created_at AS evaluated_at
+      `SELECT e.*, ${evalStatus} AS computed_status, p.display_name AS evaluator_owner, report.created_at AS evaluated_at,
+              CASE WHEN e.slice_count > 0 THEN (SELECT COUNT(*) FROM eval_slices s WHERE s.evaluation_id = e.id AND s.status = 'completed') ELSE 0 END AS slices_done,
+              CASE WHEN e.slice_count > 0 THEN (SELECT COALESCE(SUM(2 * s.pairs), 0) FROM eval_slices s WHERE s.evaluation_id = e.id AND s.status IN ('awaiting_verification', 'verifying', 'completed')) ELSE 0 END AS slice_games_done,
+              CASE WHEN e.slice_count > 0 THEN (SELECT COALESCE(SUM(2 * s.pairs), 0) FROM eval_slices s WHERE s.evaluation_id = e.id) ELSE 0 END AS slice_games_total
        FROM eval_results e
        LEFT JOIN user_profiles p ON p.user_id = e.user_id
        LEFT JOIN uploads report ON report.id = e.report_key
@@ -318,8 +345,16 @@ export async function getRunDetail(env: Env, runId: string) {
     env.DB.prepare(
       `SELECT l.id, l.node_id, l.role, l.task_kind, l.status, l.model_round, l.milestone,
               l.last_evals_done, l.last_games_done, l.last_sps,
-              (SELECT 2*SUM(o.value->>'$.pairs') FROM eval_results e JOIN json_each(e.opponents_json) o
-                WHERE l.task_kind='eval_milestone' AND e.id=l.evaluation_id) AS opening_games,
+              CASE
+                WHEN l.task_kind = 'eval_milestone' AND l.eval_slice_id IS NOT NULL
+                  THEN (SELECT 2 * s.pairs FROM eval_slices s WHERE s.id = l.eval_slice_id)
+                ELSE (SELECT 2*SUM(o.value->>'$.pairs') FROM eval_results e JOIN json_each(e.opponents_json) o
+                  WHERE l.task_kind='eval_milestone' AND e.id=l.evaluation_id)
+              END AS opening_games,
+              CASE
+                WHEN l.eval_slice_id IS NOT NULL
+                  THEN (SELECT s.opponent_milestone FROM eval_slices s WHERE s.id = l.eval_slice_id)
+              END AS opponent_milestone,
               l.leased_at, l.heartbeat_at, n.node_name
        FROM task_leases l
        JOIN worker_nodes n ON n.id = l.node_id
@@ -332,8 +367,11 @@ export async function getRunDetail(env: Env, runId: string) {
     // 棋谱编号就是租约编号，被隔离的棋谱算白做。
     env.DB.prepare(
       `SELECT l.id, l.node_id, n.node_name, l.role, l.task_kind, l.model_round, l.milestone, l.leased_at, l.completed_at,
+              es.opponent_milestone,
               (l.status <> 'completed' OR COALESCE(s.status,'') = 'quarantined') AS wasted
-       FROM task_leases l JOIN worker_nodes n ON n.id = l.node_id LEFT JOIN selfplay_shards s ON s.id = l.id
+       FROM task_leases l JOIN worker_nodes n ON n.id = l.node_id
+       LEFT JOIN selfplay_shards s ON s.id = l.id
+       LEFT JOIN eval_slices es ON es.id = l.eval_slice_id
        WHERE l.run_id = ? AND l.status <> 'leased' AND l.completed_at > ? ORDER BY l.completed_at DESC`,
     )
       .bind(runId, new Date(Date.now() - RECENT_TASKS_MS).toISOString())
@@ -393,9 +431,23 @@ export async function getRunDetail(env: Env, runId: string) {
     run: publicRun,
     metrics: metricsRes.map(archiveMetric),
     // 评测汇总、原始战绩和内部编号只在管理接口里（GET /api/v1/admin/runs/:id/evaluations），页面用整理好的 matches
-    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,sample_games_json:_samples,summary_json,matches_json,user_id:_u,node_id:_n,report_key:_r,last_rejected_node:_l,rejection_reason:_why,...e}) => e.status === "completed"
+    evals: evalsRes.results.map(({eval_telemetry,verify_telemetry,evaluated_at,opponents_json,sample_games_json:_samples,summary_json,matches_json,user_id:_u,node_id:_n,report_key:_r,last_rejected_node:_l,rejection_reason:_why,slices_done,slice_games_done,slice_games_total,slice_count,...e}) => e.status === "completed"
       ? { ...e, matches: matchesForRow({ ...e, summary_json, matches_json, sample_games_json: _samples }) }
-      : { id: e.id, milestone: e.milestone, status: e.computed_status, completed_at: null, matches: [] }),
+      : {
+          id: e.id,
+          milestone: e.milestone,
+          status: e.computed_status,
+          completed_at: null,
+          matches: [],
+          ...(Number(slice_count ?? 0) > 0
+            ? {
+                slices_total: Number(slice_count),
+                slices_done: Number(slices_done ?? 0),
+                slice_games_done: Number(slice_games_done ?? 0),
+                slice_games_total: Number(slice_games_total ?? 0),
+              }
+            : {}),
+        }),
     recent_shards: shardsRes.results ?? [],
     active_leases: leasesRes.results ?? [],
     recent_tasks: finishedRes.results ?? [],

@@ -38,9 +38,10 @@ const ORDER: WorkerRole[] = ["learner", "actor", "evaluator"];
 const KIND_ROLE: Record<TaskKind, WorkerRole> = { learn: "learner", play: "actor", eval: "evaluator" };
 
 function describe(t: FinishedTask | LeaseRow): { kind: TaskKind; text: string } {
-  if (t.task_kind === "verify_eval") return { kind: "eval", text: `复核第${t.milestone}轮` };
+  const vs = t.opponent_milestone != null ? ` 对 r${t.opponent_milestone}` : "";
+  if (t.task_kind === "verify_eval") return { kind: "eval", text: `复核第${t.milestone}轮${vs}` };
   if (t.task_kind === "verify_shards") return { kind: "eval", text: "抽检分片" };
-  if (t.role === "evaluator") return { kind: "eval", text: `评测第${t.milestone}轮` };
+  if (t.role === "evaluator") return { kind: "eval", text: `评测第${t.milestone}轮${vs}` };
   if (t.role === "actor") return { kind: "play", text: `用第${t.model_round}轮对弈` };
   return { kind: "learn", text: t.task_kind === "import" ? "导入存档" : `学习第${t.model_round}轮` };
 }

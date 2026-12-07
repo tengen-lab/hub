@@ -47,8 +47,19 @@ export async function getAdminState(env: Env) {
       ).all(),
       env.DB.prepare("SELECT opened_at, reason FROM verification_gate WHERE id = 1").first(),
       env.DB.prepare(
-        `SELECT e.id, r.title, e.milestone, e.attempt, e.rejections, e.rejection_reason FROM eval_results e
-         JOIN training_runs r ON r.id = e.run_id WHERE e.status = 'pending' AND e.rejections >= 3`,
+        `SELECT e.id, r.title, e.milestone, e.attempt, e.rejections, e.rejection_reason
+         FROM eval_results e
+         JOIN training_runs r ON r.id = e.run_id
+         WHERE e.status = 'pending' AND e.rejections >= 3
+         UNION ALL
+         SELECT e.id, r.title, e.milestone, e.attempt,
+                MAX(s.rejections) AS rejections,
+                MAX(s.rejection_reason) AS rejection_reason
+         FROM eval_results e
+         JOIN training_runs r ON r.id = e.run_id
+         JOIN eval_slices s ON s.evaluation_id = e.id
+         WHERE e.status = 'running' AND e.slice_count > 0 AND s.status = 'pending' AND s.rejections >= 3
+         GROUP BY e.id, r.title, e.milestone, e.attempt`,
       ).all(),
     ]);
 
@@ -598,11 +609,15 @@ export async function releaseVerificationGate(env: Env, admin: Identity) {
 }
 
 export async function retryEvaluation(env: Env, admin: Identity, id: number) {
-  const [edit] = await env.DB.batch([
+  const [parentEdit, , sliceEdit] = await env.DB.batch([
     env.DB.prepare("UPDATE eval_results SET rejections=0 WHERE id=? AND status='pending' AND rejections>=3").bind(id),
     auditStatement(env.DB, admin, "admin.eval.retry", "evaluation", String(id), null, true),
+    env.DB.prepare("UPDATE eval_slices SET rejections=0 WHERE evaluation_id=? AND status='pending' AND rejections>=3").bind(id),
+    auditStatement(env.DB, admin, "admin.eval.retry", "evaluation", String(id), null, true),
   ]);
-  return edit.meta.changes ? Response.json({ ok: true }) : Response.json({ error: "evaluation_not_blocked" }, { status: 409 });
+  return (parentEdit.meta.changes || sliceEdit.meta.changes)
+    ? Response.json({ ok: true })
+    : Response.json({ error: "evaluation_not_blocked" }, { status: 409 });
 }
 
 export async function releaseVerifiedAccount(env: Env, admin: Identity, id: string) {
