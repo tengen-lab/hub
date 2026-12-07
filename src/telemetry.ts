@@ -10,11 +10,26 @@ const seconds = [
   "compress",
   "upload_grant",
   "upload",
+  // 学习轮里原本没计时、只能落进“其他”的环节（带 engine 这次改动的客户端才上报，旧客户端没有这些字段）。
+  "p2p",
+  "wait_predecessor",
+  "setup",
+  "metrics",
+  "diag",
+  "cleanup",
 ] as const;
+/** “其他”里能叫出名字的部分。剩下没计时的记作 unlisted。 */
+const otherParts = ["diag", "metrics", "setup", "cleanup", "publish", "load_model"] as const;
+const learnerSteps = ["setup", "metrics", "diag", "cleanup"] as const;
 const values = [
   ...seconds,
   "wait_before",
   "total",
+  // 学习轮自己量出的两段：foreground 从收到租约到交给后台交付（前台交付则到发出交单），background 是后台交付本身。
+  "foreground",
+  "background",
+  // 豁免分片在上一轮训练期间于后台校验的用时。与训练重叠，不计入任何前台阶段，也不从“其他”里扣。
+  "verify_background",
   "avg_game_length",
   "avg_batch_size",
   "avg_inference_batch",
@@ -298,7 +313,7 @@ export function overviewTelemetry(raw: string | null) {
   const { learner, actors, before_learning, background_delivery }: RoundTelemetry = JSON.parse(raw);
   const t = learner.timings;
   const verify = t && [t.self_check, ...verification.map((k) => t.verify?.[k])];
-  const inTransfer = t && [t.download, t.decompress];
+  const inTransfer = t && [t.download, t.decompress, t.p2p];
   const outTransfer = t && [t.compress, t.upload_grant, t.upload];
   const sum = (xs: (number | undefined)[] | null) =>
     !xs?.some((v) => v !== undefined)
@@ -308,7 +323,20 @@ export function overviewTelemetry(raw: string | null) {
     xIn = sum(inTransfer),
     xOut = sum(outTransfer),
     x = xIn === null && xOut === null ? null : (xIn ?? 0) + (xOut ?? 0);
-  const bg = background_delivery && xOut ? xOut : 0;
+  // 客户端量了这一轮自己的前台用时，就直接用它，后台交付是另量的一段；旧客户端只报 total，沿用按预领记录推断的算法。
+  const measured = t?.foreground !== undefined;
+  const bg = measured ? (t?.background ?? 0) : background_delivery && xOut ? xOut : 0;
+  const span = measured ? t?.foreground : t?.total;
+  // 后台交付只占一个槽位：上一轮还没交付完（含交单后的收尾），这一轮训练完要在这里等它。这段是这一轮真花掉的时间，单独画出来。
+  const waitPredecessor = t?.wait_predecessor ?? 0;
+  // 前台用时里没有后台交付的压缩上传。
+  const spent = measured && bg > 0 ? xIn : x;
+  const other = span === undefined ? 0 : Math.max(0, span - (v ?? 0) - (spent ?? 0) - (t?.train ?? 0) - waitPredecessor);
+  // 新客户端把“其他”拆开报；旧客户端没有这些字段，返回的结构和以前完全一样。
+  const split =
+    t && learnerSteps.some((k) => t[k] !== undefined)
+      ? Object.fromEntries(otherParts.flatMap((k) => (t[k] !== undefined ? [[k, t[k]]] : [])))
+      : null;
   const phases =
     t?.total === undefined
       ? null
@@ -317,8 +345,18 @@ export function overviewTelemetry(raw: string | null) {
           verify: v,
           train: t.train ?? null,
           transfer: x === null ? null : bg > 0 ? (xIn ?? 0) : x,
-          other: Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0)),
+          other,
           ...(bg > 0 ? { background_transfer: bg } : {}),
+          ...(t.verify_background ? { verify_background: t.verify_background } : {}),
+          ...(waitPredecessor > 0 ? { wait_predecessor: waitPredecessor } : {}),
+          ...(split
+            ? {
+                other_parts: {
+                  ...split,
+                  unlisted: Math.max(0, other - Object.values(split).reduce((a, b) => a + b, 0)),
+                } as Partial<Record<(typeof otherParts)[number] | "unlisted", number>>,
+              }
+            : {}),
         };
   return {
     phases,

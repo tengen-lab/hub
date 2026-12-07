@@ -10,7 +10,12 @@ import { Chart, ZoomOut } from "./chart";
 import { Kpi, Strip } from "./kpi";
 
 const STAGES = [
-  ["wait", "等棋谱", "s1"], ["verify", "校验", "s2"], ["train", "学习", "train"], ["transfer", "压缩传输", "transfer"], ["other", "其他", "other"],
+  ["wait", "等棋谱", "s1"], ["verify", "校验", "s2"], ["train", "学习", "train"], ["transfer", "压缩传输", "transfer"],
+  ["wait_predecessor", "等上一轮交付", "pred"], ["other", "其他", "other"],
+] as const;
+/** “其他”里叫得出名字的部分，提示框里列在“其他”下面。 */
+const OTHER_PARTS = [
+  ["diag", "梯度诊断"], ["metrics", "训练指标"], ["setup", "准备"], ["cleanup", "收尾"], ["publish", "导出模型"], ["load_model", "加载模型"], ["unlisted", "未计时"],
 ] as const;
 /** 顶上的数字取最近几轮的平均 */
 const RECENT_ROUNDS = 10;
@@ -96,18 +101,20 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
   if (!points.length) return null;
   const bases = points.map(() => 0);
   const rounds = new Set(points.map((m) => m.round));
+  // 等上一轮交付只在这段轮次里出现过时才画、才进图例。
+  const stages = points.some((m) => m.phases.wait_predecessor) ? STAGES : STAGES.filter(([k]) => k !== "wait_predecessor");
   return (
     <figure className="res-sec">
-      <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={STAGES.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
+      <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={stages.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
       <Chart id="round-timings" height={300} onZoom={(to) => {
         const part = to && all.filter((m) => m.round >= to[0] && m.round <= to[1]);
         if (!part || part.length > 1) setZoom(part && [part[0].round, part.at(-1)!.round]);
       }} spec={{
         label: "每轮用时（秒）", empty: "暂无用时记录", xFmt: int, yFmt: num3, xInt: true, yMin: 0,
         notes: d.notices.flatMap((n) => (n.round !== null && rounds.has(n.round) ? [{ x: n.round, text: n.body }] : [])),
-        series: STAGES.map(([k, , cls]) => ({
+        series: stages.map(([k, , cls]) => ({
           cls, bars: true, points: points.map((m, i) => {
-            const value = m.phases[k];
+            const value = m.phases[k] ?? null;
             const base = bases[i];
             bases[i] += value ?? 0;
             return { x: m.round, base, y: value === null ? null : bases[i] };
@@ -116,10 +123,19 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
         tipTitle: (x) => `第${x}轮`,
         tip: (x) => {
           const { phases } = points.find((m) => m.round === x)!;
-          return [
-            ...STAGES.map(([k, name, cls]) => ({ cls, name, value: phases[k] === null ? "—" : <Measure value={seconds(phases[k])} unit="秒" /> })),
-            ...(phases.background_transfer ? [{ cls: "bg-transfer", name: "后台传输", value: <Measure value={seconds(phases.background_transfer)} unit="秒" /> }] : []),
-          ];
+          const parts = phases.other_parts;
+          const row = (cls: string, name: string, value: number | null) => ({ cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> });
+          return STAGES.flatMap(([k, name, cls]) => {
+            if (k === "wait_predecessor" && !phases.wait_predecessor) return [];
+            const shown = row(cls, name, phases[k] ?? null);
+            // 后台校验与上一轮训练重叠，只在提示里列在校验旁边，不进柱子。
+            if (k === "verify" && phases.verify_background) return [shown, row("bg-verify", "后台校验", phases.verify_background)];
+            if (k !== "other" || !parts) return [shown];
+            return [shown, ...OTHER_PARTS.flatMap(([p, label]) => {
+              const v = parts[p];
+              return v === undefined || v <= 0 ? [] : [row("other-part", label, v)];
+            })];
+          });
         },
       }} />
     </figure>
