@@ -20,6 +20,7 @@ ALTER TABLE training_runs
 CREATE TABLE IF NOT EXISTS budget_probes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES training_runs(id),
+  epoch INTEGER NOT NULL DEFAULT 0,
   milestone INTEGER NOT NULL,
   checkpoint_key TEXT NOT NULL,
   checkpoint_sha256 TEXT NOT NULL,
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS budget_probes (
   reason TEXT,
   created_at TEXT NOT NULL,
   completed_at TEXT,
-  UNIQUE(run_id, milestone, from_evals, to_evals)
+  UNIQUE(run_id, epoch, milestone, from_evals, to_evals)
 );
 
 CREATE INDEX IF NOT EXISTS idx_budget_probes_run_status
@@ -79,17 +80,24 @@ BEGIN
 
   UPDATE budget_probes
   SET status = 'failed', reason = 'budget_changed', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-  WHERE run_id = NEW.id AND status = 'pending'
-    AND from_evals <> COALESCE(json_extract(NEW.config_overrides_json, '$.n_evals_full'), 32);
+  WHERE run_id = NEW.id AND status IN ('pending', 'running');
+
+  UPDATE task_leases
+  SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND probe_id IS NOT NULL AND status = 'leased';
 END;
 
--- Retire pending probes if auto_scale_budget is turned off.
+-- Retire pending/running probes and cancel their leases if auto_scale_budget is turned off.
 CREATE TRIGGER cancel_probes_on_auto_scale_off AFTER UPDATE OF auto_scale_budget ON training_runs
 WHEN OLD.auto_scale_budget = 1 AND NEW.auto_scale_budget = 0
 BEGIN
   UPDATE budget_probes
   SET status = 'failed', reason = 'auto_scale_disabled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-  WHERE run_id = NEW.id AND status = 'pending';
+  WHERE run_id = NEW.id AND status IN ('pending', 'running');
+
+  UPDATE task_leases
+  SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE run_id = NEW.id AND probe_id IS NOT NULL AND status = 'leased';
 END;
 
 -- Invalidate pending/running probes and cancel their leases when a run rolls back (epoch increments).

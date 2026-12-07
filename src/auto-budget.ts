@@ -12,6 +12,11 @@ export const DEFAULT_MIN_HORIZONTAL_PAIRS = 16;
 
 export const DEFAULT_MAX_EVALS = 257;
 
+/** Games with verified horizontal budget-probe opening libraries in Engine. */
+export function supportsBudgetProbe(game: string): boolean {
+  return game === "xiangqi" || game === "gomoku15_multirule" || game === "go9";
+}
+
 /** Per-game opening library upper bound for `eval_budget_probe` pairs. */
 export function maxProbePairs(game: string): number {
   if (game === "go9") return 50;
@@ -28,7 +33,7 @@ export function defaultProbePairs(game: string): number {
   return 50;
 }
 
-const Z95_ONE_SIDED = 1.6448536269514722;
+export const Z95_ONE_SIDED = 1.6448536269514722;
 
 /** Parse effective `n_evals_full` from a run's `config_overrides_json`. */
 export function effectiveEvalsFull(
@@ -108,7 +113,7 @@ export interface LongitudinalSaturationResult {
   reason: string;
 }
 
-/** Aggregate internal H2H matches for a single completed milestone into a longitudinal sample. */
+/** Aggregate internal H2H matches against explicit predecessor milestones for a single milestone. */
 export function summarizeInternalMilestone(
   milestone: number,
   matches: readonly EvalMatch[],
@@ -117,7 +122,9 @@ export function summarizeInternalMilestone(
   let points = 0;
   for (const m of matches) {
     if (m.kind !== "internal") continue;
-    if (typeof m.opponent_milestone === "number" && m.opponent_milestone >= milestone) continue;
+    if (typeof m.opponent_milestone !== "number" || !Number.isFinite(m.opponent_milestone) || m.opponent_milestone >= milestone) {
+      continue;
+    }
     const g = Number(m.games ?? 0);
     const s = Number(m.score ?? NaN);
     if (!Number.isFinite(g) || g <= 0 || !Number.isFinite(s)) continue;
@@ -130,32 +137,47 @@ export function summarizeInternalMilestone(
 
 /**
  * Gate 1 (Longitudinal saturation): true iff the latest `consecutiveK` completed
- * milestones in the current budget era all fail to beat past milestones at 95%
- * confidence (`LCB95 <= 0.50`).
+ * milestones in the current budget era ALL have enough internal predecessor games
+ * (`>= minGames`) and fail to beat predecessors at 95% confidence (`LCB95 <= 0.50`).
+ * Milestones without internal matches (passed with `games: 0`) break the streak
+ * instead of being skipped across gaps.
  */
 export function checkLongitudinalSaturation(
   milestones: readonly LongitudinalMilestoneInput[],
   consecutiveK = DEFAULT_CONSECUTIVE_SATURATED_K,
   minGames = DEFAULT_MIN_LONGITUDINAL_GAMES,
 ): LongitudinalSaturationResult {
-  const eligible = milestones
-    .filter((m) => m.games >= minGames && Number.isFinite(m.score))
-    .slice()
-    .sort((a, b) => a.milestone - b.milestone);
+  const ordered = milestones.slice().sort((a, b) => a.milestone - b.milestone);
 
-  if (eligible.length < consecutiveK) {
+  if (ordered.length < consecutiveK) {
     return {
       saturated: false,
       consecutiveSaturated: 0,
-      evaluatedMilestones: eligible.map((m) => m.milestone),
-      recentLcb95: eligible.map((m) =>
-        m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games),
+      evaluatedMilestones: ordered.map((m) => m.milestone),
+      recentLcb95: ordered.map((m) =>
+        m.games >= minGames && Number.isFinite(m.score)
+          ? (m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games))
+          : 1,
       ),
-      reason: `insufficient_milestones(${eligible.length}<${consecutiveK})`,
+      reason: `insufficient_milestones(${ordered.length}<${consecutiveK})`,
     };
   }
 
-  const tail = eligible.slice(-consecutiveK);
+  const tail = ordered.slice(-consecutiveK);
+  if (tail.some((m) => m.games < minGames || !Number.isFinite(m.score))) {
+    return {
+      saturated: false,
+      consecutiveSaturated: 0,
+      evaluatedMilestones: tail.map((m) => m.milestone),
+      recentLcb95: tail.map((m) =>
+        m.games >= minGames && Number.isFinite(m.score)
+          ? (m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games))
+          : 1,
+      ),
+      reason: "incomplete_internal_streak",
+    };
+  }
+
   const lcbs = tail.map((m) =>
     m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games),
   );

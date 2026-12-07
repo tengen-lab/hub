@@ -64,6 +64,23 @@ describe("auto-budget pure logic", () => {
         { kind: "internal", anchor: "r50", opponent_milestone: 50, games: 16, score: 0.5 } as any,
       ])?.games,
     ).toBe(16);
+    // Internal match without explicit opponent_milestone (e.g., othello untrained_init) must be ignored.
+    expect(
+      summarizeInternalMilestone(16, [
+        { kind: "internal", anchor: "untrained_init", games: 16, score: 0.5 } as any,
+      ]),
+    ).toBeNull();
+    // External-only gap breaks consecutive saturation streak (r16 + r48 are not consecutive when r32 has 0 internal games).
+    expect(
+      checkLongitudinalSaturation(
+        [
+          { milestone: 16, games: 160, score: 0.5 },
+          { milestone: 32, games: 0, score: 0 },
+          { milestone: 48, games: 160, score: 0.5 },
+        ],
+        2,
+      ).saturated,
+    ).toBe(false);
   });
 
   it("gates horizontal promotion strictly on paired LCB95 > 0.50", () => {
@@ -376,5 +393,132 @@ describe("auto-budget D1 orchestration and EMA rescaling", () => {
       auto_budget_max_evals: null,
       auto_budget_probe_pairs: null,
     });
+  });
+
+  it("handles duplicate probe completion atomically, rejects forged paired_lcb95, cancels running probes on manual budget bounce, isolates rollback epochs, and blocks unsupported othello8", async () => {
+    const s = await setup({ milestone_interval: 16 });
+    const { ctx, admin, run } = s;
+    const db = ctx.env.DB;
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { auto_scale_budget: true },
+    });
+    const learner = await s.node("learner-r2", ["learner"], [], undefined, undefined, undefined, { client_version: 17 });
+    await learnRound(ctx, learner);
+    const up = await db.prepare(
+      "SELECT id, sha256, size_bytes FROM uploads WHERE run_id = ? AND status = 'committed' LIMIT 1",
+    ).bind(run.id).first<{ id: string; sha256: string; size_bytes: number }>();
+    const ev = await s.node("eval-r2", ["evaluator"], [], undefined, undefined, undefined, {
+      client_version: 17,
+      budget_probe: true,
+    });
+    const nowIso = new Date().toISOString();
+    await db.prepare("UPDATE training_runs SET current_round = 16 WHERE id = ?").bind(run.id).run();
+
+    // 1) Duplicate concurrent completion on the same lease: exactly one 200 (with promoted=1, audit, notice) and one 409.
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 0, 16, ?, ?, ?, 32, 49, 16, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, nowIso).run();
+    const l1 = await lease(ctx, ev, "evaluator");
+    expect(l1?.payload.kind).toBe("eval_budget_probe");
+
+    // First verify forged paired_lcb95 inconsistent with score - 1.64485 * paired_se is rejected with 400.
+    const forged = await complete(ctx, ev, l1!.lease_id, {
+      kind: "budget_probe_done",
+      games: 32,
+      pairs: 16,
+      wins: 20,
+      draws: 0,
+      losses: 12,
+      score: 0.625,
+      paired_se: 0.125,
+      paired_lcb95: 0.61,
+      wilson_lcb95: 0.478,
+      wall_sec: 4.0,
+    });
+    expect(forged.status).toBe(400);
+
+    const validReport = {
+      kind: "budget_probe_done",
+      games: 32,
+      pairs: 16,
+      wins: 26,
+      draws: 0,
+      losses: 6,
+      score: 26 / 32,
+      paired_se: 0.06,
+      paired_lcb95: 26 / 32 - 1.6448536269514722 * 0.06,
+      wilson_lcb95: wilsonOneSidedLcb95(26, 32),
+      wall_sec: 5.0,
+    };
+    const [rA, rB] = await Promise.all([
+      complete(ctx, ev, l1!.lease_id, validReport),
+      complete(ctx, ev, l1!.lease_id, validReport),
+    ]);
+    // /complete returns idempotent 200 for competing completions of the same lease;
+    // the atomic finishLease batch must record promoted=1, 1 audit entry, and 1 notice.
+    expect([rA.status, rB.status]).toEqual([200, 200]);
+    const runAfterDup = await db.prepare("SELECT config_overrides_json FROM training_runs WHERE id = ?")
+      .bind(run.id).first<{ config_overrides_json: string }>();
+    expect(JSON.parse(runAfterDup!.config_overrides_json).n_evals_full).toBe(49);
+    const probeRow = await db.prepare("SELECT promoted FROM budget_probes WHERE run_id = ? AND epoch = 0 AND milestone = 16")
+      .bind(run.id).first<{ promoted: number }>();
+    const auditCnt = await db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'system.budget.escalate' AND target_id = ?")
+      .bind(run.id).first<{ n: number }>();
+    const noticeCnt = await db.prepare("SELECT COUNT(*) AS n FROM run_notices WHERE run_id = ? AND kind = 'hyperparam'")
+      .bind(run.id).first<{ n: number }>();
+    expect(probeRow?.promoted).toBe(1);
+    expect(auditCnt?.n).toBe(1);
+    expect(noticeCnt?.n).toBe(1);
+
+    // 2) Manual budget bounce (49 -> 65 -> 49) cancels an in-flight running probe so it cannot re-promote.
+    await db.prepare("UPDATE training_runs SET current_round = 32 WHERE id = ?").bind(run.id).run();
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 0, 32, ?, ?, ?, 49, 65, 16, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, nowIso).run();
+    const l2 = await lease(ctx, ev, "evaluator");
+    expect(l2?.payload.kind).toBe("eval_budget_probe");
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { config_overrides: { n_evals_full: 65 } },
+    });
+    await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { config_overrides: { n_evals_full: 49 } },
+    });
+    const staleSubmit = await complete(ctx, ev, l2!.lease_id, validReport);
+    expect(staleSubmit.status).toBe(409);
+
+    // 3) Rollback epoch increment isolates unique key so re-training milestone 32 can enqueue a fresh probe.
+    await db.prepare("UPDATE training_runs SET epoch = 1 WHERE id = ?").bind(run.id).run();
+    await db.prepare(
+      `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+       VALUES (?, 1, 32, ?, ?, ?, 49, 65, 16, ?)`,
+    ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, nowIso).run();
+    const freshRow = await db.prepare("SELECT status FROM budget_probes WHERE run_id = ? AND epoch = 1 AND milestone = 32")
+      .bind(run.id).first<{ status: string }>();
+    expect(freshRow?.status).toBe("pending");
+
+    // 4) Unsupported game (othello8) rejects auto_scale_budget=true with 400.
+    const oth = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      method: "POST",
+      body: { title: "othello-test", game: "othello8", arm: "mini", seed: 17, milestone_interval: 16 },
+    });
+    expect(oth.status).toBe(201);
+    const othJson = (await oth.json()) as { run?: { id: string }; id?: string };
+    const othId = othJson.run?.id ?? othJson.id;
+    expect(othId).toBeTruthy();
+    const enableOth = await ctx.request(`/api/v1/admin/runs/${othId}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { auto_scale_budget: true },
+    });
+    expect(enableOth.status).toBe(400);
   });
 });

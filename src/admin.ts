@@ -5,7 +5,7 @@ import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
 import { validateGpuRates } from "./cost";
-import { DEFAULT_MIN_HORIZONTAL_PAIRS, maxProbePairs } from "./auto-budget";
+import { DEFAULT_MIN_HORIZONTAL_PAIRS, maxProbePairs, supportsBudgetProbe } from "./auto-budget";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
@@ -401,14 +401,21 @@ export async function handleAdminPatchRun(
         { status: 400 },
       );
     }
+  }
+  if (autoScaleBudget === true || typeof probePairs === "number") {
     const runGame = await env.DB.prepare("SELECT game FROM training_runs WHERE id = ?").bind(runId).first<{ game: string }>();
     if (!runGame) return Response.json({ error: "Run not found" }, { status: 404 });
-    const limit = maxProbePairs(runGame.game);
-    if (probePairs > limit) {
-      return Response.json(
-        { error: `auto_budget_probe_pairs must be <= ${limit} for ${runGame.game}` },
-        { status: 400 },
-      );
+    if (autoScaleBudget === true && !supportsBudgetProbe(runGame.game)) {
+      return Response.json({ error: `auto_scale_budget is not supported for ${runGame.game}` }, { status: 400 });
+    }
+    if (typeof probePairs === "number") {
+      const limit = maxProbePairs(runGame.game);
+      if (probePairs > limit) {
+        return Response.json(
+          { error: `auto_budget_probe_pairs must be <= ${limit} for ${runGame.game}` },
+          { status: 400 },
+        );
+      }
     }
   }
   const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
