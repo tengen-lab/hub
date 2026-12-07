@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, settleAudit, shardVerification, trustedShard, wantsRootOutputs } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -268,7 +268,7 @@ function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "ep
   ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit).all<ShardRow>();
 }
 
-function shardInput(sh: ShardRow, url: string, deferAudit = false) {
+function shardInput(sh: ShardRow, url: string, deferAudit = false, verification: "exempt" | "full" = "full") {
   return {
     shard_id: sh.id,
     url,
@@ -287,6 +287,7 @@ function shardInput(sh: ShardRow, url: string, deferAudit = false) {
     signature_json: sh.signature_json,
     ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
     ...(deferAudit ? { audit: "deferred" as const } : {}),
+    verification,
   };
 }
 
@@ -347,9 +348,11 @@ async function learnInputs(
   const shards: NonNullable<DispatchPayload["shards"]> = [];
   const offered: OfferedShard[] = [];
   for (const sh of rows) {
-    const exempt = isVerificationExempt(verificationMode, sh.producer_role);
+    // verification 在领任务这一刻定下，随租约冻结；audit 只管旁路抽检的安排，学习节点不再据它判断是否免检。
+    const verification = shardVerification(verificationMode, sh.producer_role);
+    const exempt = verification === "exempt";
     const sidecar = !exempt && deferrable(sh, auditors);
-    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient));
+    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), verification);
     shards.push(wire);
     offered.push({
       shard_id: wire.shard_id,
@@ -1554,6 +1557,7 @@ export async function leaseNextTask(
           run: toRunSummary(run),
           model_round: run.current_round,
           target_evals: playEvals,
+          ...(wantsRootOutputs(node.verification_mode, identity.profile.role, node.minimum) ? { root_outputs: true } : {}),
           model_download: {
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,

@@ -57,6 +57,23 @@ export function deferrable(s: AuditCandidate, auditors: Set<string> | null) {
   return auditors !== null && trustedShard(s) && [...auditors].some((id) => id !== s.node_id);
 }
 
+/** 对弈分片可带对弈机根前向输出（根策略、价值、和棋概率）的客户端版本。 */
+export const ROOT_OUTPUTS_MIN_CLIENT_VERSION = 17;
+
+/**
+ * 分片按生产者在领任务这一刻的站点校验范围分级：免检（exempt）的分片，学习节点可直接用分片里的根输出、只做后台抽查；
+ * 其余（full）照旧做完整的根前向。学习租约的 verification 字段和对弈租约的 root_outputs 都只按这里判断，两边不会分歧。
+ */
+export const shardVerification = (mode: VerificationMode, role: string | null | undefined): "exempt" | "full" =>
+  isVerificationExempt(mode, role) ? "exempt" : "full";
+
+/**
+ * 对弈租约是否要求写入根输出：生产者免检，且站点最低客户端版本已保证所有能读分片的节点都认识新成员。
+ * 不看当前学习或评测节点上报的版本：那会随交接和节点上下线变化，和已经写好的分片冲突。
+ */
+export const wantsRootOutputs = (mode: VerificationMode, role: string | null | undefined, minClientVersion: number) =>
+  minClientVersion >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && shardVerification(mode, role) === "exempt";
+
 /**
  * 等抽检、没有被别的抽检租约拿走、也不是这台机器（普通账号：这个账号）自己产出的分片。
  * 分片文件或所用权重（连同 delta 锚点）失效时，claim_artifact_deletion 和 rollback_training 在写入当刻清掉 audit_status，这里只认标记。

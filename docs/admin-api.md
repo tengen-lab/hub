@@ -42,7 +42,7 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 | 建训练线 | `POST /api/v1/admin/runs` | 见下 |
 | 暂停、恢复、归档、热改参数或评测间隔 | `PATCH /api/v1/admin/runs/:id` | `status` 可取 `active`、`paused`、`completed`、`archived`。`priority` 为整数，数值大的先派。`milestone_interval`、`samples_per_round`、`reuse` 为正整数，`target_rounds`、`max_model_lag_rounds` 为非负整数。`config_overrides` 为对象，按补丁合并到现有覆盖项（字段传 `null` 删除）。改动会保留当前训练线批次与会话不回退，并在改动覆盖项或样本预算时促使下一轮保存续训存档；修改会写入操作记录 |
 | 发公告 | `POST /api/v1/admin/runs/:id/notices` | `body` 必填，最多 2000 字；`kind`：`restart`、`preemption`、`opening_book`、`hyperparam`、`data`、`eval`、`note`（默认）；`round`、`occurred_at` 可选 |
-| 准入方式、校验范围、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`verification_mode`：`all`（全部校验，默认）、`external`（管理员节点免分片抽检与评测复核，仅校验外部节点）、`off`（全部关闭分片抽检与评测复核，仍保留棋规与根前向基本检查）；`gpu_rates`：按显卡型号（支持精确或子串匹配）映射每小时单价的对象，如 `{"NVIDIA A100-SXM4-40GB":8,"NVIDIA L4":2.5}`；`gpu_hour_rate`：未匹配卡型的兜底每小时单价，`null` 表示不兜底；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
+| 准入方式、校验范围、客户端版本、花费单价、抽查比例 | `PATCH /api/v1/admin/settings` | `registration_mode`：`approval`、`invite`、`open`；`verification_mode`：`all`（全部校验，默认）、`external`（管理员节点免分片抽检与评测复核，仅校验外部节点）、`off`（全部关闭分片抽检与评测复核，仍保留棋规基本检查）。免检分片的根前向可改用对弈机写入的根输出，见下文“免检分片”；`gpu_rates`：按显卡型号（支持精确或子串匹配）映射每小时单价的对象，如 `{"NVIDIA A100-SXM4-40GB":8,"NVIDIA L4":2.5}`；`gpu_hour_rate`：未匹配卡型的兜底每小时单价，`null` 表示不兜底；`cost_currency`：`CNY`、`USD`；`cost_basis`：单价依据，会公开；`min_client_version`：非负整数，默认 3，调到 17 及以上后对弈任务才会要求免检生产者写入根输出；`spot_check_prob`：0 到 1，正式评测通过后请另一台可用评测节点复测的概率。只改传了的字段 |
 | 裁定争议评测 | `POST /api/v1/admin/evaluations/:id/resolve` | 用 `disputes` 中的 id。`decision` 可选 `first` 采用初测、`second` 采用复测、`discard` 均作废并重新排队 |
 | 解除自动停用总闸 | `POST /api/v1/admin/verification/release` | 空对象。返回 `pending_review`，管理员逐项裁定，再用训练线接口恢复受影响的线 |
 | 批准评测重新排队 | `POST /api/v1/admin/evaluations/:id/retry` | 空对象。id 取自 `blocked_evaluations` |
@@ -56,6 +56,8 @@ curl -sS -H "authorization: Bearer $KEY" $HUB/api/v1/admin/state
 `self_check_failure` 显示最近一次设备自查或校验方对照失败的原因。每小时按训练线、轮次和规则比较最近 32 轮的胜和负。参与比较的两组中，每个有记录的结果类别合计期望盘数须达到 5；低于 0.001 除以参与比较节点数的 p 值，会让该训练线对此节点的分片执行四倍抽查。每次比较重新计算标记。
 
 普通账号按人处理。账号的 `verification_reason` 是停用原因，`verification_node` 是触发节点。账号和每台节点分别累积证据，任一达到 ln(2 × 10⁶) 即达到停用条件。管理员按节点处理，阈值为 ln(10⁶)。解除普通账号的校验限制时，账号及名下所有节点的证据一起清零。
+
+免检分片：学习任务（普通领取和预领）的每份分片带 `verification`。生产者在领任务这一刻的 `verification_mode` 下免检（`external` 下的管理员账号，或 `off` 下的所有人）记 `exempt`，其余记 `full`。字段缺省按 `full` 处理。`audit` 只表示旁路抽检的安排，学习节点不再据它判断是否免检。`exempt` 分片带有根输出成员时，v17 学习节点直接使用这些输出，只在后台做公式检查和少量根抽查；否则照旧做完整根前向。对弈任务按同一规则判断，只在生产者免检且 `min_client_version` ≥ 17 时带 `root_outputs: true`。这个标记要求写入根输出，缺省表示写旧格式。两类租约的结果都在领取时定下：已经发出的租约保持原结论；切换 `verification_mode` 后，新的学习租约（包括预领）立即按新模式标记。改严之前已按 `exempt` 吸收的分片不会补做抽检，这一点和改版前相同。v14 以下的学习节点领任务时不查生产者角色，`external` 下一律记 `full`。
 
 | 校验结果 | 数据处理 | 对提交者的处理 |
 |---|---|---|
