@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, readableSql, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -117,6 +117,10 @@ export async function registerNode(
   },
 ) {
   const now = new Date().toISOString();
+  // 声明了可读格式就按 readableShardFormats 规范化后入库，SQL 直接读 capabilities_json（nodeFormatsSql）时和这里同一结果；没声明的留空，两边都按旧格式。
+  if (body.capabilities && "shard_formats" in body.capabilities) {
+    body = { ...body, capabilities: { ...body.capabilities, shard_formats: readableShardFormats(body.capabilities) } };
+  }
   const minimum = (await env.DB.prepare("SELECT min_client_version FROM service_settings WHERE id = 1").first<number>("min_client_version"))!;
   const version = body.capabilities?.client_version;
   if ((Number.isSafeInteger(version) ? Number(version) : 0) < minimum) return { error: "client_outdated", min_client_version: minimum };
@@ -245,30 +249,34 @@ type ShardRow = {
   signature_json: string;
   config_overrides_json: string | null;
   credited: number;
+  shard_format: number;
   producer_role?: string | null;
 };
 const SHARD_COLUMNS = `s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
   s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
-  s.config_overrides_json, s.credited, CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level`;
+  s.config_overrides_json, s.credited, s.shard_format, CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level`;
 
 /**
- * 学习可用的待吸收分片：模型不太旧，也没有被这条线在途的学习租约占用。withProducer 时带上生产账号的角色，供判断能否延后抽检。
+ * 学习可用的待吸收分片：模型不太旧，没有被这条线在途的学习租约占用，格式在领取节点声明能读的格式里（readableShardFormats）。
+ * withProducer 时带上生产账号的角色，供判断是否免检、能否延后抽检。
  * 分片文件或所用权重失效时，触发器（claim_artifact_deletion、rollback_training）在写入当刻就把它隔离，这里只认 status。
  */
-function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "epoch">, minModelRound: number, nowIso: string, withProducer: boolean, limit = -1) {
+function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "epoch">, minModelRound: number, nowIso: string, withProducer: boolean,
+  formats: number[], limit = -1) {
   return db.prepare(
     `SELECT ${SHARD_COLUMNS}, CASE WHEN ?5 THEN (SELECT p.role FROM user_profiles p WHERE p.user_id = s.user_id) END AS producer_role
      FROM selfplay_shards s
      LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
      WHERE s.run_id = ?1 AND s.epoch = ?2 AND s.status = 'pending' AND s.model_round >= ?3
+       AND ${readableSql("?7")}
        AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
          WHERE l.run_id = ?1 AND l.role = 'learner' AND l.status = 'leased' AND l.expires_at > ?4)
      ORDER BY s.model_round ASC, s.created_at ASC, s.id
      LIMIT ?6`,
-  ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit).all<ShardRow>();
+  ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit, JSON.stringify(formats)).all<ShardRow>();
 }
 
-function shardInput(sh: ShardRow, url: string, deferAudit = false) {
+function shardInput(sh: ShardRow, url: string, deferAudit = false, exempt = false) {
   return {
     shard_id: sh.id,
     url,
@@ -284,9 +292,11 @@ function shardInput(sh: ShardRow, url: string, deferAudit = false) {
     evals_spent: sh.evals_spent,
     games_count: sh.games_count,
     rows_count: sh.rows_count,
+    shard_format: sh.shard_format,
     signature_json: sh.signature_json,
     ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
     ...(deferAudit ? { audit: "deferred" as const } : {}),
+    verification: exempt ? "exempt" as const : "full" as const,
   };
 }
 
@@ -340,16 +350,18 @@ async function learnInputs(
   fromRound: number,
   toRound: number,
   reference: (key: string) => string,
-  auditors: Set<string> | null = null,
+  auditable: Set<string> | null = null,
   verificationMode: VerificationMode = "all",
   canDeferClient = false,
 ) {
   const shards: NonNullable<DispatchPayload["shards"]> = [];
   const offered: OfferedShard[] = [];
   for (const sh of rows) {
+    // verification 在领任务这一刻定下，随租约冻结；audit 只管旁路抽检的安排，学习节点不再据它判断是否免检。
     const exempt = isVerificationExempt(verificationMode, sh.producer_role);
-    const sidecar = !exempt && deferrable(sh, auditors);
-    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient));
+    // auditable 只含 auditDeferral 从受信候选里筛出的分片。
+    const sidecar = !exempt && auditable?.has(sh.id) === true;
+    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), exempt);
     shards.push(wire);
     offered.push({
       shard_id: wire.shard_id,
@@ -579,6 +591,7 @@ export async function leaseNextTask(
   if(Array.isArray(adminRoles))body={...body,roles:body.roles.filter((r)=>adminRoles.includes(r))};
   const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
   const supportsHandover = clientVersion >= HANDOVER_MIN_CLIENT_VERSION;
+  const readerFormats = readableShardFormats(capabilities);
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + CONTACT_TTL_SEC * 1000).toISOString();
@@ -982,7 +995,7 @@ export async function leaseNextTask(
     let cached = auditRowsByRun.get(runId);
     if (!cached) {
       cached = (await env.DB.prepare(auditBatchSql(`${SHARD_COLUMNS}, s.created_at`))
-        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso)
+        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso, JSON.stringify(readerFormats))
         .all<AuditShardRow>()).results;
       auditRowsByRun.set(runId, cached);
     }
@@ -1389,7 +1402,7 @@ export async function leaseNextTask(
         }
 
         const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, nowIso,
-          clientVersion >= PIPELINE_MIN_CLIENT_VERSION);
+          clientVersion >= PIPELINE_MIN_CLIENT_VERSION, readerFormats);
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
         if (isBootstrap || pendingRows >= supply.needed_rows) {
@@ -1401,10 +1414,11 @@ export async function leaseNextTask(
           const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeTimerDue(env.DB, run);
           // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向；免抽检模式下直接跳过事后抽检。
           const canDeferClient = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
-          const auditors = node.verification_mode === "all" && selectedShards.some(trustedShard)
-            ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
+          const trusted = selectedShards.filter(trustedShard);
+          const auditable = node.verification_mode === "all" && trusted.length
+            ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION, trusted) : null;
           const { shards: shardInputs, offered: offeredShards, models, verifyModels } =
-            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditors, node.verification_mode, canDeferClient);
+            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditable, node.verification_mode, canDeferClient);
           const resumeReplayChunks = !hasLocal && run.latest_resume_key
             ? (
                 await env.DB.prepare(
@@ -1554,6 +1568,9 @@ export async function leaseNextTask(
           run: toRunSummary(run),
           model_round: run.current_round,
           target_evals: playEvals,
+          // shard_format：对弈机要写的分片格式，缺省为 3。上线开关：读取安全靠分片格式配对，这里只避免在能读格式 4 的学习节点上线前产出读不了的分片。
+          ...(node.minimum >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && isVerificationExempt(node.verification_mode, identity.profile.role)
+            ? { shard_format: ROOT_OUTPUTS_SHARD_FORMAT } : {}),
           model_download: {
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
@@ -1665,6 +1682,7 @@ export async function prefetchLearnInputs(
     `SELECT l.id, l.run_id, l.role, l.status, l.expires_at, l.model_round,
             n.status AS node_status, n.capabilities_json,
             (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum,
+            (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode,
             COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) AS kind,
             json_extract(l.payload_json, '$.epoch') AS lease_epoch
      FROM task_leases l
@@ -1682,6 +1700,7 @@ export async function prefetchLearnInputs(
       node_status: string;
       capabilities_json: string;
       minimum: number;
+      verification_mode: VerificationMode;
       kind: string | null;
       lease_epoch: number | null;
     }>();
@@ -1814,7 +1833,9 @@ export async function prefetchLearnInputs(
   }
 
   const minModelRound = Math.max(0, leaseRound - run.max_model_lag_rounds);
-  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), false, 32);
+  const withProducer = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
+  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), withProducer,
+    readableShardFormats(capabilities), 32);
   if (!pendingShards.length) {
     return { status: 200, body: { shards: [], verify_models: [] } };
   }
@@ -1823,7 +1844,12 @@ export async function prefetchLearnInputs(
   const { results: models } = await actorModels(env.DB, run.id, minModelRound, leaseRound, [...new Set(parsedRounds.flat())]);
   const url = (key: string) => issueBlobDownloadUrl(env, origin, key, now);
   const [shards, verifyModels] = await Promise.all([
-    Promise.all(pendingShards.map(async (sh) => ({ ...shardInput(sh, await url(sh.object_key)), node_id: sh.node_id ?? "unknown_actor" }))),
+    // verification 和学习租约同一规则，校验模式不变时两者一致；audit 只给免检分片标 deferred，不判断旁路抽检，所以可能和租约不同。
+    // 客户端据此在预取时对免检分片做后台检查，领到租约后核对一致才沿用。
+    Promise.all(pendingShards.map(async (sh) => {
+      const exempt = isVerificationExempt(lease.verification_mode, sh.producer_role);
+      return { ...shardInput(sh, await url(sh.object_key), exempt && withProducer, exempt), node_id: sh.node_id ?? "unknown_actor" };
+    })),
     Promise.all(models.map(async (m) => modelInput(m, await url(m.object_key), m.base_object_key ? await url(m.base_object_key) : null))),
   ]);
 
@@ -1919,15 +1945,16 @@ export async function leaseLookaheadLearn(
 
   // 下一轮开训时模型是 current_round + 1，太旧的分片先不选；不在这里隔离，那要等这一轮真的提交。
   const minModelRound = Math.max(0, run.current_round + 1 - run.max_model_lag_rounds);
-  const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true);
+  const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true, readableShardFormats(capabilities));
   if (rows.reduce((n, s) => n + s.rows_count, 0) < neededRows(run.samples_per_round, run.reuse, creditAfter)) {
     return none("waiting_for_shards");
   }
   const files = new Set<string>();
   const reference = (key: string) => (files.add(key), key);
-  const auditors = node.verification_mode === "all" && rows.some(trustedShard)
-    ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
-  const { shards, offered, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditors, node.verification_mode, true);
+  const trusted = rows.filter(trustedShard);
+  const auditable = node.verification_mode === "all" && trusted.length
+    ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION, trusted) : null;
+  const { shards, offered, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditable, node.verification_mode, true);
   const overrides = safeJsonParse(run.config_overrides_json);
   const payload = {
     kind: "learn_round" as const,
@@ -2114,6 +2141,11 @@ export async function completeLease(
     if (typeof rowsCount !== "number" || !Number.isSafeInteger(rowsCount) || rowsCount < 0) {
       return { status: 400, body: { error: "invalid_rows_count" } };
     }
+    // 分片格式（meta_json.schema_version）由对弈机上报，旧客户端不报即旧格式；学习和抽检只派给声明能读它的节点。
+    const shardFormat = rep.shard_format ?? LEGACY_SHARD_FORMAT;
+    if (typeof shardFormat !== "number" || !Number.isSafeInteger(shardFormat) || shardFormat <= 0) {
+      return { status: 400, body: { error: "invalid_shard_format" } };
+    }
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const isStale = rep.epoch !== payload.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = lease.id;
@@ -2126,8 +2158,9 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, target_evals, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json, config_overrides_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json, config_overrides_json,
+           shard_format
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -2145,6 +2178,7 @@ export async function completeLease(
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
         nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null, taskJson, leaseOverrides,
+        shardFormat,
       ),
       up.commit,
 
