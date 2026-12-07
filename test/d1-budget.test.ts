@@ -103,6 +103,8 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
 it("bounds cold public, admin and hourly reads against 300,000 historical business rows",async()=>{
   const {ctx,run,admin,actor}=await setup();
   const db=ctx.env.DB, m=meter(db), now=new Date().toISOString(),future=new Date(Date.now()+600000).toISOString();
+  // 历史任务在一天前结束：泳道按最近半小时取全部任务，窗口外的历史不该被读到
+  const dayAgo=new Date(Date.now()-86400000).toISOString(),dayAgoDone=new Date(Date.now()-86400000+90000).toISOString();
   const seq=(size:number)=>`WITH RECURSIVE q(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM q WHERE i<${size}) `;
   await db.prepare(seq(50)+`INSERT INTO worker_nodes(id,user_id,node_name,machine_fingerprint,roles_json,capabilities_json,last_seen_at,created_at)
     SELECT 'bn'||i,?1,'bn'||i,'big'||i,'["actor"]','{"client_version":3}',?2,?2 FROM q`).bind(admin.user.id,now).run();
@@ -110,13 +112,13 @@ it("bounds cold public, admin and hourly reads against 300,000 historical busine
     const prefix=`bulk_${group}_`;
     await db.batch([
       db.prepare(seq(5000)+`INSERT INTO task_leases(id,run_id,node_id,user_id,role,status,model_round,payload_json,leased_at,heartbeat_at,expires_at)
-        SELECT ?1||i,?2,'bn'||(1+i%50),?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`).bind(prefix,run.id,admin.user.id,now,future),
+        SELECT ?1||i,?2,'bn'||(1+i%50),?3,'actor','leased',1,'{"kind":"self_play_batch"}',?4,?4,?5 FROM q`).bind(prefix,run.id,admin.user.id,dayAgo,future),
       db.prepare(seq(5000)+`INSERT INTO uploads(id,lease_id,run_id,user_id,kind,round,sha256,size_bytes,status,created_at,grant_times,last_grant_at)
         SELECT ?2||'/shards/'||?1||i||'/h',?1||i,?2,?3,'shard',1,'h',128,'committed',?4,json_array(?5),?4 FROM q`).bind(prefix,run.id,admin.user.id,now,Date.now()),
       db.prepare(seq(5000)+`INSERT INTO selfplay_shards(id,run_id,node_id,user_id,target_evals,model_round,object_key,sha256,size_bytes,evals_spent,games_count,
         rows_count,status,created_at,settled_at,model_rounds,consumed_in_round)
         SELECT ?1||i,?2,'bn'||(1+i%50),?3,64,1,?1||i,'h',128,64,1,10,'consumed',?4,?4,'[1]',1 FROM q`).bind(prefix,run.id,admin.user.id,now),
-      db.prepare("UPDATE task_leases SET status='completed',completed_at=? WHERE status='leased' AND run_id=?").bind(now,run.id),
+      db.prepare("UPDATE task_leases SET status='completed',completed_at=? WHERE status='leased' AND run_id=?").bind(dayAgoDone,run.id),
     ]);
   }
   await db.prepare(seq(5000)+`INSERT INTO round_metrics(run_id,round,evals_added,total_evals,games_added,rows_added,flops_added,total_flops,

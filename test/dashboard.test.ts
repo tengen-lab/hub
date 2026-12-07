@@ -244,3 +244,27 @@ it("shows nodes holding active public ladder leases as online without mutating w
   const rawRow = await db.prepare("SELECT last_seen_at, current_role FROM worker_nodes WHERE id = 'n-ladder'").first<{ last_seen_at: string; current_role: string | null }>();
   expect(rawRow).toEqual({ last_seen_at: old, current_role: null });
 });
+
+it("returns every task that finished inside the swimlane window, however many, and none older", async () => {
+  const ctx = createTestEnv();
+  const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+  const db = ctx.env.DB;
+  const now = Date.now();
+  const iso = (ms: number) => new Date(ms).toISOString();
+  await db.batch([
+    db.prepare(`INSERT INTO training_runs (id, title, game, arm, status, created_at, updated_at) VALUES ('busy','Busy','xiangqi','XQ_b6c512','active',?1,?1)`).bind(iso(now)),
+    db.prepare(`WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM q WHERE i<5)
+      INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json, status, last_seen_at, created_at)
+      SELECT 'w'||i, ?1, 'w'||i, 'fp'||i, '["actor"]', '{}', 'online', ?2, ?2 FROM q`).bind(admin.user.id, iso(now)),
+    // 250 个窗口内结束的任务（超过原来的 200 个上限），外加 1 个窗口外的
+    db.prepare(`WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM q WHERE i<251)
+      INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, payload_json, leased_at, heartbeat_at, expires_at)
+      SELECT 't'||i, 'busy', 'w'||(1+i%5), ?1, 'actor', 'leased', 1, '{}', ?2, ?2, ?3 FROM q`).bind(admin.user.id, iso(now - 40 * 60_000), iso(now + 600_000)),
+    db.prepare(`UPDATE task_leases SET status='completed', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '+' || (CAST(substr(id, 2) AS INTEGER) * 5) || ' seconds')
+      WHERE run_id = 'busy' AND id <> 't251'`).bind(iso(now - 25 * 60_000)),
+    db.prepare(`UPDATE task_leases SET status='completed', completed_at = ?1 WHERE id = 't251'`).bind(iso(now - 35 * 60_000)),
+  ]);
+  const detail = await (await ctx.request("/api/v1/runs/busy")).json<any>();
+  expect(detail.recent_tasks).toHaveLength(250);
+  expect(detail.recent_tasks.some((t: any) => t.id === "t251")).toBe(false);
+});

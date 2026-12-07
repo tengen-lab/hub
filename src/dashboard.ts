@@ -328,12 +328,13 @@ export async function getRunDetail(env: Env, runId: string) {
     )
       .bind(runId)
       .all(),
-    // 泳道图：最近半小时结束的任务，最多 200 个，机器很多时只看得到更近的一段。棋谱编号就是租约编号，被隔离的棋谱算白做。
+    // 泳道图：最近半小时结束的全部任务，按时间窗取而不按个数取，每条泳道在窗口里的任务都齐全，忙碌率才算得对。
+    // 棋谱编号就是租约编号，被隔离的棋谱算白做。
     env.DB.prepare(
       `SELECT l.id, l.node_id, n.node_name, l.role, l.task_kind, l.model_round, l.milestone, l.leased_at, l.completed_at,
               (l.status <> 'completed' OR COALESCE(s.status,'') = 'quarantined') AS wasted
        FROM task_leases l JOIN worker_nodes n ON n.id = l.node_id LEFT JOIN selfplay_shards s ON s.id = l.id
-       WHERE l.run_id = ? AND l.status <> 'leased' AND l.completed_at > ? ORDER BY l.completed_at DESC LIMIT 200`,
+       WHERE l.run_id = ? AND l.status <> 'leased' AND l.completed_at > ? ORDER BY l.completed_at DESC`,
     )
       .bind(runId, new Date(Date.now() - RECENT_TASKS_MS).toISOString())
       .all(),

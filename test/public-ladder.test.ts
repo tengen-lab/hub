@@ -824,11 +824,15 @@ it("records each machine's ladder spans for the swimlane: one row per span, clos
   expect(closed.ended_at! >= closed.started_at).toBe(true);
   await ctx.request("/api/v1/ladder-runner/lease/release", { key: bobKey, body: { node_id: "l4" } });
 
-  // 两分钟内又领到：续上原来那段；交回最后一盘的结果（平常的收尾路径）也会结束
+  // 结束后马上又领到：记真实起止，另起一段，不续上；交回最后一盘的结果（平常的收尾路径）也会结束
   const again = await lease("l4");
-  expect(await spans("l4")).toEqual([{ started_at: started, ended_at: null }]);
+  const [, second] = await spans("l4");
+  expect(second).toMatchObject({ ended_at: null });
+  expect(second.started_at > closed.ended_at! || second.started_at === closed.ended_at).toBe(true);
   await finish(again);
-  expect((await spans("l4"))[0].ended_at).not.toBeNull();
+  expect((await spans("l4"))[1].ended_at).not.toBeNull();
+  await db.prepare("DELETE FROM ladder_activity WHERE node_id = 'l4' AND started_at <> ?1").bind(started).run();
+  await db.prepare("UPDATE ladder_activity SET ended_at = NULL WHERE node_id = 'l4'").run();
   await lease("l4");
   expect(await spans("l4")).toEqual([{ started_at: started, ended_at: null }]);
 
@@ -847,7 +851,12 @@ it("records each machine's ladder spans for the swimlane: one row per span, clos
   expect(await sweepExpiredLadderLeases(db)).toBe(held! + others!);
   expect(await spans("l4")).toEqual([{ started_at: started, ended_at: expired }]);
 
-  // 隔了两分钟以上再领：另起一段
+  // 实际结束早于窗口的那段不返回：库里仍记作进行中、但租约早已过期（清理还没跑）
+  await db.prepare("UPDATE ladder_activity SET started_at = ?1, ended_at = NULL WHERE node_id = 'l4'").bind(new Date(Date.now() - 50 * 60_000).toISOString()).run();
+  await db.prepare(`INSERT INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at)
+    VALUES ('stale', 'xiangqi', 'a@n10', 'c@n10', 7, 'l4', ?1, ?2, ?3)`).bind(admin.user.id, new Date(Date.now() - 50 * 60_000).toISOString(), new Date(Date.now() - 40 * 60_000).toISOString()).run();
+  expect((await (await ctx.request("/api/v1/runs/live/timing")).json<any>()).ladder).toEqual([]);
+  await sweepExpiredLadderLeases(db);
   await db.prepare("UPDATE ladder_activity SET ended_at = ?1 WHERE node_id = 'l4'").bind(new Date(Date.now() - 10 * 60_000).toISOString()).run();
   await lease("l4");
   expect(await spans("l4")).toHaveLength(2);
