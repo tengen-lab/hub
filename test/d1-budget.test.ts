@@ -492,3 +492,20 @@ it("bounds D1 reads/writes for actor prefetch, account peers, replay chunks, and
   expect(actorPrefetch.read).toBeLessThanOrEqual(15);
   expect(((await actorPrefetch.result.json()) as any).actor_model?.delta_base).toBeTruthy();
 });
+
+it("reads the swimlane ladder spans of 25 busy machines within the timing budget", async () => {
+  const {ctx, run, admin} = await setup();
+  const db = ctx.env.DB, m = meter(db), now = new Date().toISOString(), future = new Date(Date.now() + 600000).toISOString();
+  const seq = (size: number) => `WITH RECURSIVE q(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM q WHERE i<${size}) `;
+  await db.prepare(seq(25) + `INSERT INTO worker_nodes(id,user_id,node_name,machine_fingerprint,roles_json,capabilities_json,last_seen_at,created_at)
+    SELECT 'lad'||i,?1,'lad'||i,'lad'||i,'["evaluator"]','{"client_version":13}',?2,?2 FROM q`).bind(admin.user.id, now).run();
+  // 每台 4 盘在下；触发器给每台开一段
+  await db.prepare(seq(100) + `INSERT INTO ladder_leases(id,game,first,second,opening,node_id,user_id,leased_at,expires_at)
+    SELECT 'll'||i,'xiangqi','a','b',i,'lad'||(1+(i-1)/4),?1,?2,?3 FROM q`).bind(admin.user.id, now, future).run();
+  ctx.env.DB = m.db;
+  const stats = await m.measure("timing with 25 ladder machines", () => ctx.request(`/api/v1/runs/${run.id}/timing`));
+  const ladder = (await stats.result.json() as any).ladder;
+  expect(ladder).toHaveLength(25);
+  expect(ladder.every((s: any) => s.ended_at === null && s.games === 4)).toBe(true);
+  expect(stats.read).toBeLessThanOrEqual(2000);
+});

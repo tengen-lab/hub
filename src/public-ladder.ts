@@ -465,23 +465,24 @@ export async function pruneLadderActivity(db: D1Database, now = Date.now()): Pro
  * 否则还在下（null）。盘数只数节点主人自己未过期的租约。
  */
 export async function ladderSpans(db: D1Database, since: string, nowIso: string): Promise<LadderSpan[]> {
+  // 先按节点汇总一次主人自己的租约（未过期的盘数、最后到期），再和活动表连接；不在每行里反复跑相关子查询。
+  // 没有任何租约行、记录又没结束的一段（理论上不会有）按起点收尾，长度为零。
   const { results } = await db.prepare(
     `WITH held AS (
-       SELECT a.node_id, a.started_at, a.ended_at AS recorded,
-              (SELECT COUNT(*) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id AND l.expires_at > ?2) AS live,
-              (SELECT MAX(l.expires_at) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id) AS last_expiry
-       FROM ladder_activity a JOIN worker_nodes n ON n.id = a.node_id
-     ), spans AS (
-       SELECT node_id, started_at, live,
-              CASE WHEN recorded IS NOT NULL THEN recorded WHEN live > 0 THEN NULL ELSE last_expiry END AS ended_at
-       FROM held
+       SELECT l.node_id, SUM(l.expires_at > ?2) AS live, MAX(l.expires_at) AS last_expiry
+       FROM ladder_leases l JOIN worker_nodes n ON n.id = l.node_id AND n.user_id = l.user_id
+       GROUP BY l.node_id
      )
-     SELECT node_id, started_at, ended_at, CASE WHEN ended_at IS NULL THEN live ELSE 0 END AS games
-     FROM spans
+     SELECT node_id, started_at, ended_at, games FROM (
+       SELECT a.node_id, a.started_at,
+              CASE WHEN a.ended_at IS NOT NULL THEN a.ended_at WHEN h.live > 0 THEN NULL ELSE COALESCE(h.last_expiry, a.started_at) END AS ended_at,
+              CASE WHEN a.ended_at IS NULL AND h.live > 0 THEN h.live ELSE 0 END AS games
+       FROM ladder_activity a LEFT JOIN held h ON h.node_id = a.node_id
+     )
      WHERE ended_at IS NULL OR ended_at > ?1
      ORDER BY node_id, started_at`,
   ).bind(since, nowIso).all<LadderSpan>();
-  return results.map((s) => ({ ...s, games: Number(s.games ?? 0) }));
+  return results;
 }
 
 /** 续租仍有效且归属当前节点的公开天梯对局租约，防止长批次计算中途过期重发。 */

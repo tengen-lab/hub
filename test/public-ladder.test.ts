@@ -792,11 +792,14 @@ it("records each machine's ladder spans for the swimlane: one row per span, clos
   const finish = (ls: { first: string; second: string; opening: number }[]) =>
     post({ game: "xiangqi", conditions, players, ignore_conflicts: true, games: ls.map((l) => game(l.first, l.second, l.opening, 1)) });
 
-  // 领到两盘：开一段，leased_at 就是开始时间
+  // 领到两盘：开一段，起点是这一段真正开始的时刻，不早于租约的 leased_at
   const first = await lease("l4");
   expect(first).toHaveLength(2);
-  const started = await db.prepare("SELECT leased_at FROM ladder_leases WHERE node_id = 'l4' LIMIT 1").first<string>("leased_at");
-  expect(await spans("l4")).toEqual([{ started_at: started, ended_at: null }]);
+  const leasedAt = await db.prepare("SELECT leased_at FROM ladder_leases WHERE node_id = 'l4' LIMIT 1").first<string>("leased_at");
+  const [opened] = await spans("l4");
+  expect(opened.ended_at).toBeNull();
+  expect(opened.started_at >= leasedAt!).toBe(true);
+  const started = opened.started_at;
   // 再领一批，仍是同一段，不再写
   const more = await lease("l4");
   expect(more.length).toBeGreaterThan(0);
@@ -831,39 +834,79 @@ it("records each machine's ladder spans for the swimlane: one row per span, clos
   expect(second.started_at > closed.ended_at! || second.started_at === closed.ended_at).toBe(true);
   await finish(again);
   expect((await spans("l4"))[1].ended_at).not.toBeNull();
-  await db.prepare("DELETE FROM ladder_activity WHERE node_id = 'l4' AND started_at <> ?1").bind(started).run();
-  await db.prepare("UPDATE ladder_activity SET ended_at = NULL WHERE node_id = 'l4'").run();
+  // 第三次领单自然开出第三段，下面都用这一段
   await lease("l4");
-  expect(await spans("l4")).toEqual([{ started_at: started, ended_at: null }]);
+  const third = (await spans("l4"))[2];
+  expect(third.ended_at).toBeNull();
+  const current = third.started_at;
 
   // 资源页：进行中的一段带着手上的盘数。只有登记过的 l4 有记录；画在哪条泳道上由网页按这条线的任务决定
   const timing = await (await ctx.request("/api/v1/runs/live/timing")).json<any>();
-  expect(timing.ladder).toEqual([{ node_id: "l4", started_at: started, ended_at: null, games: expect.any(Number) }]);
-  expect(timing.ladder[0].games).toBeGreaterThan(0);
+  expect(timing.ladder).toHaveLength(3);
+  expect(timing.ladder.every((s: any) => s.node_id === "l4")).toBe(true);
+  expect(timing.ladder.at(-1)).toEqual({ node_id: "l4", started_at: current, ended_at: null, games: expect.any(Number) });
+  expect(timing.ladder.at(-1).games).toBeGreaterThan(0);
+  expect(timing.ladder.slice(0, 2).map((s: any) => s.games)).toEqual([0, 0]);
 
   // 租约过期但还没清理：读的时候按最后一份租约的到期时间收尾
-  const expired = new Date(Date.parse(started!) + 1).toISOString();
+  const expired = new Date(Date.parse(current) + 1).toISOString();
   await db.prepare("UPDATE ladder_leases SET expires_at = ?1 WHERE node_id = 'l4'").bind(expired).run();
-  expect((await (await ctx.request("/api/v1/runs/live/timing")).json<any>()).ladder).toEqual([{ node_id: "l4", started_at: started, ended_at: expired, games: 0 }]);
+  expect((await (await ctx.request("/api/v1/runs/live/timing")).json<any>()).ladder.at(-1)).toEqual({ node_id: "l4", started_at: current, ended_at: expired, games: 0 });
   // 清理过期租约：结束时间是到期时间，不是清理的时间；返回的是删掉的租约数
   const held = await db.prepare("SELECT COUNT(*) AS n FROM ladder_leases WHERE node_id = 'l4'").first<number>("n");
   const others = await db.prepare("SELECT COUNT(*) AS n FROM ladder_leases WHERE node_id <> 'l4' AND expires_at <= ?1").bind(new Date().toISOString()).first<number>("n");
   expect(await sweepExpiredLadderLeases(db)).toBe(held! + others!);
-  expect(await spans("l4")).toEqual([{ started_at: started, ended_at: expired }]);
+  expect((await spans("l4"))[2]).toEqual({ started_at: current, ended_at: expired });
 
   // 实际结束早于窗口的那段不返回：库里仍记作进行中、但租约早已过期（清理还没跑）
-  await db.prepare("UPDATE ladder_activity SET started_at = ?1, ended_at = NULL WHERE node_id = 'l4'").bind(new Date(Date.now() - 50 * 60_000).toISOString()).run();
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  await db.prepare("UPDATE ladder_activity SET ended_at = ?1 WHERE node_id = 'l4' AND started_at <> ?2").bind(ago(45), current).run();
+  await db.prepare("UPDATE ladder_activity SET started_at = ?1, ended_at = NULL WHERE node_id = 'l4' AND started_at = ?2").bind(ago(50), current).run();
   await db.prepare(`INSERT INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at)
-    VALUES ('stale', 'xiangqi', 'a@n10', 'c@n10', 7, 'l4', ?1, ?2, ?3)`).bind(admin.user.id, new Date(Date.now() - 50 * 60_000).toISOString(), new Date(Date.now() - 40 * 60_000).toISOString()).run();
+    VALUES ('stale', 'xiangqi', 'a@n10', 'c@n10', 7, 'l4', ?1, ?2, ?3)`).bind(admin.user.id, ago(50), ago(40)).run();
   expect((await (await ctx.request("/api/v1/runs/live/timing")).json<any>()).ladder).toEqual([]);
   await sweepExpiredLadderLeases(db);
-  await db.prepare("UPDATE ladder_activity SET ended_at = ?1 WHERE node_id = 'l4'").bind(new Date(Date.now() - 10 * 60_000).toISOString()).run();
   await lease("l4");
-  expect(await spans("l4")).toHaveLength(2);
+  expect(await spans("l4")).toHaveLength(4);
 
   // 定时清理只删结束超过一小时的段
-  expect(await pruneLadderActivity(db, Date.now() + 2 * 3600_000)).toBe(1);
+  expect(await pruneLadderActivity(db, Date.now() + 2 * 3600_000)).toBe(3);
   expect(await spans("l4")).toMatchObject([{ ended_at: null }]);
+});
+
+it("keeps a ladder session when a release lands between two lease groups of one request", async () => {
+  // 一次领单分几组写入，各组共用同一个 leased_at。第一组写完后另一请求把这台机器的租约全退了，
+  // 原请求接着写第二组：第二组要开一段新的，不能和刚结束的那段撞上而被领单语句的 OR IGNORE 吞掉。
+  const { ctx, admin, mint } = await setup();
+  const db = ctx.env.DB;
+  const nowIso = new Date().toISOString();
+  const key = await mint(admin.cookie);
+  await db.batch([
+    db.prepare(`INSERT INTO training_runs (id, title, game, arm, seed, status, current_round, created_at, updated_at)
+      VALUES ('live', 'Live', 'xiangqi', 'XQ_b6c512', 17, 'active', 16, ?1, ?1)`).bind(nowIso),
+    db.prepare(`INSERT INTO worker_nodes (id, user_id, node_name, machine_fingerprint, roles_json, capabilities_json, status, last_seen_at, created_at)
+      VALUES ('l4', ?1, 'colab-l4', 'fp_l4', '["actor","evaluator"]', '{"client_version":13}', 'online', ?2, ?2)`).bind(admin.user.id, nowIso),
+  ]);
+  const players = [player("a@n10", { engine: "a" }), player("b@n10", { engine: "b" }), player("c@n10", { engine: "c" })];
+  const firstGroup = (await (await ctx.request("/api/v1/ladder-runner/lease", {
+    key, body: { game: "xiangqi", node_id: "l4", count: 1, max_openings: 8, players, available_engines: ["a", "b", "c"], idle_fill: true },
+  })).json<any>()).leases;
+  expect(firstGroup).toHaveLength(2);
+  const leasedAt = await db.prepare("SELECT leased_at FROM ladder_leases WHERE node_id = 'l4' LIMIT 1").first<string>("leased_at");
+  expect(await (await ctx.request("/api/v1/ladder-runner/lease/release", { key, body: { node_id: "l4" } })).json()).toEqual({ ok: true, released: 2 });
+
+  // 原领单请求的第二组：同一个 leased_at，和领单接口同样的 INSERT OR IGNORE
+  const expires = new Date(Date.now() + 600_000).toISOString();
+  for (const [id, first, second] of [["ll_g2a", "a@n10", "c@n10"], ["ll_g2b", "c@n10", "a@n10"]]) {
+    await db.prepare(`INSERT OR IGNORE INTO ladder_leases (id, game, first, second, opening, node_id, user_id, leased_at, expires_at, idle_fill)
+      SELECT ?1, 'xiangqi', ?2, ?3, 0, 'l4', ?4, ?5, ?6, 1`).bind(id, first, second, admin.user.id, leasedAt, expires).run();
+  }
+  const sessions = (await db.prepare("SELECT started_at, ended_at FROM ladder_activity WHERE node_id = 'l4' ORDER BY started_at").all<{ started_at: string; ended_at: string | null }>()).results;
+  expect(sessions).toHaveLength(2);
+  expect(sessions[0].ended_at).not.toBeNull();
+  expect(sessions[1].ended_at).toBeNull();
+  const timing = await (await ctx.request("/api/v1/runs/live/timing")).json<any>();
+  expect(timing.ladder.at(-1)).toMatchObject({ node_id: "l4", ended_at: null, games: 2 });
 });
 
 it("does not penalize idle_fill ladder nodes in milestone evaluation yield planning", async () => {
