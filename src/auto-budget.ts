@@ -10,6 +10,16 @@ export const DEFAULT_CONSECUTIVE_SATURATED_K = 2;
 export const DEFAULT_MIN_LONGITUDINAL_GAMES = 16;
 export const DEFAULT_MIN_HORIZONTAL_PAIRS = 16;
 
+export const DEFAULT_MAX_EVALS = 257;
+
+/** Per-game opening library upper bound for `eval_budget_probe` pairs. */
+export function maxProbePairs(game: string): number {
+  if (game === "go9") return 50;
+  if (game === "xiangqi") return 124;
+  if (game === "gomoku15_multirule") return 150;
+  return 50;
+}
+
 /** Per-game default probe pair count capped to each game's real opening library size. */
 export function defaultProbePairs(game: string): number {
   if (game === "go9") return 50;

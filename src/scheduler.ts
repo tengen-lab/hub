@@ -13,11 +13,14 @@ import {
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import {
+  DEFAULT_CONSECUTIVE_SATURATED_K,
+  DEFAULT_MAX_EVALS,
   DEFAULT_MIN_LONGITUDINAL_GAMES,
   budgetRowsScaleFactor,
   checkLongitudinalSaturation,
   defaultProbePairs,
   effectiveEvalsFull,
+  maxProbePairs,
   nextBudgetOnGrid,
   shouldPromoteHorizontal,
   summarizeInternalMilestone,
@@ -2339,7 +2342,8 @@ export async function completeLease(
         // milestones in the current budget era fail to beat predecessors (LCB95 <= 50%).
         if (submission.attempt === 1 && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && submission.checkpoint_key && submission.checkpoint_sha256) {
           const currM = effectiveEvalsFull(run.config_overrides_json);
-          const nextM = nextBudgetOnGrid(currM);
+          const maxEvals = run.auto_budget_max_evals ?? DEFAULT_MAX_EVALS;
+          const nextM = nextBudgetOnGrid(currM, maxEvals);
           const eraStart = Number(run.budget_changed_round ?? 0);
           const curSample = milestone > eraStart ? summarizeInternalMilestone(milestone, result.matches) : null;
           if (nextM !== null && curSample !== null && curSample.games >= DEFAULT_MIN_LONGITUDINAL_GAMES) {
@@ -2353,10 +2357,14 @@ export async function completeLease(
               .map((r) => summarizeInternalMilestone(r.milestone, JSON.parse(r.matches_json) as EvalMatch[]))
               .filter((x): x is NonNullable<typeof x> => x !== null);
             samples.push(curSample);
-            const sat = checkLongitudinalSaturation(samples);
+            const consecutiveK = run.auto_budget_consecutive_k ?? DEFAULT_CONSECUTIVE_SATURATED_K;
+            const sat = checkLongitudinalSaturation(samples, consecutiveK);
             if (sat.saturated) {
               const cooldownFloor = milestone - Math.max(1, run.milestone_interval) * 2;
-              const probePairs = defaultProbePairs(run.game);
+              const probePairs = Math.min(
+                maxProbePairs(run.game),
+                run.auto_budget_probe_pairs ?? defaultProbePairs(run.game),
+              );
               stmts.push(db.prepare(
                 `INSERT OR IGNORE INTO budget_probes
                    (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
@@ -2418,11 +2426,13 @@ export async function completeLease(
     const score = expectedScore;
     const epochMatches = Number(payload.epoch) === run.epoch;
     const currM = effectiveEvalsFull(run.config_overrides_json);
+    const maxEvals = run.auto_budget_max_evals ?? DEFAULT_MAX_EVALS;
     const wantsPromote =
       epochMatches &&
       run.status === "active" &&
       Number(run.auto_scale_budget ?? 0) === 1 &&
       currM === fromEvals &&
+      toEvals <= maxEvals &&
       shouldPromoteHorizontal(pairs, pairedLcb95);
 
     // Execute the conditional promotion UPDATE first so `promoted`, audit log, and
@@ -2439,8 +2449,9 @@ export async function completeLease(
              config_patched_at = ?2,
              updated_at = ?2
          WHERE id = ?3 AND status = 'active' AND auto_scale_budget = 1 AND epoch = ?4
-           AND COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32) = ?5`,
-      ).bind(patchJson, nowIso, run.id, run.epoch, fromEvals).run();
+           AND COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32) = ?5
+           AND COALESCE(auto_budget_max_evals, 257) >= ?6`,
+      ).bind(patchJson, nowIso, run.id, run.epoch, fromEvals, toEvals).run();
       didPromote = (promoRes.meta?.changes ?? 0) > 0;
     }
 

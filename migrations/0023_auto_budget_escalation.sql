@@ -8,6 +8,15 @@ ALTER TABLE training_runs
 ALTER TABLE training_runs
   ADD COLUMN budget_changed_round INTEGER NOT NULL DEFAULT 0 CHECK (budget_changed_round >= 0);
 
+ALTER TABLE training_runs
+  ADD COLUMN auto_budget_consecutive_k INTEGER CHECK (auto_budget_consecutive_k IS NULL OR (auto_budget_consecutive_k >= 1 AND auto_budget_consecutive_k <= 10));
+
+ALTER TABLE training_runs
+  ADD COLUMN auto_budget_max_evals INTEGER CHECK (auto_budget_max_evals IS NULL OR (auto_budget_max_evals >= 17 AND auto_budget_max_evals <= 1025));
+
+ALTER TABLE training_runs
+  ADD COLUMN auto_budget_probe_pairs INTEGER CHECK (auto_budget_probe_pairs IS NULL OR (auto_budget_probe_pairs >= 16 AND auto_budget_probe_pairs <= 150));
+
 CREATE TABLE IF NOT EXISTS budget_probes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES training_runs(id),

@@ -322,5 +322,59 @@ describe("auto-budget D1 orchestration and EMA rescaling", () => {
       .first<{ status: string }>();
     expect(probeAfterRb?.status).toBe("failed");
     expect(leaseAfterRb?.status).toBe("cancelled");
+
+    // 5) Hot-patch per-run auto-budget tuning knobs via Admin API, validate game bounds, and reset with null.
+    const setParams = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: {
+        auto_budget_consecutive_k: 3,
+        auto_budget_max_evals: 129,
+        auto_budget_probe_pairs: 48,
+      },
+    });
+    expect(setParams.status).toBe(200);
+    const tuned = await db.prepare(
+      "SELECT auto_budget_consecutive_k, auto_budget_max_evals, auto_budget_probe_pairs FROM training_runs WHERE id = ?",
+    ).bind(run.id).first<{
+      auto_budget_consecutive_k: number | null;
+      auto_budget_max_evals: number | null;
+      auto_budget_probe_pairs: number | null;
+    }>();
+    expect(tuned).toEqual({
+      auto_budget_consecutive_k: 3,
+      auto_budget_max_evals: 129,
+      auto_budget_probe_pairs: 48,
+    });
+
+    const tooManyPairs = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { auto_budget_probe_pairs: 125 },
+    });
+    expect(tooManyPairs.status).toBe(400);
+
+    const resetParams = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: {
+        auto_budget_consecutive_k: null,
+        auto_budget_max_evals: null,
+        auto_budget_probe_pairs: null,
+      },
+    });
+    expect(resetParams.status).toBe(200);
+    const cleared = await db.prepare(
+      "SELECT auto_budget_consecutive_k, auto_budget_max_evals, auto_budget_probe_pairs FROM training_runs WHERE id = ?",
+    ).bind(run.id).first<{
+      auto_budget_consecutive_k: number | null;
+      auto_budget_max_evals: number | null;
+      auto_budget_probe_pairs: number | null;
+    }>();
+    expect(cleared).toEqual({
+      auto_budget_consecutive_k: null,
+      auto_budget_max_evals: null,
+      auto_budget_probe_pairs: null,
+    });
   });
 });
