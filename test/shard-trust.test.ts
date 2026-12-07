@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { VerificationMode } from "../src/types";
-import { putBlob, requestUpload, type TestNode } from "./helpers";
+import { putBlob, requestUpload, upload, type TestNode } from "./helpers";
 import { complete, lease, learnReport, learnRound, playShard, prepareRound, setup, type Ctx, type Lease } from "./training";
 
 const V14 = { client_version: 14 };
-const V17 = { client_version: 17 };
+const V17 = { client_version: 17, shard_formats: [3, 4] };
+const V16 = { client_version: 16 };
 
 async function approvedContributor(ctx: Ctx, adminCookie: string, email: string) {
   const u = await ctx.signupAndLogin(email);
@@ -193,5 +194,88 @@ describe("lookahead learn_round", () => {
     // 新预领租约的存档（客户端重连时拿回的内容）也按新模式记录。
     const reply = JSON.parse((await ctx.env.DB.prepare("SELECT payload_json FROM task_leases WHERE id = ?").bind(child.lease_id).first<string>("payload_json"))!).reply;
     expect(reply.shards.map((s: any) => s.verification)).toEqual(["full"]);
+  });
+});
+
+/** 对弈机交一份分片并上报格式；format 缺省时按租约的 root_outputs 选 4 或 3，null 表示不上报（旧客户端）。 */
+async function playFormat(ctx: Ctx, n: TestNode, format?: number | null) {
+  const l = (await lease(ctx, n, "actor"))!;
+  expect(l.payload.kind).toBe("self_play_batch");
+  await upload(ctx, n, l.lease_id, "shard", `shard_${l.lease_id}`);
+  const shard_format = format === undefined ? (l.payload.root_outputs ? 4 : 3) : format;
+  const res = await ctx.request(`/api/v1/tasks/${l.lease_id}/complete`, { key: n.key, body: { node_id: n.nodeId, report: {
+    kind: "self_play_done", epoch: l.payload.run.epoch, model_rounds: [l.payload.model_round], evals_spent: l.payload.target_evals,
+    rows_count: 1024, ...(shard_format === null ? {} : { shard_format }),
+  } } });
+  return { lease: l, status: res.status };
+}
+const shardRow = (ctx: Ctx, id: string) =>
+  ctx.env.DB.prepare("SELECT status, shard_format, verdict FROM selfplay_shards WHERE id = ?").bind(id).first<any>();
+const setMin = (ctx: Ctx, cookie: string, min_client_version: number) =>
+  ctx.request("/api/v1/admin/settings", { cookie, method: "PATCH", body: { min_client_version } });
+
+describe("shard format pairing", () => {
+  it("records the reported format, defaults to 3 and rejects invalid values", async () => {
+    const { ctx, learner, adminActor } = await trustSetup();
+    await learnRound(ctx, learner);
+    const legacy = await playFormat(ctx, adminActor, null);
+    expect(legacy.status).toBe(200);
+    expect((await shardRow(ctx, legacy.lease.lease_id)).shard_format).toBe(3);
+    const four = await playFormat(ctx, adminActor, 4);
+    expect((await shardRow(ctx, four.lease.lease_id)).shard_format).toBe(4);
+    for (const bad of [0, -1, 3.5, "4"]) expect((await playFormat(ctx, adminActor, bad as any)).status).toBe(400);
+  });
+
+  it("never gives a v16 learner a format-4 shard, before or after min_client_version changes", async () => {
+    const { ctx, admin, learner, adminActor } = await trustSetup(V16);
+    await setMode(ctx, admin.cookie, "external");
+    await learnRound(ctx, learner);
+
+    // 最低版本没动过：别的对弈机交来的格式 4 分片不派给只能读格式 3 的学习节点。
+    const early = (await playFormat(ctx, adminActor, 4)).lease.lease_id;
+    expect(await lease(ctx, learner, "learner")).toBeNull();
+
+    // 升到 17：免检对弈机被要求写根输出，v16 领不到任务。
+    expect((await setMin(ctx, admin.cookie, 17)).status).toBe(200);
+    const raised = await playFormat(ctx, adminActor);
+    expect(raised.lease.payload.root_outputs).toBe(true);
+    expect((await ctx.request("/api/v1/tasks/lease", { key: learner.key, body: { node_id: learner.nodeId, roles: ["learner"], games: [], driver: "pytorch", live_sessions: learner.sessions ?? [] } })).status).toBe(426);
+
+    // 调回 16：v16 能领任务，但只拿到格式 3 的分片；格式 4 的分片留着待吸收，不拒收、不记证据。
+    expect((await setMin(ctx, admin.cookie, 16)).status).toBe(200);
+    const plain = await playFormat(ctx, adminActor);
+    expect(plain.lease.payload.root_outputs).toBeUndefined();
+    const got = (await lease(ctx, learner, "learner"))!;
+    expect(got.payload.shards.map((s: any) => [s.shard_id, s.shard_format])).toEqual([[plain.lease.lease_id, 3]]);
+
+    // 这一轮训练期间预取也走同一条查询。
+    await playFormat(ctx, adminActor, 4);
+    const extra = (await playFormat(ctx, adminActor, 3)).lease.lease_id;
+    const res = await ctx.request(`/api/v1/tasks/${got.lease_id}/prefetch`, { key: learner.key, body: { node_id: learner.nodeId } });
+    expect(((await res.json()) as { shards: any[] }).shards.map((s) => s.shard_id)).toEqual([extra]);
+
+    for (const id of [early, raised.lease.lease_id]) expect(await shardRow(ctx, id)).toEqual({ status: "pending", shard_format: 4, verdict: null });
+    expect(await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM verification_stop_events").first("n")).toBe(0);
+  });
+
+  it("gives a format-4 shard to a learner that declares it", async () => {
+    const { ctx, learner, adminActor } = await trustSetup(V17);
+    await learnRound(ctx, learner);
+    const id = (await playFormat(ctx, adminActor, 4)).lease.lease_id;
+    const got = (await lease(ctx, learner, "learner"))!;
+    expect(got.payload.shards.map((s: any) => [s.shard_id, s.shard_format])).toEqual([[id, 4]]);
+  });
+
+  it("pairs verify_shards audits by format too", async () => {
+    const { ctx, learner, adminActor, reg } = await trustSetup();
+    const auditor16 = await reg("auditor16", ["evaluator"], { ...V16, python_available: true });
+    const auditor17 = await reg("auditor17", ["evaluator"], { ...V17, python_available: true });
+    await learnRound(ctx, learner);
+    const id = (await playFormat(ctx, adminActor, 4)).lease.lease_id;
+    await ctx.env.DB.prepare("UPDATE selfplay_shards SET status = 'consumed', consumed_in_round = 2, audit_status = 'pending' WHERE id = ?").bind(id).run();
+    expect(await lease(ctx, auditor16, "evaluator")).toBeNull();
+    const audit = (await lease(ctx, auditor17, "evaluator"))!;
+    expect(audit.payload.kind).toBe("verify_shards");
+    expect(audit.payload.shards.map((s: any) => [s.shard_id, s.shard_format])).toEqual([[id, 4]]);
   });
 });

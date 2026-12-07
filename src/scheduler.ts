@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, ROOT_OUTPUTS_MIN_CLIENT_VERSION, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, ROOT_OUTPUTS_MIN_CLIENT_VERSION, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -245,27 +245,31 @@ type ShardRow = {
   signature_json: string;
   config_overrides_json: string | null;
   credited: number;
+  shard_format: number;
   producer_role?: string | null;
 };
 const SHARD_COLUMNS = `s.id, s.node_id, s.model_round, s.model_rounds, s.producer_epoch, s.target_evals,
   s.object_key, s.sha256, s.size_bytes, s.evals_spent, s.games_count, s.rows_count, s.signature_json,
-  s.config_overrides_json, s.credited, CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level`;
+  s.config_overrides_json, s.credited, s.shard_format, CASE WHEN f.node_id IS NULL THEN 'normal' ELSE 'high' END AS check_level`;
 
 /**
- * 学习可用的待吸收分片：模型不太旧，也没有被这条线在途的学习租约占用。withProducer 时带上生产账号的角色，供判断能否延后抽检。
+ * 学习可用的待吸收分片：模型不太旧，没有被这条线在途的学习租约占用，格式在领取节点声明能读的格式里（readableShardFormats）。
+ * withProducer 时带上生产账号的角色，供判断是否免检、能否延后抽检。
  * 分片文件或所用权重失效时，触发器（claim_artifact_deletion、rollback_training）在写入当刻就把它隔离，这里只认 status。
  */
-function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "epoch">, minModelRound: number, nowIso: string, withProducer: boolean, limit = -1) {
+function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "epoch">, minModelRound: number, nowIso: string, withProducer: boolean,
+  formats: number[], limit = -1) {
   return db.prepare(
     `SELECT ${SHARD_COLUMNS}, CASE WHEN ?5 THEN (SELECT p.role FROM user_profiles p WHERE p.user_id = s.user_id) END AS producer_role
      FROM selfplay_shards s
      LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
      WHERE s.run_id = ?1 AND s.epoch = ?2 AND s.status = 'pending' AND s.model_round >= ?3
+       AND s.shard_format IN (SELECT value FROM json_each(?7))
        AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
          WHERE l.run_id = ?1 AND l.role = 'learner' AND l.status = 'leased' AND l.expires_at > ?4)
      ORDER BY s.model_round ASC, s.created_at ASC, s.id
      LIMIT ?6`,
-  ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit).all<ShardRow>();
+  ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit, JSON.stringify(formats)).all<ShardRow>();
 }
 
 function shardInput(sh: ShardRow, url: string, deferAudit = false, exempt = false) {
@@ -284,6 +288,7 @@ function shardInput(sh: ShardRow, url: string, deferAudit = false, exempt = fals
     evals_spent: sh.evals_spent,
     games_count: sh.games_count,
     rows_count: sh.rows_count,
+    shard_format: sh.shard_format,
     signature_json: sh.signature_json,
     ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
     ...(deferAudit ? { audit: "deferred" as const } : {}),
@@ -984,7 +989,7 @@ export async function leaseNextTask(
     let cached = auditRowsByRun.get(runId);
     if (!cached) {
       cached = (await env.DB.prepare(auditBatchSql(`${SHARD_COLUMNS}, s.created_at`))
-        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso)
+        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso, JSON.stringify(readableShardFormats(capabilities)))
         .all<AuditShardRow>()).results;
       auditRowsByRun.set(runId, cached);
     }
@@ -1391,7 +1396,7 @@ export async function leaseNextTask(
         }
 
         const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, nowIso,
-          clientVersion >= PIPELINE_MIN_CLIENT_VERSION);
+          clientVersion >= PIPELINE_MIN_CLIENT_VERSION, readableShardFormats(capabilities));
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
         if (isBootstrap || pendingRows >= supply.needed_rows) {
@@ -1556,6 +1561,7 @@ export async function leaseNextTask(
           run: toRunSummary(run),
           model_round: run.current_round,
           target_evals: playEvals,
+          // 上线开关：读取安全靠分片格式配对，这里只避免在能读格式 4 的学习节点上线前产出读不了的分片。
           ...(node.minimum >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && isVerificationExempt(node.verification_mode, identity.profile.role)
             ? { root_outputs: true } : {}),
           model_download: {
@@ -1821,7 +1827,8 @@ export async function prefetchLearnInputs(
 
   const minModelRound = Math.max(0, leaseRound - run.max_model_lag_rounds);
   const withProducer = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
-  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), withProducer, 32);
+  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), withProducer,
+    readableShardFormats(capabilities), 32);
   if (!pendingShards.length) {
     return { status: 200, body: { shards: [], verify_models: [] } };
   }
@@ -1930,7 +1937,7 @@ export async function leaseLookaheadLearn(
 
   // 下一轮开训时模型是 current_round + 1，太旧的分片先不选；不在这里隔离，那要等这一轮真的提交。
   const minModelRound = Math.max(0, run.current_round + 1 - run.max_model_lag_rounds);
-  const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true);
+  const { results: rows } = await pendingLearnShards(db, run, minModelRound, nowIso, true, readableShardFormats(capabilities));
   if (rows.reduce((n, s) => n + s.rows_count, 0) < neededRows(run.samples_per_round, run.reuse, creditAfter)) {
     return none("waiting_for_shards");
   }
@@ -2125,6 +2132,11 @@ export async function completeLease(
     if (typeof rowsCount !== "number" || !Number.isSafeInteger(rowsCount) || rowsCount < 0) {
       return { status: 400, body: { error: "invalid_rows_count" } };
     }
+    // 分片格式（meta_json.schema_version）由对弈机上报，旧客户端不报即旧格式；学习和抽检只派给声明能读它的节点。
+    const shardFormat = rep.shard_format ?? LEGACY_SHARD_FORMAT;
+    if (typeof shardFormat !== "number" || !Number.isSafeInteger(shardFormat) || shardFormat <= 0) {
+      return { status: 400, body: { error: "invalid_shard_format" } };
+    }
     const wallSec = Math.max(0, Number(rep.wall_sec ?? 0));
     const isStale = rep.epoch !== payload.epoch || rep.epoch !== run.epoch || modelRound < run.current_round - run.max_model_lag_rounds;
     const shardId = lease.id;
@@ -2137,8 +2149,9 @@ export async function completeLease(
         `INSERT INTO selfplay_shards (
            id, run_id, node_id, user_id, target_evals, model_round, object_key,
            sha256, size_bytes, evals_spent, games_count, rows_count, signature_json,
-           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json, config_overrides_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, quarantine_reason, created_at, model_rounds, epoch, producer_epoch, settled_at, verdict, reason_code, telemetry_json, config_overrides_json,
+           shard_format
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         shardId,
         run.id,
@@ -2156,6 +2169,7 @@ export async function completeLease(
         isStale ? "quarantined" : "pending",
         isStale ? "stale_on_arrival" : null,
         nowIso, JSON.stringify(rounds), Number(rep.epoch), payload.epoch, isStale ? nowIso : null, isStale ? "rejected" : null, isStale ? "stale" : null, taskJson, leaseOverrides,
+        shardFormat,
       ),
       up.commit,
 

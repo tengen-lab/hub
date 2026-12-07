@@ -57,11 +57,24 @@ export function deferrable(s: AuditCandidate, auditors: Set<string> | null) {
   return auditors !== null && trustedShard(s) && [...auditors].some((id) => id !== s.node_id);
 }
 
-/** 站点最低客户端版本达到这个值后，免检生产者的对弈租约才要求写入根输出。只是上线开关。 */
+/**
+ * 站点最低客户端版本达到这个值后，免检生产者的对弈租约才要求写入根输出（分片格式 4）。只是上线开关：
+ * 读取安全靠分片格式和节点声明的可读格式配对；开关只避免在能读格式 4 的学习节点上线前产出没人能读的分片。
+ */
 export const ROOT_OUTPUTS_MIN_CLIENT_VERSION = 17;
 
+/** 分片格式即分片 meta_json.schema_version。不上报格式的对弈机写的就是它，不声明可读格式的节点也只能读它。 */
+export const LEGACY_SHARD_FORMAT = 3;
+
+/** 节点注册时在 capabilities.shard_formats 声明能读的分片格式；没有声明或声明无效时只能读旧格式。 */
+export function readableShardFormats(capabilities: Record<string, unknown>): number[] {
+  const declared = capabilities.shard_formats;
+  const formats = Array.isArray(declared) ? declared.filter((f): f is number => Number.isSafeInteger(f) && f > 0) : [];
+  return formats.length ? [...new Set(formats)] : [LEGACY_SHARD_FORMAT];
+}
+
 /**
- * 等抽检、没有被别的抽检租约拿走、也不是这台机器（普通账号：这个账号）自己产出的分片。
+ * 等抽检、没有被别的抽检租约拿走、也不是这台机器（普通账号：这个账号）自己产出、且这台机器能读其格式（?6，JSON 数组）的分片。
  * 分片文件或所用权重（连同 delta 锚点）失效时，claim_artifact_deletion 和 rollback_training 在写入当刻清掉 audit_status，这里只认标记。
  */
 export function auditBatchSql(columns: string) {
@@ -69,6 +82,7 @@ export function auditBatchSql(columns: string) {
      LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
      WHERE s.run_id = ?1 AND s.audit_status = 'pending' AND s.status = 'consumed'
        AND s.node_id IS NOT ?2 AND (?3 OR s.user_id <> ?4)
+       AND s.shard_format IN (SELECT value FROM json_each(?6))
        AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
          WHERE l.run_id = ?1 AND l.task_kind = 'verify_shards' AND l.status = 'leased' AND l.expires_at > ?5)
      ORDER BY s.created_at, s.id LIMIT ${AUDIT_BATCH_SHARDS}`;
