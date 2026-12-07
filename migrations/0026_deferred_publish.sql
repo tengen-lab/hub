@@ -69,60 +69,11 @@ SELECT u.id,u.run_id,u.kind,u.round,u.created_at,u.status,u.deleting,u.size_byte
   END AS protection
 FROM uploads u JOIN training_runs r ON r.id=u.run_id;
 
--- 完成后可以为发布回执里的那条记录重领上传链接。
-DROP TRIGGER grant_active_upload;
-CREATE TRIGGER grant_active_upload BEFORE INSERT ON uploads
+-- 延后发布的 /complete 在同一次写入里固定发布回执所指的登记：那条记录此刻必须仍是 issued，
+-- 已被同一租约的新登记取代时整笔交单不生效（与提交上传记录时的 commit_current_upload 同一个错误）。
+CREATE TRIGGER pin_publish_receipt BEFORE UPDATE OF status ON task_leases
+WHEN NEW.status = 'completed' AND json_extract(NEW.payload_json, '$.publish.upload_id') IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM uploads WHERE id = json_extract(NEW.payload_json, '$.publish.upload_id') AND status = 'issued' AND deleting = 0)
 BEGIN
-  SELECT CASE WHEN EXISTS (SELECT 1 FROM storage_orphans WHERE object_key=NEW.id AND deleting=1)
-    THEN RAISE(ABORT, 'artifact_deleting') END;
-  SELECT CASE WHEN NOT EXISTS (
-    SELECT 1 FROM task_leases l WHERE l.id = NEW.lease_id AND (
-      (l.status = 'leased' AND l.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      OR (NEW.kind IN ('resume', 'replay_chunk') AND l.task_kind = 'learn_round' AND l.status = 'completed'
-        AND json_extract(l.payload_json, '$.upload_resume') = 1
-        AND EXISTS (
-          SELECT 1 FROM training_runs r
-          WHERE r.id = l.run_id AND r.epoch = json_extract(l.payload_json, '$.epoch')
-            AND (r.session_node IS NULL OR r.session_node = l.node_id)
-            AND r.status <> 'archived'
-            AND r.verification_pause_reason IS NULL
-            AND r.latest_resume_round < l.model_round
-            AND EXISTS (
-              SELECT 1 FROM uploads m
-              WHERE m.run_id = r.id AND m.kind = 'actor_model' AND m.round = l.model_round
-                AND m.status = 'committed' AND m.invalidated = 0 AND m.deleting = 0
-            )
-        )
-        AND EXISTS (
-          SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
-          WHERE n.id = l.node_id AND n.status <> 'quarantined'
-            AND p.approval_status = 'approved'
-            AND (p.role = 'admin' OR p.can_learn)
-            AND p.verification_reason IS NULL
-        ))
-      -- 延后发布的权重：只给发布回执里的那条记录重签链接，资格同延迟存档。
-      OR (NEW.kind = 'actor_model' AND l.task_kind = 'learn_round' AND l.status = 'completed'
-        AND json_extract(l.payload_json, '$.publish.upload_id') = NEW.id
-        AND EXISTS (
-          SELECT 1 FROM training_runs r
-          WHERE r.id = l.run_id AND r.epoch = json_extract(l.payload_json, '$.publish.epoch')
-            AND (r.session_node IS NULL OR r.session_node = l.node_id)
-            AND r.status <> 'archived'
-            AND r.verification_pause_reason IS NULL
-        )
-        AND EXISTS (
-          SELECT 1 FROM worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
-          WHERE n.id = l.node_id AND n.status <> 'quarantined'
-            AND p.approval_status = 'approved'
-            AND (p.role = 'admin' OR p.can_learn)
-            AND p.verification_reason IS NULL
-        ))
-    )
-  ) THEN RAISE(ABORT, 'lease_not_active') END;
-  SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM uploads WHERE id=NEW.id)
-      AND (SELECT COUNT(*) FROM uploads WHERE id>=substr(NEW.id,1,instr(NEW.id,NEW.lease_id)+length(NEW.lease_id)) AND
-           id<substr(NEW.id,1,instr(NEW.id,NEW.lease_id)+length(NEW.lease_id))||'~') >= (CASE WHEN NEW.kind='replay_chunk' THEN 32 ELSE 4 END)
-    THEN RAISE(ABORT, 'too_many_upload_versions') END;
-  SELECT CASE WHEN EXISTS (SELECT 1 FROM uploads WHERE id=NEW.id AND size_bytes <> NEW.size_bytes)
-    THEN RAISE(ABORT, 'conflicting_upload_size') END;
+  SELECT RAISE(ABORT, 'artifact_registration_changed');
 END;

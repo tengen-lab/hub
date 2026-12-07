@@ -38,7 +38,8 @@ it.each([2, 32])("bounds learning dispatch with a milestone every %i rounds", as
   await playShard(ctx, actor);
   const job = await m.measure("round 2 dispatch", () => lease(ctx, learner, "learner"));
   expect(job.result?.payload.upload_resume).toBe(milestone === 2);
-  expect(job.read).toBeLessThanOrEqual(milestone === 2 ? 41 : 42);
+  // 每轮供给多读一行已发布上传记录（docs/learner-pipeline.md）。
+  expect(job.read).toBeLessThanOrEqual(42);
   expect(job.written).toBe(4);
 });
 

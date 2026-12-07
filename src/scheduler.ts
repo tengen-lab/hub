@@ -2606,7 +2606,7 @@ export async function completeLease(
     // 延后发布：本轮先提交，权重在后台上传后由 /publish 发布。只在本会话还会继续训练时延后，
     // 会话就此结束的轮次（最后一轮、交接轮）照常同步交付。
     const deferred = rep.actor_model === "deferred";
-    if (deferred && (payload.release_session || (run.target_rounds > 0 && newRound >= run.target_rounds))) {
+    if (deferred && (run.status !== "active" || payload.release_session || (run.target_rounds > 0 && newRound >= run.target_rounds))) {
       return { status: 400, body: { error: "deferral_not_allowed" } };
     }
     // checkUploads checks every 'issued' upload for this lease: sync clients have both actor_model and resume,
@@ -3137,23 +3137,24 @@ export async function publishActorModel(
   if (!row.base_ok) return { status: 409, body: { error: "delta_base_unavailable" } };
   const timings = cleanPublishTimings(rawTimings);
   const nowIso = new Date().toISOString();
-  // 指针只在 epoch 未变、上一轮已发布时前移；上传记录的提交和计时写入都以指针已指向这条记录为条件，三者同进同退。
-  const published = `EXISTS (SELECT 1 FROM training_runs WHERE id = ?1 AND latest_actor_model_key = ?2)`;
-  const [moved] = await db.batch([
+  // 只有回执记录在本事务里由 issued 变为 committed（epoch 未变、上一轮已发布），指针才前移、计时才写入。
+  const [committed] = await db.batch([
+    db.prepare(
+      `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?3
+       WHERE id = ?2 AND status = 'issued' AND EXISTS (SELECT 1 FROM training_runs r WHERE r.id = ?1 AND r.epoch = ?4
+         AND COALESCE((SELECT round FROM uploads WHERE id = r.latest_actor_model_key), 0) = ?5)`,
+    ).bind(lease.run_id, receipt.upload_id, nowIso, receipt.epoch, lease.model_round - 1),
     db.prepare(
       `UPDATE training_runs SET latest_actor_model_key = ?2, latest_actor_model_sha256 = ?3, latest_actor_model_size = ?4,
          latest_actor_is_delta = ?5, updated_at = ?6
-       WHERE id = ?1 AND epoch = ?7 AND COALESCE((SELECT round FROM uploads WHERE id = latest_actor_model_key), 0) = ?8`,
-    ).bind(lease.run_id, receipt.upload_id, row.sha256, row.size_bytes, row.delta_base_key ? 1 : 0, nowIso, receipt.epoch, lease.model_round - 1),
+       WHERE id = ?1 AND changes() > 0`,
+    ).bind(lease.run_id, receipt.upload_id, row.sha256, row.size_bytes, row.delta_base_key ? 1 : 0, nowIso),
     db.prepare(
       `UPDATE round_metrics SET telemetry_json = json_set(telemetry_json, '$.published', json(?3))
-       WHERE run_id = ?1 AND round = ?4 AND ${published} AND EXISTS (SELECT 1 FROM uploads WHERE id = ?2 AND status = 'issued')`,
-    ).bind(lease.run_id, receipt.upload_id, JSON.stringify(timings ?? {}), lease.model_round),
-    db.prepare(
-      `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?3 WHERE id = ?2 AND status = 'issued' AND ${published}`,
-    ).bind(lease.run_id, receipt.upload_id, nowIso),
+       WHERE run_id = ?1 AND round = ?2 AND changes() > 0`,
+    ).bind(lease.run_id, lease.model_round, JSON.stringify(timings ?? {})),
   ]);
-  if (moved.meta.changes) return { status: 200, body: { ok: true } };
+  if (committed.meta.changes) return { status: 200, body: { ok: true } };
   // 并发：另一次发布刚成功（幂等），或训练线刚回退。
   const now = await db.prepare("SELECT r.epoch, u.status FROM training_runs r, uploads u WHERE r.id = ? AND u.id = ?")
     .bind(lease.run_id, receipt.upload_id).first<{ epoch: number; status: string }>();

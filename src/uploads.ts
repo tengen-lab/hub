@@ -82,17 +82,27 @@ export async function requestUpload(
   if (lease.task_kind === "verify_shards") return fail(403, "upload_not_allowed_for_task");
 
   const kind = body.kind as ArtifactKind;
-  // 延后发布的权重：完成后只能为发布回执里的那条记录重领链接（同一 sha256，沿用原大小和 delta 基底）。
-  const regrant = lease.status === "completed" && kind === "actor_model" && lease.publish_upload_id !== null;
-  if (regrant) {
-    const sha = String(body.sha256 ?? "").toLowerCase();
-    if (!lease.publish_upload_id!.endsWith(`/${sha}.${KINDS.actor_model.ext}`)) {
-      return fail(409, "publish_record_mismatch");
-    }
+  // 延后发布的权重：完成后只为仍在等待发布的回执记录重签链接，不改上传状态，沿用原大小和摘要。
+  if (lease.status === "completed" && kind === "actor_model" && lease.publish_upload_id !== null) {
     const run = await env.DB.prepare("SELECT epoch FROM training_runs WHERE id = ?").bind(lease.run_id).first<number>("epoch");
     if (run === null || run !== lease.publish_epoch) return fail(409, "stale_round");
     if (!await learnerFollowUpAllowed(env.DB, lease.run_id, run, nodeId)) return fail(409, "publish_not_allowed");
-  } else if (lease.status !== "leased") {
+    const now = new Date().toISOString();
+    let record: { object_key: string; size_bytes: number; sha256: string } | null;
+    try {
+      record = await env.DB.prepare(
+        `UPDATE uploads SET last_grant_at = ?1, grant_times = json_insert(grant_times, '$[#]', ?2)
+         WHERE id = ?3 AND EXISTS (SELECT 1 FROM pending_publish p WHERE p.upload_id = uploads.id)
+         RETURNING object_key, size_bytes, sha256`,
+      ).bind(now, Date.parse(now), lease.publish_upload_id).first();
+    } catch (err) {
+      if (String(err).includes("daily_upload_quota_exceeded")) return fail(429, "daily_upload_quota_exceeded");
+      throw err;
+    }
+    if (!record) return fail(409, "already_published");
+    return Response.json(await issueBlobUpload(env, origin, { key: record.object_key, size: record.size_bytes, sha256: record.sha256 }), { status: 201 });
+  }
+  if (lease.status !== "leased") {
     const delayedResume =
       (kind === "resume" || kind === "replay_chunk") &&
       lease.task_kind === "learn_round" &&
@@ -137,7 +147,7 @@ export async function requestUpload(
   if (!/^[0-9a-f]{64}$/.test(sha256)) return fail(400, "invalid_sha256");
 
   let deltaBaseKey: string | null = null;
-  if (!regrant && body.delta_base_sha256 !== undefined && body.delta_base_sha256 !== null && body.delta_base_sha256 !== "") {
+  if (body.delta_base_sha256 !== undefined && body.delta_base_sha256 !== null && body.delta_base_sha256 !== "") {
     if (
       kind !== "actor_model" ||
       lease.task_kind !== "learn_round" ||
@@ -383,7 +393,7 @@ export async function pruneTrainingHistory(db: D1Database, now: number) {
   const statements = [
     // 发布回执所在的租约在发布或回退前保留（pending_publish，docs/learner-pipeline.md）。
     db.prepare(`DELETE FROM task_leases WHERE id IN (SELECT id FROM task_leases
-      WHERE status<>'leased' AND completed_at<=? AND id NOT IN (SELECT lease_id FROM pending_publish) LIMIT 500)`).bind(dayAgo),
+      WHERE status<>'leased' AND completed_at<=? AND NOT EXISTS (SELECT 1 FROM pending_publish p WHERE p.lease_id = task_leases.id) LIMIT 500)`).bind(dayAgo),
     db.prepare(`DELETE FROM selfplay_shards WHERE id IN (
       SELECT s.id FROM training_runs r CROSS JOIN selfplay_shards s INDEXED BY recent_run_shards
       WHERE s.run_id=r.id AND s.created_at<=?1 AND s.status<>'pending' AND s.settled_at<=?1

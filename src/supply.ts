@@ -119,13 +119,14 @@ export async function runSupply(
     needed_rows: needed,
     pending_rows: available,
     in_flight_rows: arrivals.reduce((n, a) => n + a.rows, 0),
-    limit_rows: supplyLimit(
+    // 剩余轮差为负时上限按 0 显示；派单条件 pending + in_flight < limit_rows 同样不成立，fitsLag 仍用原始剩余轮差。
+    limit_rows: Math.max(0, supplyLimit(
       run.samples_per_round,
       run.reuse,
       remainingLag,
       run.rows_per_round,
       learning.results.length > 0,
-    ),
+    )),
   };
   const eta = nextBatchEta(needed - available, arrivals, sustainedRowsPerSec);
   const learnSec = run.round_seconds ?? 60;

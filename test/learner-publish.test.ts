@@ -96,39 +96,82 @@ describe("deferred publish", () => {
     expect(await (await completeDeferred(ctx, learner, r3)).json()).toMatchObject({ ok: true });
   });
 
-  it("re-grants only the receipted record, publishes idempotently and writes the background timing once", async () => {
+  it("re-signs only the pending receipted record, publishes idempotently and writes the background timing once", async () => {
     const { ctx, run, learner, actor } = await publishSetup();
     await playShard(ctx, actor);
     const r2 = (await lease(ctx, learner, "learner"))!;
     await commitDeferred(ctx, learner, r2);
-    // 链接过期后重领：只认回执里那条记录（同一 sha256）。
-    const again = await declare(ctx, learner, r2);
+    const id = JSON.parse((await row(ctx, "task_leases", r2.lease_id)).payload_json).publish.upload_id;
+    // 链接过期后重签：只签回执里那条记录，不改它的状态。
+    const again = await declare(ctx, learner, r2, null, "whatever the body says");
     expect(again.status).toBe(201);
-    expect(await (await declare(ctx, learner, r2, null, "something else")).json()).toEqual({ error: "publish_record_mismatch" });
+    const regrant = await again.json() as { url: string; headers: Record<string, string> };
+    expect(decodeURIComponent(regrant.url)).toContain(id);
+    expect(await row(ctx, "uploads", id)).toMatchObject({ status: "issued" });
+    expect(JSON.parse((await row(ctx, "uploads", id)).grant_times)).toHaveLength(2);
     expect(await publish(ctx, learner, r2)).toEqual({ status: 400, body: { error: "missing_artifact", kind: "actor_model" } });
-    expect((await putBlob(ctx, await again.json(), content(r2))).status).toBe(200);
+    expect((await putBlob(ctx, regrant, content(r2))).status).toBe(200);
     expect((await publish(ctx, learner, r2, { upload: 8, upload_regrant: 0.5, background: 8.5 })).body).toEqual({ ok: true });
     expect((await publish(ctx, learner, r2, { upload: 99, background: 99 })).body).toEqual({ ok: true });
     const telemetry = (await ctx.env.DB.prepare("SELECT telemetry_json FROM round_metrics WHERE run_id = ? AND round = 2").bind(run.id).first<string>("telemetry_json"))!;
     expect(JSON.parse(telemetry).published).toEqual({ upload: 8, upload_regrant: 0.5, background: 8.5 });
-    // 完成后的租约不能再领别的 sha。
-    expect((await declare(ctx, learner, r2, null, "other")).status).toBe(409);
+    // 发布后迟到的重签不碰已发布的记录。
+    expect(await (await declare(ctx, learner, r2)).json()).toEqual({ error: "already_published" });
+    expect(await row(ctx, "uploads", id)).toMatchObject({ status: "committed" });
+    expect(await row(ctx, "training_runs", run.id)).toMatchObject({ latest_actor_model_key: id });
+    expect((await lease(ctx, actor, "actor"))!.payload.model_round).toBe(2);
   });
 
-  it("counts packing and the first registration as foreground transfer and only the published upload as background", async () => {
+  it("pins the receipted registration in the completion write and publishes only when that record is committed", async () => {
+    const { ctx, run, learner, actor } = await publishSetup();
+    const r1Key = (await row(ctx, "training_runs", run.id)).latest_actor_model_key;
+    await playShard(ctx, actor);
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    trained(learner, r2);
+    const a = await declare(ctx, learner, r2);
+    expect(a.status).toBe(201);
+    const aId = (await ctx.env.DB.prepare("SELECT id FROM uploads WHERE lease_id = ? AND kind = 'actor_model' AND status = 'issued'").bind(r2.lease_id).first<string>("id"))!;
+    // 交单读到 A 之后、写入之前，A 被同一租约的新登记取代：整笔交单不生效。
+    const pinned = ctx.env.DB.prepare("UPDATE task_leases SET status = 'completed', payload_json = ?, completed_at = ? WHERE id = ?")
+      .bind(JSON.stringify({ publish: { epoch: 0, upload_id: aId } }), new Date().toISOString(), r2.lease_id);
+    await ctx.env.DB.prepare("UPDATE uploads SET status = 'superseded' WHERE id = ?").bind(aId).run();
+    await expect(ctx.env.DB.batch([pinned])).rejects.toThrow(/artifact_registration_changed/);
+    expect(await row(ctx, "task_leases", r2.lease_id)).toMatchObject({ status: "leased" });
+    // 回执记录如果不再是 issued，发布不会成功，指针不动。
+    await ctx.env.DB.prepare("UPDATE uploads SET status = 'issued' WHERE id = ?").bind(aId).run();
+    expect(await (await completeDeferred(ctx, learner, r2)).json()).toMatchObject({ ok: true });
+    expect((await putBlob(ctx, await a.json(), content(r2))).status).toBe(200);
+    await ctx.env.DB.prepare("UPDATE uploads SET status = 'superseded' WHERE id = ?").bind(aId).run();
+    expect((await publish(ctx, learner, r2)).status).toBe(409);
+    expect(await row(ctx, "training_runs", run.id)).toMatchObject({ latest_actor_model_key: r1Key });
+  });
+
+  it("defers only while the run is active", async () => {
+    const { ctx, run, admin, learner, actor } = await publishSetup();
+    await playShard(ctx, actor);
+    const r2 = (await lease(ctx, learner, "learner"))!;
+    trained(learner, r2);
+    expect((await declare(ctx, learner, r2)).status).toBe(201);
+    expect((await ctx.request(`/api/v1/admin/runs/${run.id}`, { method: "PATCH", cookie: admin.cookie, body: { status: "completed" } })).status).toBe(200);
+    expect(await (await completeDeferred(ctx, learner, r2)).json()).toEqual({ error: "deferral_not_allowed" });
+  });
+
+  it("splits a deferred round into foreground transfer, the wait for the previous publish and the background upload", async () => {
     const { ctx, run, learner, actor } = await publishSetup();
     await playShard(ctx, actor);
     const r2 = (await lease(ctx, learner, "learner"))!;
     trained(learner, r2);
     const grant = await declare(ctx, learner, r2);
-    expect(await (await completeDeferred(ctx, learner, r2, { total: 30, train: 20, compress: 5, upload_grant: 1 })).json()).toMatchObject({ ok: true });
+    // 前台 29 秒 = 训练 20 + 打包和首次登记 6 + 等上一轮发布 3；后台上传 8 秒。
+    expect(await (await completeDeferred(ctx, learner, r2,
+      { total: 29, foreground: 29, train: 20, compress: 5, upload_grant: 1, wait_predecessor: 3 })).json()).toMatchObject({ ok: true });
     const phases = async () => overviewTelemetry((await ctx.env.DB.prepare("SELECT telemetry_json FROM round_metrics WHERE run_id = ? AND round = 2")
       .bind(run.id).first<string>("telemetry_json"))!)!.phases;
-    expect(await phases()).toMatchObject({ train: 20, transfer: 6, other: 4 });
+    expect(await phases()).toMatchObject({ train: 20, transfer: 6, wait_predecessor: 3, other: 0 });
     expect(await phases()).not.toHaveProperty("background_transfer");
     expect((await putBlob(ctx, await grant.json(), content(r2))).status).toBe(200);
     expect((await publish(ctx, learner, r2, { upload: 8, background: 8 })).body).toEqual({ ok: true });
-    expect(await phases()).toMatchObject({ train: 20, transfer: 6, other: 4, background_transfer: 8 });
+    expect(await phases()).toMatchObject({ train: 20, transfer: 6, wait_predecessor: 3, other: 0, background_transfer: 8 });
   });
 
   it("rolls back when the learner gives up on the upload; the old receipt is then stale", async () => {
