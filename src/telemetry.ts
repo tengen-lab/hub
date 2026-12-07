@@ -10,7 +10,17 @@ const seconds = [
   "compress",
   "upload_grant",
   "upload",
+  // 学习轮里原本没计时、只能落进“其他”的环节（带 engine 这次改动的客户端才上报，旧客户端没有这些字段）。
+  "p2p",
+  "wait_predecessor",
+  "setup",
+  "metrics",
+  "diag",
+  "cleanup",
 ] as const;
+/** “其他”里能叫出名字的部分。剩下没计时的记作 unlisted。 */
+const otherParts = ["diag", "metrics", "setup", "cleanup", "publish", "load_model"] as const;
+const learnerSteps = ["setup", "metrics", "diag", "cleanup"] as const;
 const values = [
   ...seconds,
   "wait_before",
@@ -298,7 +308,7 @@ export function overviewTelemetry(raw: string | null) {
   const { learner, actors, before_learning, background_delivery }: RoundTelemetry = JSON.parse(raw);
   const t = learner.timings;
   const verify = t && [t.self_check, ...verification.map((k) => t.verify?.[k])];
-  const inTransfer = t && [t.download, t.decompress];
+  const inTransfer = t && [t.download, t.decompress, t.p2p];
   const outTransfer = t && [t.compress, t.upload_grant, t.upload];
   const sum = (xs: (number | undefined)[] | null) =>
     !xs?.some((v) => v !== undefined)
@@ -309,6 +319,14 @@ export function overviewTelemetry(raw: string | null) {
     xOut = sum(outTransfer),
     x = xIn === null && xOut === null ? null : (xIn ?? 0) + (xOut ?? 0);
   const bg = background_delivery && xOut ? xOut : 0;
+  // 后台交付只占一个槽位：上一轮还没交完时，这一轮训练完要在这里等它。这段是这一轮真花掉的时间，单独画出来。
+  const waitPredecessor = t?.wait_predecessor ?? 0;
+  const other = t?.total === undefined ? 0 : Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0) - waitPredecessor);
+  // 新客户端把“其他”拆开报；旧客户端没有这些字段，返回的结构和以前完全一样。
+  const split =
+    t && learnerSteps.some((k) => t[k] !== undefined)
+      ? Object.fromEntries(otherParts.flatMap((k) => (t[k] !== undefined ? [[k, t[k]]] : [])))
+      : null;
   const phases =
     t?.total === undefined
       ? null
@@ -317,8 +335,17 @@ export function overviewTelemetry(raw: string | null) {
           verify: v,
           train: t.train ?? null,
           transfer: x === null ? null : bg > 0 ? (xIn ?? 0) : x,
-          other: Math.max(0, t.total - (v ?? 0) - (x ?? 0) - (t.train ?? 0)),
+          other,
           ...(bg > 0 ? { background_transfer: bg } : {}),
+          ...(waitPredecessor > 0 ? { wait_predecessor: waitPredecessor } : {}),
+          ...(split
+            ? {
+                other_parts: {
+                  ...split,
+                  unlisted: Math.max(0, other - Object.values(split).reduce((a, b) => a + b, 0)),
+                } as Partial<Record<(typeof otherParts)[number] | "unlisted", number>>,
+              }
+            : {}),
         };
   return {
     phases,

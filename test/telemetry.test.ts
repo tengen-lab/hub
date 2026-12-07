@@ -435,3 +435,48 @@ it("exports a bounded page and a continuation in both formats", async () => {
     ),
   ).toEqual([101, 102, 103, 104, 105]);
 });
+
+// 第 4040 轮学习机（客户端 v16）实际上报的用时，没有新拆出的字段。
+const V16_LEARNER = {"download":0,"decompress":0.131403459,"load_model":0.042154074006248266,"train":39.901580844976706,"publish":0.11278929701074958,"compress":0.504285428,"upload_grant":0.736400696,"upload":2.370060724,"wait_before":0,"total":60.669988766,"avg_game_length":108.9054054054054,"avg_batch_size":512,"gpu_util_pct":95.15094339622641,"gpu_power_w":210.49301886792452,"lr":0.0001719384904513348,"loss_total":2.1621024794876575,"loss_policy":0.8799307318404317,"loss_value":0.7244856976903975,"grad_norm":0.645106044217619,"weight_norm":488.33639497024706,"max_deviation_ratio":0.07858101300506805,"game_length_p10":54,"game_length_p50":100,"game_length_p90":171.4000000000001,"fresh_loss_policy":1.0686675310134888,"fresh_loss_value":0.7196123600006104,"fresh_policy_top1":0.765625,"fresh_value_accuracy":0.65234375,"policy_top1":0.83984375,"evals":556257,"rows":16414,"games":664,"download_bytes":0,"download_raw_bytes":55181336,"upload_bytes":18227832,"upload_raw_bytes":37350486,"gpu_peak_bytes":12427081728,"rss_peak_bytes":11229110272,"steps":128,"replay_window":2884143,"buffer_rows":3652831,"shards_accepted":2,"shards_rejected":0,"spotcheck_moves":0,"first_wins":265,"draws":166,"first_losses":233,"fresh_positions":512,"gpu_model":"NVIDIA GeForce RTX 4070 Ti SUPER","actor_backend":"pytorch","verify":{"replay":0.7072016031306703,"forward":2.237412911839783,"recompute":0,"research":0},"deliver_retries":{"count":0,"seconds":0}};
+const round = (timings: unknown, background_delivery = false) =>
+  overviewTelemetry(JSON.stringify({ learner: { node_id: "l", versions: {}, wait_reason: null, timings: cleanTimings(timings) }, actors: [], before_learning: 0, background_delivery }))!.phases!;
+
+it("renders a v16 learner round exactly as before the learner steps were timed", () => {
+  const t = V16_LEARNER;
+  // 和改动前的算法逐位一致：同样的求和顺序。
+  const sum = (xs: number[]) => xs.reduce((n, v) => n + v, 0);
+  const verify = sum([t.verify.replay, t.verify.forward, t.verify.recompute, t.verify.research]);
+  const incoming = sum([t.download, t.decompress]);
+  const outgoing = sum([t.compress, t.upload_grant, t.upload]);
+  const transfer = incoming + outgoing;
+  for (const bg of [false, true]) {
+    const phases = round(t, bg);
+    expect(phases).toEqual({
+      wait: 0, verify, train: t.train, transfer: bg ? incoming : transfer,
+      other: t.total - verify - transfer - t.train,
+      ...(bg ? { background_transfer: outgoing } : {}),
+    });
+  }
+  const fields = timingFields(cleanTimings(t));
+  expect(fields.other_raw).toBeCloseTo(t.total - verify - transfer - t.train - t.publish - t.load_model, 9);
+  for (const k of ["p2p", "wait_predecessor", "setup", "metrics", "diag", "cleanup"]) expect(fields).toHaveProperty(k, null);
+});
+
+it("splits a learner round's other time into the steps the client timed", () => {
+  const t = { ...V16_LEARNER, total: V16_LEARNER.total + 4.5, p2p: 1.5, wait_predecessor: 3, setup: 0.25, metrics: 0.5, diag: 11.75, cleanup: 0.75 };
+  const old = round(V16_LEARNER);
+  const phases = round(t);
+  // 局域网拉取算进传输，等上一轮上传单独一段，“其他”里只剩学习机自己的零碎。
+  expect(phases.transfer).toBeCloseTo(old.transfer! + 1.5, 9);
+  expect(phases.wait_predecessor).toBe(3);
+  expect(phases.other).toBeCloseTo(old.other, 9);
+  const parts = phases.other_parts!;
+  expect(Object.keys(parts)).toEqual(["diag", "metrics", "setup", "cleanup", "publish", "load_model", "unlisted"]);
+  const named = 11.75 + 0.5 + 0.25 + 0.75 + t.publish + t.load_model;
+  expect(parts.unlisted).toBeCloseTo(old.other - named, 9);
+  const fields = timingFields(cleanTimings(t));
+  expect(fields.other_raw).toBeCloseTo(timingFields(cleanTimings(V16_LEARNER)).other_raw! - 11.75 - 0.5 - 0.25 - 0.75, 9);
+  // 没等上一轮的轮次不带这一段。
+  expect(round({ ...t, wait_predecessor: 0 })).not.toHaveProperty("wait_predecessor");
+  expect(round({ ...t, diag: -1, setup: "x" }).other_parts).not.toHaveProperty("diag");
+});

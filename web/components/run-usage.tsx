@@ -10,8 +10,19 @@ import { Chart, ZoomOut } from "./chart";
 import { Kpi, Strip } from "./kpi";
 
 const STAGES = [
-  ["wait", "等棋谱", "s1"], ["verify", "校验", "s2"], ["train", "学习", "train"], ["transfer", "压缩传输", "transfer"], ["other", "其他", "other"],
+  ["wait", "等棋谱", "s1"], ["verify", "校验", "s2"], ["train", "学习", "train"], ["transfer", "压缩传输", "transfer"],
+  ["wait_predecessor", "等上一轮上传", "pred"], ["other", "其他", "other"],
 ] as const;
+/** 只在出现过的轮次里画、进图例的阶段：上一轮还在后台上传时，这一轮等它的时间。 */
+const OCCASIONAL: ReadonlySet<string> = new Set(["wait_predecessor"]);
+/** “其他”里叫得出名字的部分，提示框里列在“其他”下面。 */
+const OTHER_PARTS = [
+  ["diag", "梯度诊断"], ["metrics", "训练指标"], ["setup", "准备"], ["cleanup", "收尾"], ["publish", "导出模型"], ["load_model", "加载模型"], ["unlisted", "未计时"],
+] as const;
+type Phase = Timed["phases"];
+const stage = (p: Phase, k: (typeof STAGES)[number][0]) => (k === "wait_predecessor" ? (p.wait_predecessor ?? 0) : p[k]);
+/** 在这些轮里出现过的阶段；偶发阶段一轮都没有就不画也不进图例。 */
+const stagesIn = (phases: Phase[]) => STAGES.filter(([k]) => !OCCASIONAL.has(k) || phases.some((p) => (stage(p, k) ?? 0) > 0));
 /** 顶上的数字取最近几轮的平均 */
 const RECENT_ROUNDS = 10;
 const seconds = (v: number) => (v >= 10 ? int(v) : String(Number(v.toPrecision(2))));
@@ -29,8 +40,8 @@ const NO_ROUNDS: Timed[] = [];
 function RoundTime({ timing }: { timing?: RunTiming }) {
   const rounds = (timing?.rounds ?? NO_ROUNDS).map((m) => m.phases).slice(-RECENT_ROUNDS);
   if (!rounds.length) return null;
-  const parts = STAGES.map(([k, name, cls]) => {
-    const value = rounds.reduce((a, p) => a + (p[k] ?? 0), 0) / rounds.length;
+  const parts = stagesIn(rounds).map(([k, name, cls]) => {
+    const value = rounds.reduce((a, p) => a + (stage(p, k) ?? 0), 0) / rounds.length;
     return { name, value, text: `${seconds(value)} 秒`, cls: `res-${cls}` };
   });
   return <Kpi title="每轮" value={int(parts.reduce((a, p) => a + p.value, 0))} unit="秒"><Strip label={`最近 ${rounds.length} 轮平均`} parts={parts} /></Kpi>;
@@ -96,18 +107,19 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
   if (!points.length) return null;
   const bases = points.map(() => 0);
   const rounds = new Set(points.map((m) => m.round));
+  const stages = stagesIn(points.map((m) => m.phases));
   return (
     <figure className="res-sec">
-      <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={STAGES.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
+      <figcaption><h3>每轮用时</h3>{zoom && <ZoomOut rounds={[points[0].round, points.at(-1)!.round]} onReset={() => setZoom(null)} />}<Key items={stages.map(([, name, cls]) => [name, cls] as const)} /></figcaption>
       <Chart id="round-timings" height={300} onZoom={(to) => {
         const part = to && all.filter((m) => m.round >= to[0] && m.round <= to[1]);
         if (!part || part.length > 1) setZoom(part && [part[0].round, part.at(-1)!.round]);
       }} spec={{
         label: "每轮用时（秒）", empty: "暂无用时记录", xFmt: int, yFmt: num3, xInt: true, yMin: 0,
         notes: d.notices.flatMap((n) => (n.round !== null && rounds.has(n.round) ? [{ x: n.round, text: n.body }] : [])),
-        series: STAGES.map(([k, , cls]) => ({
+        series: stages.map(([k, , cls]) => ({
           cls, bars: true, points: points.map((m, i) => {
-            const value = m.phases[k];
+            const value = stage(m.phases, k);
             const base = bases[i];
             bases[i] += value ?? 0;
             return { x: m.round, base, y: value === null ? null : bases[i] };
@@ -116,10 +128,17 @@ function RoundTiming({ d, timing }: { d: RunDetail; timing?: RunTiming }) {
         tipTitle: (x) => `第${x}轮`,
         tip: (x) => {
           const { phases } = points.find((m) => m.round === x)!;
-          return [
-            ...STAGES.map(([k, name, cls]) => ({ cls, name, value: phases[k] === null ? "—" : <Measure value={seconds(phases[k])} unit="秒" /> })),
-            ...(phases.background_transfer ? [{ cls: "bg-transfer", name: "后台传输", value: <Measure value={seconds(phases.background_transfer)} unit="秒" /> }] : []),
-          ];
+          const parts = phases.other_parts;
+          return STAGES.flatMap(([k, name, cls]) => {
+            const value = stage(phases, k);
+            if (OCCASIONAL.has(k) && !value) return [];
+            const row = { cls, name, value: value === null ? "—" : <Measure value={seconds(value)} unit="秒" /> };
+            if (k !== "other" || !parts) return [row];
+            return [row, ...OTHER_PARTS.flatMap(([p, label]) => {
+              const v = parts[p];
+              return v === undefined || v < 0.05 ? [] : [{ cls: "other-part", name: label, value: <Measure value={seconds(v)} unit="秒" /> }];
+            })];
+          });
         },
       }} />
     </figure>

@@ -149,7 +149,11 @@ export function demoData(): DemoData {
           rows: { node_demo2: 8000 },
         } } : {}),
       });
-      if (c.id === "demo-gm15" && i > c.round - 10) timed.push({ round: i, phases: { wait: 0, verify: 12, train: 57, transfer: 8, other: 2 } });
+      if (c.id === "demo-gm15" && i > c.round - 10) timed.push({ round: i, phases: {
+        wait: 0, verify: 12, train: 57, transfer: 8, other: 14,
+        other_parts: { diag: 11.5, metrics: 0.4, setup: 0.2, cleanup: 0.8, publish: 0.1, load_model: 0.1, unlisted: 0.9 },
+        ...(i % 4 === 0 ? { wait_predecessor: 6 } : {}),
+      } });
     }
 
     const evalRows: EvalRow[] = [];
