@@ -5,6 +5,7 @@ import { runSupply } from "./supply";
 import type { TrainingRunRow } from "./domain";
 import { auditStatement, writeAudit } from "./audit";
 import { validateGpuRates } from "./cost";
+import { DEFAULT_MIN_HORIZONTAL_PAIRS, maxProbePairs, supportsBudgetProbe } from "./auto-budget";
 import type { Identity } from "./auth";
 import { GAME_CATALOG } from "./games";
 import { getServiceSettings, updateServiceSettings } from "./settings";
@@ -300,6 +301,10 @@ const PATCH_FIELDS = [
   "samples_per_round",
   "reuse",
   "config_overrides",
+  "auto_scale_budget",
+  "auto_budget_consecutive_k",
+  "auto_budget_max_evals",
+  "auto_budget_probe_pairs",
 ];
 
 /** 合并进现有覆盖项的 JSON（null 表示删掉该项），不合法时返回错误说明。 */
@@ -368,6 +373,51 @@ export async function handleAdminPatchRun(
   if (reuse !== undefined && (typeof reuse !== "number" || !Number.isSafeInteger(reuse) || reuse < 1)) {
     return Response.json({ error: "reuse must be a positive integer" }, { status: 400 });
   }
+  const autoScaleBudget = body.auto_scale_budget;
+  if (autoScaleBudget !== undefined && typeof autoScaleBudget !== "boolean") {
+    return Response.json({ error: "auto_scale_budget must be a boolean" }, { status: 400 });
+  }
+  const consecutiveK = body.auto_budget_consecutive_k;
+  if (
+    consecutiveK !== undefined &&
+    consecutiveK !== null &&
+    (typeof consecutiveK !== "number" || !Number.isSafeInteger(consecutiveK) || consecutiveK < 1 || consecutiveK > 10)
+  ) {
+    return Response.json({ error: "auto_budget_consecutive_k must be null or an integer in 1..10" }, { status: 400 });
+  }
+  const maxEvals = body.auto_budget_max_evals;
+  if (
+    maxEvals !== undefined &&
+    maxEvals !== null &&
+    (typeof maxEvals !== "number" || !Number.isSafeInteger(maxEvals) || maxEvals < 17 || maxEvals > 1025)
+  ) {
+    return Response.json({ error: "auto_budget_max_evals must be null or an integer in 17..1025" }, { status: 400 });
+  }
+  const probePairs = body.auto_budget_probe_pairs;
+  if (probePairs !== undefined && probePairs !== null) {
+    if (typeof probePairs !== "number" || !Number.isSafeInteger(probePairs) || probePairs < DEFAULT_MIN_HORIZONTAL_PAIRS) {
+      return Response.json(
+        { error: `auto_budget_probe_pairs must be null or an integer >= ${DEFAULT_MIN_HORIZONTAL_PAIRS}` },
+        { status: 400 },
+      );
+    }
+  }
+  if (autoScaleBudget === true || typeof probePairs === "number") {
+    const runGame = await env.DB.prepare("SELECT game FROM training_runs WHERE id = ?").bind(runId).first<{ game: string }>();
+    if (!runGame) return Response.json({ error: "Run not found" }, { status: 404 });
+    if (autoScaleBudget === true && !supportsBudgetProbe(runGame.game)) {
+      return Response.json({ error: `auto_scale_budget is not supported for ${runGame.game}` }, { status: 400 });
+    }
+    if (typeof probePairs === "number") {
+      const limit = maxProbePairs(runGame.game);
+      if (probePairs > limit) {
+        return Response.json(
+          { error: `auto_budget_probe_pairs must be <= ${limit} for ${runGame.game}` },
+          { status: 400 },
+        );
+      }
+    }
+  }
   const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
   if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
   const requiresV15 = overrides?.requiresV15 ?? false;
@@ -383,6 +433,14 @@ export async function handleAdminPatchRun(
        max_model_lag_rounds = COALESCE(?8, max_model_lag_rounds),
        samples_per_round = COALESCE(?9, samples_per_round),
        reuse = COALESCE(?10, reuse),
+       auto_scale_budget = COALESCE(?13, auto_scale_budget),
+       auto_budget_consecutive_k = CASE WHEN ?14 = 1 THEN ?15 ELSE auto_budget_consecutive_k END,
+       auto_budget_max_evals = CASE WHEN ?16 = 1 THEN ?17 ELSE auto_budget_max_evals END,
+       auto_budget_probe_pairs = CASE WHEN ?18 = 1 THEN ?19 ELSE auto_budget_probe_pairs END,
+       budget_changed_round = CASE WHEN ?6 IS NOT NULL
+         AND COALESCE(json_extract(json_patch(config_overrides_json, ?6), '$.n_evals_full'), 32)
+             IS NOT COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32)
+         THEN current_round ELSE budget_changed_round END,
        resume_requested_at = CASE WHEN
          (?6 IS NOT NULL AND json(json_patch(config_overrides_json, ?6)) IS NOT json(config_overrides_json))
          OR (?8 IS NOT NULL AND ?8 <> max_model_lag_rounds)
@@ -412,7 +470,14 @@ export async function handleAdminPatchRun(
              WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
                AND l.status = 'leased' AND l.expires_at > ?3 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < ?11
            )))`,
-  ).bind(status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null, maxLag ?? null, samples ?? null, reuse ?? null, minLearnerVersion, requiresV15 ? 1 : 0),
+  ).bind(
+    status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null,
+    maxLag ?? null, samples ?? null, reuse ?? null, minLearnerVersion, requiresV15 ? 1 : 0,
+    autoScaleBudget === undefined ? null : Number(autoScaleBudget),
+    consecutiveK === undefined ? 0 : 1, consecutiveK ?? null,
+    maxEvals === undefined ? 0 : 1, maxEvals ?? null,
+    probePairs === undefined ? 0 : 1, probePairs ?? null,
+  ),
     auditStatement(env.DB, admin, "admin.run.patch", "training_run", runId, body, true)]);
   if (!edit.meta.changes) {
     const exists = await env.DB.prepare(

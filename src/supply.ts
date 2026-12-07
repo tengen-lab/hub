@@ -7,6 +7,7 @@ import {
   supplyLimit,
   type Supply,
 } from "./dispatch";
+import { effectiveEvalsFull } from "./auto-budget";
 import type { TrainingRunRow } from "./domain";
 
 // The active learner has already reserved its inputs. Deferred positions return when its lease ends.
@@ -66,7 +67,10 @@ export async function runSupply(
     }),
     { rows: 0, evals: 0 },
   );
-  const evalsPerRow = recent.rows > 0 ? recent.evals / recent.rows : 32;
+  const evalsPerRow =
+    recent.rows > 0
+      ? recent.evals / recent.rows
+      : effectiveEvalsFull(run.config_overrides_json);
   const speed = speeds.get(nodeId) ?? null;
   const targetEvals = actorBudget(
     run.samples_per_round,
