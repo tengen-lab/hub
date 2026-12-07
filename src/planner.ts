@@ -652,7 +652,7 @@ export function planEvaluation(input: {
   const hasCheaperPeer = cheaperTakers >= remainingSlots;
 
   const hasAnyOtherEvaluator = input.allNodes.some(
-    (n) => n.id !== input.requestingNode.id && canRunThisEval(n),
+    (n) => n.id !== input.requestingNode.id && !n.holds_other_session && canRunThisEval(n),
   );
   const yieldAsLearner =
     input.requestingNode.id === input.reservedLearnerId && hasAnyOtherEvaluator;

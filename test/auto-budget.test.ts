@@ -670,6 +670,25 @@ describe("unified budget probe planner and priority scheduling", () => {
       probe: true,
     });
     expect(learnerAlone.shouldYield).toBe(false);
+
+    // Holds other session peer cannot accept this run's probe, so learner must not yield to it.
+    const learnerWithBusyPeerSession = planEvaluation({
+      requestingNode: { ...learner, can_evaluate_current: true, budget_probe: true },
+      allNodes: [
+        { ...learner, can_evaluate_current: true, budget_probe: true },
+        { ...evProbe, holds_other_session: true },
+      ],
+      runStatus: "active",
+      activeEvalCount: 0,
+      pendingEvalCount: 1,
+      rowsPerRound: 16384,
+      roundSeconds: 40,
+      priors: emptyPriors,
+      reservedLearnerId: "a100",
+      currentRunId: "run_1",
+      probe: true,
+    });
+    expect(learnerWithBusyPeerSession.shouldYield).toBe(false);
   });
 
   it("prioritizes pending budget_probe ahead of queued milestones/slices, reserves tight slots, runs concurrently when healthy, falls back when probe nodes go offline, and exposes budget_probes in admin/state", async () => {
@@ -788,6 +807,18 @@ describe("unified budget probe planner and priority scheduling", () => {
       key: evPlain1.key,
       body: { node_id: evPlain1.nodeId, error: "abort" },
     })).status).toBe(200);
+    expect(await lease(ctx, evPlain2, "evaluator")).toBeNull();
+
+    // If the pending probe has already waited >= 900s (EVAL_YIELD_MAX_WAIT_SEC) without starting, release reservation so milestones cannot starve forever.
+    const timedOutIso = new Date(Date.now() - 950_000).toISOString();
+    await db.prepare("UPDATE budget_probes SET created_at = ? WHERE run_id = ? AND status = 'pending'").bind(timedOutIso, run.id).run();
+    const unblockedAfterTimeout = await lease(ctx, evPlain2, "evaluator");
+    expect(unblockedAfterTimeout?.payload.kind).toBe("eval_milestone");
+    expect((await ctx.request(`/api/v1/tasks/${unblockedAfterTimeout!.lease_id}/fail`, {
+      key: evPlain2.key,
+      body: { node_id: evPlain2.nodeId, error: "abort" },
+    })).status).toBe(200);
+    await db.prepare("UPDATE budget_probes SET created_at = ? WHERE run_id = ? AND status = 'pending'").bind(new Date().toISOString(), run.id).run();
     expect(await lease(ctx, evPlain2, "evaluator")).toBeNull();
 
     const probeLease1 = await leaseRoles(evProbe, ["actor", "evaluator"]);

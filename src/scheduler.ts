@@ -31,6 +31,7 @@ import {
 import type { EvalMatch } from "./strength";
 import { TARGET_SHARD_SEC, learnerCanPlay, neededRows, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
+  EVAL_YIELD_MAX_WAIT_SEC,
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
   planEvaluation,
@@ -1427,15 +1428,6 @@ export async function leaseNextTask(
         );
         if (!bp || Boolean(bp.has_running)) return { reserved: false };
 
-        const ctx = await getEvalPlanContext();
-        const hasOnlineProbeEvaluator = ctx.cluster.nodes.some(
-          (n) =>
-            n.can_evaluate &&
-            n.roles.includes("evaluator") &&
-            !n.holds_other_session &&
-            Boolean(n.budget_probe) &&
-            n.id !== ctx.cluster.learnerPlan.bestNodeId,
-        );
         const canRunProbe = (identity.profile.role === "admin" || skipEvalVerify) && Boolean(capabilities.budget_probe);
         if (canRunProbe) {
           const plan = await decideEvalPlan({
@@ -1473,6 +1465,18 @@ export async function leaseNextTask(
             files.clear();
           }
         }
+        const probeWaitSec = Math.max(0, (now.getTime() - Date.parse(bp.created_at)) / 1000);
+        if (probeWaitSec >= EVAL_YIELD_MAX_WAIT_SEC) return { reserved: false };
+        const cluster = evalPlanCtx ? evalPlanCtx.cluster : await getRunCluster(cand, true);
+        const hasOnlineProbeEvaluator = cluster.nodes.some(
+          (n) =>
+            n.can_evaluate &&
+            n.roles.includes("evaluator") &&
+            !n.holds_other_session &&
+            Boolean(n.budget_probe) &&
+            n.id !== cluster.learnerPlan.bestNodeId &&
+            (!n.busy || n.active_role === "actor" || !n.active_run_id || n.active_run_id === run.id),
+        );
         return { reserved: hasOnlineProbeEvaluator };
       };
 
