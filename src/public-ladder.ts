@@ -450,31 +450,39 @@ export async function sweepExpiredLadderLeases(db: D1Database, now = Date.now())
 export const LADDER_ACTIVITY_KEEP_MS = 60 * 60_000;
 
 export async function pruneLadderActivity(db: D1Database, now = Date.now()): Promise<number> {
-  const { results } = await db.prepare("DELETE FROM ladder_activity WHERE ended_at < ?1 RETURNING node_id")
+  const res = await db.prepare("DELETE FROM ladder_activity WHERE ended_at < ?1")
     .bind(new Date(now - LADDER_ACTIVITY_KEEP_MS).toISOString())
-    .all();
-  return results.length;
+    .run();
+  return res.meta.changes ?? 0;
 }
 
 /**
  * 最近半小时各台机器下天梯的时段（ladder_activity，触发器维护，只留最近一小时，几十行）。
  * 不按训练线筛：按线找机器要扫 task_leases，比这张小表贵得多；网页只画在已有泳道的机器上。
- * 还没结束、但租约都已过期而清理还没跑的，按最后一份租约的到期时间收尾。盘数只数节点主人自己的租约。
+ *
+ * 一段的结束时间只在删租约时写入，过期租约要等清理才删。所以“实际结束时间”在这里统一定义一次，
+ * 窗口筛选和返回值都用它：库里记了结束就用记的；没记、但节点主人手上已没有未过期的租约，就是最后一份租约到期的时刻；
+ * 否则还在下（null）。盘数只数节点主人自己未过期的租约。
  */
 export async function ladderSpans(db: D1Database, since: string, nowIso: string): Promise<LadderSpan[]> {
+  // 先按节点汇总一次主人自己的租约（未过期的盘数、最后到期），再和活动表连接；不在每行里反复跑相关子查询。
+  // 没有任何租约行、记录又没结束的一段（理论上不会有）按起点收尾，长度为零。
   const { results } = await db.prepare(
-    `SELECT a.node_id, a.started_at, a.ended_at,
-            CASE WHEN a.ended_at IS NULL THEN (SELECT COUNT(*) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id AND l.expires_at > ?2) ELSE 0 END AS games,
-            CASE WHEN a.ended_at IS NULL THEN (SELECT MAX(l.expires_at) FROM ladder_leases l WHERE l.node_id = a.node_id AND l.user_id = n.user_id) END AS last_expiry
-     FROM ladder_activity a JOIN worker_nodes n ON n.id = a.node_id
-     WHERE a.ended_at IS NULL OR a.ended_at > ?1
-     ORDER BY a.node_id, a.started_at`,
-  ).bind(since, nowIso).all<LadderSpan & { last_expiry: string | null }>();
-  return results.map(({ last_expiry, ...s }) => ({
-    ...s,
-    ended_at: s.ended_at ?? (s.games > 0 ? null : last_expiry),
-    games: Number(s.games ?? 0),
-  }));
+    `WITH held AS (
+       SELECT l.node_id, SUM(l.expires_at > ?2) AS live, MAX(l.expires_at) AS last_expiry
+       FROM ladder_leases l JOIN worker_nodes n ON n.id = l.node_id AND n.user_id = l.user_id
+       GROUP BY l.node_id
+     )
+     SELECT node_id, started_at, ended_at, games FROM (
+       SELECT a.node_id, a.started_at,
+              CASE WHEN a.ended_at IS NOT NULL THEN a.ended_at WHEN h.live > 0 THEN NULL ELSE COALESCE(h.last_expiry, a.started_at) END AS ended_at,
+              CASE WHEN a.ended_at IS NULL AND h.live > 0 THEN h.live ELSE 0 END AS games
+       FROM ladder_activity a LEFT JOIN held h ON h.node_id = a.node_id
+     )
+     WHERE ended_at IS NULL OR ended_at > ?1
+     ORDER BY node_id, started_at`,
+  ).bind(since, nowIso).all<LadderSpan>();
+  return results;
 }
 
 /** 续租仍有效且归属当前节点的公开天梯对局租约，防止长批次计算中途过期重发。 */
