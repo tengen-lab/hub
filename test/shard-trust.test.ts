@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ROOT_OUTPUTS_MIN_CLIENT_VERSION, shardVerification, wantsRootOutputs } from "../src/shard-audit";
 import type { VerificationMode } from "../src/types";
 import { putBlob, requestUpload, type TestNode } from "./helpers";
-import { lease, learnRound, playShard, setup, type Ctx, type Lease } from "./training";
+import { complete, lease, learnReport, learnRound, playShard, prepareRound, setup, type Ctx, type Lease } from "./training";
 
 const V14 = { client_version: 14 };
 const V17 = { client_version: 17 };
@@ -35,20 +34,31 @@ async function trustSetup(learnerCaps: Record<string, unknown> = V17, run: Recor
 const byProducer = (l: Lease, nodes: Record<string, TestNode>) =>
   Object.fromEntries(Object.entries(nodes).map(([name, n]) => [name, l.payload.shards.find((s: any) => s.node_id === n.nodeId)?.verification]));
 
-describe("shard verification helper", () => {
-  it("marks exempt exactly when isVerificationExempt does, and gates root_outputs on min_client_version", () => {
-    const cases: [VerificationMode, string | null, "exempt" | "full"][] = [
-      ["all", "admin", "full"], ["all", "user", "full"], ["all", null, "full"],
-      ["external", "admin", "exempt"], ["external", "user", "full"], ["external", null, "full"],
-      ["off", "admin", "exempt"], ["off", "user", "exempt"], ["off", null, "exempt"],
-    ];
-    for (const [mode, role, want] of cases) {
-      expect(shardVerification(mode, role)).toBe(want);
-      expect(wantsRootOutputs(mode, role, ROOT_OUTPUTS_MIN_CLIENT_VERSION - 1)).toBe(false);
-      expect(wantsRootOutputs(mode, role, ROOT_OUTPUTS_MIN_CLIENT_VERSION)).toBe(want === "exempt");
-    }
-    expect(ROOT_OUTPUTS_MIN_CLIENT_VERSION).toBe(17);
-  });
+describe("prefetch shard policy", () => {
+  for (const mode of ["external", "off"] as const) {
+    it(`gives the same verification and audit as the lease that later takes the shard ('${mode}')`, async () => {
+      const { ctx, admin, learner, adminActor, extActor } = await trustSetup();
+      expect((await setMode(ctx, admin.cookie, mode)).status).toBe(200);
+      await learnRound(ctx, learner);
+      await playShard(ctx, adminActor);
+      const current = (await lease(ctx, learner, "learner"))!;
+      // 这一轮训练期间又交来的分片：学习节点先预取，下一轮领到。
+      await playShard(ctx, adminActor);
+      await playShard(ctx, extActor);
+      const res = await ctx.request(`/api/v1/tasks/${current.lease_id}/prefetch`, { key: learner.key, body: { node_id: learner.nodeId } });
+      expect(res.status).toBe(200);
+      const prefetched = ((await res.json()) as { shards: any[] }).shards;
+      expect(prefetched).toHaveLength(2);
+      await prepareRound(ctx, learner, current);
+      expect((await complete(ctx, learner, current.lease_id, learnReport(current))).status).toBe(200);
+      const next = (await lease(ctx, learner, "learner"))!;
+      const policy = (shards: any[]): Record<string, [string, string | null]> =>
+        Object.fromEntries(shards.map((s) => [s.shard_id, [s.verification, s.audit ?? null]]));
+      expect(policy(next.payload.shards)).toEqual(policy(prefetched));
+      expect(Object.values(policy(prefetched)).map(([v]) => v).sort())
+        .toEqual(mode === "off" ? ["exempt", "exempt"] : ["exempt", "full"]);
+    });
+  }
 });
 
 describe("learn_round shard verification field", () => {

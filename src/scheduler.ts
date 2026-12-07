@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, settleAudit, shardVerification, trustedShard, wantsRootOutputs } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, ROOT_OUTPUTS_MIN_CLIENT_VERSION, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -268,7 +268,7 @@ function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "ep
   ).bind(run.id, run.epoch, minModelRound, nowIso, Number(withProducer), limit).all<ShardRow>();
 }
 
-function shardInput(sh: ShardRow, url: string, deferAudit = false, verification: "exempt" | "full" = "full") {
+function shardInput(sh: ShardRow, url: string, deferAudit = false, exempt = false) {
   return {
     shard_id: sh.id,
     url,
@@ -287,7 +287,7 @@ function shardInput(sh: ShardRow, url: string, deferAudit = false, verification:
     signature_json: sh.signature_json,
     ...(sh.config_overrides_json !== null ? { config_overrides: safeJsonParse(sh.config_overrides_json) } : {}),
     ...(deferAudit ? { audit: "deferred" as const } : {}),
-    verification,
+    verification: exempt ? "exempt" as const : "full" as const,
   };
 }
 
@@ -349,10 +349,9 @@ async function learnInputs(
   const offered: OfferedShard[] = [];
   for (const sh of rows) {
     // verification 在领任务这一刻定下，随租约冻结；audit 只管旁路抽检的安排，学习节点不再据它判断是否免检。
-    const verification = shardVerification(verificationMode, sh.producer_role);
-    const exempt = verification === "exempt";
+    const exempt = isVerificationExempt(verificationMode, sh.producer_role);
     const sidecar = !exempt && deferrable(sh, auditors);
-    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), verification);
+    const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), exempt);
     shards.push(wire);
     offered.push({
       shard_id: wire.shard_id,
@@ -1557,7 +1556,8 @@ export async function leaseNextTask(
           run: toRunSummary(run),
           model_round: run.current_round,
           target_evals: playEvals,
-          ...(wantsRootOutputs(node.verification_mode, identity.profile.role, node.minimum) ? { root_outputs: true } : {}),
+          ...(node.minimum >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && isVerificationExempt(node.verification_mode, identity.profile.role)
+            ? { root_outputs: true } : {}),
           model_download: {
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
@@ -1669,6 +1669,7 @@ export async function prefetchLearnInputs(
     `SELECT l.id, l.run_id, l.role, l.status, l.expires_at, l.model_round,
             n.status AS node_status, n.capabilities_json,
             (SELECT min_client_version FROM service_settings WHERE id = 1) AS minimum,
+            (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode,
             COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) AS kind,
             json_extract(l.payload_json, '$.epoch') AS lease_epoch
      FROM task_leases l
@@ -1686,6 +1687,7 @@ export async function prefetchLearnInputs(
       node_status: string;
       capabilities_json: string;
       minimum: number;
+      verification_mode: VerificationMode;
       kind: string | null;
       lease_epoch: number | null;
     }>();
@@ -1818,7 +1820,8 @@ export async function prefetchLearnInputs(
   }
 
   const minModelRound = Math.max(0, leaseRound - run.max_model_lag_rounds);
-  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), false, 32);
+  const withProducer = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
+  const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, now.toISOString(), withProducer, 32);
   if (!pendingShards.length) {
     return { status: 200, body: { shards: [], verify_models: [] } };
   }
@@ -1827,7 +1830,11 @@ export async function prefetchLearnInputs(
   const { results: models } = await actorModels(env.DB, run.id, minModelRound, leaseRound, [...new Set(parsedRounds.flat())]);
   const url = (key: string) => issueBlobDownloadUrl(env, origin, key, now);
   const [shards, verifyModels] = await Promise.all([
-    Promise.all(pendingShards.map(async (sh) => ({ ...shardInput(sh, await url(sh.object_key)), node_id: sh.node_id ?? "unknown_actor" }))),
+    // 免检标记和学习租约同一规则（learnInputs 去掉旁路抽检的部分）：客户端据此在预取时做后台检查，领到租约后核对一致才沿用。
+    Promise.all(pendingShards.map(async (sh) => {
+      const exempt = isVerificationExempt(lease.verification_mode, sh.producer_role);
+      return { ...shardInput(sh, await url(sh.object_key), exempt && withProducer, exempt), node_id: sh.node_id ?? "unknown_actor" };
+    })),
     Promise.all(models.map(async (m) => modelInput(m, await url(m.object_key), m.base_object_key ? await url(m.base_object_key) : null))),
   ]);
 
