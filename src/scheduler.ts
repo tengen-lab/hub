@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
+import { cleanPublishTimings, cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import {
   CONTACT_TTL_SEC,
   HEARTBEAT_INTERVAL_SEC,
@@ -51,7 +51,7 @@ import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvi
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
 import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, readableSql, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
-import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
+import { checkUploads, DELTA_ANCHOR_INTERVAL, learnerFollowUpAllowed, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
 /** 支持对弈后台收尾、旁路抽检和学习预领下一轮的客户端版本。 */
@@ -400,6 +400,18 @@ function deltaBaseFor(run: TrainingRunRow, targetRound: number, minimum: number,
     Boolean(run.latest_actor_anchor_key && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size) &&
     run.latest_actor_anchor_round !== null && targetRound - run.latest_actor_anchor_round < DELTA_ANCHOR_INTERVAL;
   return ok ? { round: run.latest_actor_anchor_round!, sha256: run.latest_actor_anchor_sha256!, size_bytes: run.latest_actor_anchor_size! } : null;
+}
+
+/** 已发布的对弈权重的 delta 基底：取这条上传记录自己的 delta_base_key（训练锚点可能已前移到一轮未发布的完整权重）。 */
+function publishedBase(db: D1Database, modelKey: string) {
+  return db.prepare(
+    `SELECT b.object_key, b.sha256, b.size_bytes, b.round FROM uploads u JOIN uploads b ON b.id = u.delta_base_key WHERE u.id = ?`,
+  ).bind(modelKey).first<{ object_key: string; sha256: string; size_bytes: number; round: number }>();
+}
+
+/** 已发布轮次：已发布上传记录的 round，还没有权重时为 0。 */
+async function publishedRound(db: D1Database, modelKey: string | null) {
+  return modelKey ? (await db.prepare("SELECT round FROM uploads WHERE id = ?").bind(modelKey).first<number>("round")) ?? 0 : 0;
 }
 
 /** 距上次存档是否已满存档间隔。 */
@@ -1023,7 +1035,7 @@ export async function leaseNextTask(
     return cached;
   };
   for (const phase of ["verify", "learn", "audit", "evaluate", "play", "audit_tail"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
-    const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning } = cand;
+    const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning, publishedRound } = cand;
     const overrides = safeJsonParse(run.config_overrides_json);
 
     const files = new Set<string>();
@@ -1073,8 +1085,8 @@ export async function leaseNextTask(
              WHERE u.id IS NULL OR u.status<>'committed' OR u.deleting=1)
            AND (p.role = 'admin' OR ?2 = 'actor' OR (?2 = 'learner' AND p.can_learn) OR (?2 = 'evaluator' AND p.can_evaluate))
            AND (SELECT COUNT(*) FROM task_leases busy WHERE busy.user_id = p.user_id AND busy.status = 'leased') < ${MAX_ACTIVE_LEASES_PER_USER}
-           AND (?2 <> 'actor' OR (r.current_round = ?3 AND json(r.config_overrides_json) = json(json_extract(?5, '$.config_overrides'))
-             AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.status='committed' AND m.deleting=0) AND
+           AND (?2 <> 'actor' OR (json(r.config_overrides_json) = json(json_extract(?5, '$.config_overrides'))
+             AND EXISTS(SELECT 1 FROM uploads m WHERE m.id=r.latest_actor_model_key AND m.round=?3 AND m.status='committed' AND m.deleting=0) AND
              (${pendingSupply("r.id","?6")}) +
              (SELECT COALESCE(SUM(t.payload_json->>'$.estimated_rows'),0) FROM task_leases t WHERE t.run_id = r.id AND t.role = 'actor' AND t.status = 'leased' AND t.expires_at>?6) < ?14))
            AND (r.worker_driver IS NULL OR r.worker_driver = ?10)
@@ -1627,22 +1639,15 @@ export async function leaseNextTask(
           continue;
         }
         const playRows = playEvals === targetEvals ? estimatedRows : Math.max(1, Math.round(playEvals / evalsPerRow));
-        const deltaBase =
-          run.latest_actor_is_delta === 1 &&
-          run.latest_actor_anchor_key &&
-          run.latest_actor_anchor_sha256 &&
-          run.latest_actor_anchor_size
-            ? {
-                url: reference(run.latest_actor_anchor_key),
-                sha256: run.latest_actor_anchor_sha256,
-                size_bytes: run.latest_actor_anchor_size,
-                filename: `model_r${run.latest_actor_anchor_round ?? 0}.pt`,
-              }
-            : undefined;
+        // 对弈用已发布的权重：轮次、文件和 delta 基底都取自已发布上传记录。
+        const base = run.latest_actor_is_delta === 1 ? await publishedBase(env.DB, run.latest_actor_model_key) : null;
+        const deltaBase = base
+          ? { url: reference(base.object_key), sha256: base.sha256, size_bytes: base.size_bytes, filename: `model_r${base.round}.pt` }
+          : undefined;
         const payload = {
           kind: "self_play_batch" as const,
           run: toRunSummary(run),
-          model_round: run.current_round,
+          model_round: publishedRound,
           target_evals: playEvals,
           // shard_format：对弈机要写的分片格式，缺省为 3。上线开关：读取安全靠分片格式配对，这里只避免在能读格式 4 的学习节点上线前产出读不了的分片。
           ...(node.minimum >= ROOT_OUTPUTS_MIN_CLIENT_VERSION && isVerificationExempt(node.verification_mode, identity.profile.role)
@@ -1651,13 +1656,13 @@ export async function leaseNextTask(
             url: reference(run.latest_actor_model_key),
             sha256: run.latest_actor_model_sha256,
             size_bytes: run.latest_actor_model_size,
-            filename: `model_r${run.current_round}.pt`,
+            filename: `model_r${publishedRound}.pt`,
             ...(deltaBase ? { delta_base: deltaBase } : {}),
           },
           config_overrides: overrides,
         };
 
-        const result = await grant(payload, "actor", run.current_round, null, { actorEstimatedRows: playRows });
+        const result = await grant(payload, "actor", publishedRound, null, { actorEstimatedRows: playRows });
         if (result) return result;
       }
     }
@@ -1804,11 +1809,12 @@ export async function prefetchLearnInputs(
       return { status: 200, body: { shards: [], verify_models: [], actor_model: null } };
     }
     const run = await env.DB.prepare(
-      `SELECT id, status, epoch, current_round, target_rounds,
-              latest_actor_model_key, latest_actor_model_sha256, latest_actor_model_size,
-              latest_actor_is_delta, latest_actor_anchor_key, latest_actor_anchor_sha256,
-              latest_actor_anchor_size, latest_actor_anchor_round
-       FROM training_runs WHERE id = ?`,
+      `SELECT r.id, r.status, r.epoch, r.current_round, r.target_rounds,
+              r.latest_actor_model_key, r.latest_actor_model_sha256, r.latest_actor_model_size, r.latest_actor_is_delta,
+              COALESCE(m.round, 0) AS published_round,
+              b.object_key AS base_key, b.sha256 AS base_sha256, b.size_bytes AS base_size, b.round AS base_round
+       FROM training_runs r LEFT JOIN uploads m ON m.id = r.latest_actor_model_key LEFT JOIN uploads b ON b.id = m.delta_base_key
+       WHERE r.id = ?`,
     )
       .bind(lease.run_id)
       .first<{
@@ -1821,10 +1827,11 @@ export async function prefetchLearnInputs(
         latest_actor_model_sha256: string | null;
         latest_actor_model_size: number | null;
         latest_actor_is_delta: number;
-        latest_actor_anchor_key: string | null;
-        latest_actor_anchor_sha256: string | null;
-        latest_actor_anchor_size: number | null;
-        latest_actor_anchor_round: number | null;
+        published_round: number;
+        base_key: string | null;
+        base_sha256: string | null;
+        base_size: number | null;
+        base_round: number | null;
       }>();
     if (
       !run ||
@@ -1833,7 +1840,7 @@ export async function prefetchLearnInputs(
       !run.latest_actor_model_key ||
       !run.latest_actor_model_sha256 ||
       !run.latest_actor_model_size ||
-      run.current_round <= (lease.model_round ?? 0) ||
+      run.published_round <= (lease.model_round ?? 0) ||
       (run.target_rounds > 0 && run.current_round >= run.target_rounds) ||
       (run.latest_actor_is_delta === 1 && clientVersion < DELTA_MIN_CLIENT_VERSION)
     ) {
@@ -1841,8 +1848,8 @@ export async function prefetchLearnInputs(
     }
     const [modelUrl, baseUrl] = await Promise.all([
       issueBlobDownloadUrl(env, origin, run.latest_actor_model_key, now),
-      run.latest_actor_is_delta === 1 && run.latest_actor_anchor_key
-        ? issueBlobDownloadUrl(env, origin, run.latest_actor_anchor_key, now)
+      run.latest_actor_is_delta === 1 && run.base_key
+        ? issueBlobDownloadUrl(env, origin, run.base_key, now)
         : Promise.resolve(null),
     ]);
     return {
@@ -1851,18 +1858,18 @@ export async function prefetchLearnInputs(
         shards: [],
         verify_models: [],
         actor_model: {
-          round: run.current_round,
+          round: run.published_round,
           url: modelUrl,
           sha256: run.latest_actor_model_sha256,
           size_bytes: run.latest_actor_model_size,
-          filename: `model_r${run.current_round}.pt`,
-          ...(baseUrl && run.latest_actor_anchor_sha256 && run.latest_actor_anchor_size
+          filename: `model_r${run.published_round}.pt`,
+          ...(baseUrl && run.base_sha256 && run.base_size
             ? {
                 delta_base: {
                   url: baseUrl,
-                  sha256: run.latest_actor_anchor_sha256,
-                  size_bytes: run.latest_actor_anchor_size,
-                  filename: `model_r${run.latest_actor_anchor_round ?? 0}.pt`,
+                  sha256: run.base_sha256,
+                  size_bytes: run.base_size,
+                  filename: `model_r${run.base_round ?? 0}.pt`,
                 },
               }
             : {}),
@@ -2592,9 +2599,25 @@ export async function completeLease(
     if (run.current_round !== newRound - 1) {
       return { status: 409, body: { error: "round_already_advanced", current_round: run.current_round } };
     }
+    // 每条训练线最多一轮“已提交、未发布”：上一轮的权重必须已发布（docs/learner-pipeline.md）。
+    if (await publishedRound(db, run.latest_actor_model_key) !== run.current_round) {
+      return { status: 409, body: { error: "previous_round_unpublished" } };
+    }
+    // 延后发布：本轮先提交，权重在后台上传后由 /publish 发布。只在本会话还会继续训练时延后，
+    // 会话就此结束的轮次（最后一轮、交接轮）照常同步交付。
+    const deferred = rep.actor_model === "deferred";
+    if (deferred && (run.status !== "active" || payload.release_session || (run.target_rounds > 0 && newRound >= run.target_rounds))) {
+      return { status: 400, body: { error: "deferral_not_allowed" } };
+    }
     // checkUploads checks every 'issued' upload for this lease: sync clients have both actor_model and resume,
     // while async clients only have actor_model here and upload/commit resume after completion.
-    const up = await checkUploads(env, lease, ["actor_model"]);
+    // 延后发布时只认已登记的 actor_model 记录，不查 R2、不提交。
+    const declared = deferred ? await db.prepare(
+      "SELECT id, kind, object_key, sha256, size_bytes, delta_base_key FROM uploads WHERE lease_id = ? AND kind = 'actor_model' AND status = 'issued'",
+    ).bind(lease.id).first<UploadRow>() : null;
+    const up = deferred
+      ? declared ? { files: new Map([["actor_model", declared]]), commit: null } : { error: { error: "missing_artifact", kind: "actor_model" } }
+      : await checkUploads(env, lease, ["actor_model"]);
     if ("error" in up) return unavailableArtifact(db, lease.id, up.error);
     const actorArt = up.files.get("actor_model")!;
     const isDeltaModel = Boolean(actorArt.delta_base_key);
@@ -2688,7 +2711,7 @@ export async function completeLease(
     const settledOffered = curVerificationMode === "all" ? offered : offered.map(({ audit: _a, ...rest }) => rest);
     // 计功（credited）和计证据（audit_status 已定）分开记：回退前还在等抽检的分片计过功，但证据从未记过。
     const stmts = [
-      up.commit,
+      ...(up.commit ? [up.commit] : []),
       ...recordVerdicts(db, verdicts, settledOffered, newRound, run.id, {
         credited: new Set(observations.results.filter(s=>s.credited).map(s=>s.id)),
         audited: new Set(observations.results.filter(s=>s.audit_status==="passed"||s.audit_status==="rejected").map(s=>s.id)),
@@ -2701,8 +2724,9 @@ export async function completeLease(
         `UPDATE training_runs
          SET current_round = ?, status = CASE WHEN verification_pause_reason IS NOT NULL THEN 'paused' ELSE ? END, worker_driver = COALESCE(worker_driver, ?),
              total_evals = ?, total_games = ?, total_rows = ?, total_flops = ?, total_samples_trained = total_samples_trained + ?, sample_credit = ?,
-             latest_actor_model_key = ?, latest_actor_model_sha256 = ?, latest_actor_model_size = ?,
-             latest_actor_is_delta = ?, latest_actor_anchor_key = ?, latest_actor_anchor_sha256 = ?,
+             latest_actor_model_key = COALESCE(?, latest_actor_model_key), latest_actor_model_sha256 = COALESCE(?, latest_actor_model_sha256),
+             latest_actor_model_size = COALESCE(?, latest_actor_model_size),
+             latest_actor_is_delta = COALESCE(?, latest_actor_is_delta), latest_actor_anchor_key = ?, latest_actor_anchor_sha256 = ?,
              latest_actor_anchor_size = ?, latest_actor_anchor_round = ?,
              session_id=?, session_node=?, learned_at=?,
              round_seconds=CASE WHEN ?=1 THEN round_seconds ELSE COALESCE(round_seconds * 0.75 + MIN(?, round_seconds * 2.0) * 0.25, ?) END,
@@ -2721,10 +2745,11 @@ export async function completeLease(
         newTotalGames,
         newTotalRows,
         newTotalFlops, samplesTrained, credit,
-        actorArt.object_key,
-        actorArt.sha256,
-        actorArt.size_bytes,
-        isDeltaModel ? 1 : 0,
+        // 已发布指针只在同步交付时推进；延后发布由 /publish 推进。
+        deferred ? null : actorArt.object_key,
+        deferred ? null : actorArt.sha256,
+        deferred ? null : actorArt.size_bytes,
+        deferred ? null : isDeltaModel ? 1 : 0,
         nextAnchorKey,
         nextAnchorSha,
         nextAnchorSize,
@@ -2847,6 +2872,8 @@ export async function completeLease(
           ...(payload.release_session && !resumeArt ? { release_session: true } : {}),
         }
       : {};
+    // 发布回执：之后重领链接和 /publish 都只认这一 epoch 下的这一条记录。
+    if (deferred) Object.assign(extraReceipt, { publish: { epoch: run.epoch, upload_id: actorArt.id } });
     return finishLease(db, lease.id, nowIso, stmts, { ok: true, quarantined_shards: quarantined.map((v) => v.shard_id) }, timingsJson, selfCheck, body.next, undefined, extraReceipt);
   }
 
@@ -3064,6 +3091,76 @@ export async function commitResume(
     return { status: 409, body: { error: "stale_resume_round" } };
   }
   return { status: 200, body: { ok: true, latest_resume_round: modelRound } };
+}
+
+/**
+ * 发布延后上传的权重（docs/learner-pipeline.md）：只认 /complete 写下的发布回执（epoch + 上传记录）。
+ * 同一 epoch、同一记录重复发布返回成功且不再写入；回执 epoch 落后时返回 stale_round。
+ */
+export async function publishActorModel(
+  env: Env,
+  identity: Identity,
+  leaseId: string,
+  nodeId: string,
+  rawTimings: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const db = env.DB;
+  const lease = await db.prepare(
+    "SELECT id, run_id, model_round, status, task_kind, payload_json FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?",
+  ).bind(leaseId, nodeId, identity.id)
+    .first<{ id: string; run_id: string; model_round: number; status: string; task_kind: string | null; payload_json: string }>();
+  if (!lease) return { status: 404, body: { error: "lease_not_found" } };
+  const receipt = safeJsonParse(lease.payload_json).publish as { epoch: number; upload_id: string } | undefined;
+  if (lease.status !== "completed" || lease.task_kind !== "learn_round" || !receipt) {
+    return { status: 400, body: { error: "publish_not_expected" } };
+  }
+  const row = await db.prepare(
+    `SELECT r.epoch, COALESCE(m.round, 0) AS published_round, u.status, u.object_key, u.size_bytes, u.sha256, u.delta_base_key,
+       (u.delta_base_key IS NULL OR (b.status = 'committed' AND b.invalidated = 0 AND b.deleting = 0)) AS base_ok
+     FROM training_runs r LEFT JOIN uploads m ON m.id = r.latest_actor_model_key
+       JOIN uploads u ON u.id = ?2 LEFT JOIN uploads b ON b.id = u.delta_base_key
+     WHERE r.id = ?1`,
+  ).bind(lease.run_id, receipt.upload_id).first<{
+    epoch: number; published_round: number; status: string; object_key: string; size_bytes: number; sha256: string;
+    delta_base_key: string | null; base_ok: number;
+  }>();
+  if (!row || row.epoch !== receipt.epoch) return { status: 409, body: { error: "stale_round" } };
+  if (row.status === "committed") return { status: 200, body: { ok: true } };
+  if (!await learnerFollowUpAllowed(db, lease.run_id, receipt.epoch, nodeId)) return { status: 409, body: { error: "publish_not_allowed" } };
+  if (row.published_round !== lease.model_round - 1) return { status: 409, body: { error: "previous_round_unpublished" } };
+  const head = await env.ARTIFACT_BUCKET.head(row.object_key);
+  if (!head) return { status: 400, body: { error: "missing_artifact", kind: "actor_model" } };
+  if (head.size !== row.size_bytes) {
+    await env.ARTIFACT_BUCKET.delete(row.object_key);
+    return { status: 400, body: { error: "artifact_size_mismatch", kind: "actor_model" } };
+  }
+  if (!row.base_ok) return { status: 409, body: { error: "delta_base_unavailable" } };
+  const timings = cleanPublishTimings(rawTimings);
+  const nowIso = new Date().toISOString();
+  // 只有回执记录在本事务里由 issued 变为 committed（epoch 未变、上一轮已发布），指针才前移、计时才写入。
+  const [committed] = await db.batch([
+    db.prepare(
+      `UPDATE uploads SET status = 'committed', stored_bytes = size_bytes, observed_at = ?3
+       WHERE id = ?2 AND status = 'issued' AND EXISTS (SELECT 1 FROM training_runs r WHERE r.id = ?1 AND r.epoch = ?4
+         AND COALESCE((SELECT round FROM uploads WHERE id = r.latest_actor_model_key), 0) = ?5)`,
+    ).bind(lease.run_id, receipt.upload_id, nowIso, receipt.epoch, lease.model_round - 1),
+    db.prepare(
+      `UPDATE training_runs SET latest_actor_model_key = ?2, latest_actor_model_sha256 = ?3, latest_actor_model_size = ?4,
+         latest_actor_is_delta = ?5, updated_at = ?6
+       WHERE id = ?1 AND changes() > 0`,
+    ).bind(lease.run_id, receipt.upload_id, row.sha256, row.size_bytes, row.delta_base_key ? 1 : 0, nowIso),
+    db.prepare(
+      `UPDATE round_metrics SET telemetry_json = json_set(telemetry_json, '$.published', json(?3))
+       WHERE run_id = ?1 AND round = ?2 AND changes() > 0`,
+    ).bind(lease.run_id, lease.model_round, JSON.stringify(timings ?? {})),
+  ]);
+  if (committed.meta.changes) return { status: 200, body: { ok: true } };
+  // 并发：另一次发布刚成功（幂等），或训练线刚回退。
+  const now = await db.prepare("SELECT r.epoch, u.status FROM training_runs r, uploads u WHERE r.id = ? AND u.id = ?")
+    .bind(lease.run_id, receipt.upload_id).first<{ epoch: number; status: string }>();
+  return now?.epoch === receipt.epoch && now.status === "committed"
+    ? { status: 200, body: { ok: true } }
+    : { status: 409, body: { error: "stale_round" } };
 }
 
 export async function failLease(

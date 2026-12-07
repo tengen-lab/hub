@@ -28,7 +28,9 @@ export async function runSupply(
   const [pending, active, rates, learning] = await db.batch<
     Record<string, unknown>
   >([
-    db.prepare(`SELECT (${pendingSupply("?1", "?2")}) AS n`).bind(run.id, at),
+    // 对弈用的是已发布权重：轮次取已发布上传记录的 round，没有权重时为 0（docs/learner-pipeline.md）。
+    db.prepare(`SELECT (${pendingSupply("?1", "?2")}) AS n,
+      COALESCE((SELECT u.round FROM uploads u WHERE u.id = ?3), 0) AS published`).bind(run.id, at, run.latest_actor_model_key ?? null),
     db
       .prepare(
         `SELECT node_id, leased_at, payload_json->>'$.estimated_rows' AS rows, payload_json->>'$.target_evals' AS evals
@@ -100,6 +102,9 @@ export async function runSupply(
     };
   });
   const available = Number(pending.results[0].n);
+  const publishedRound = Number(pending.results[0].published);
+  // 分片按训练进度判断过期，对弈却用已发布轮次：可用轮差先扣掉还没发布的轮次。
+  const remainingLag = run.max_model_lag_rounds - (run.current_round - publishedRound);
   const needed = neededRows(
     run.samples_per_round,
     run.reuse,
@@ -114,13 +119,14 @@ export async function runSupply(
     needed_rows: needed,
     pending_rows: available,
     in_flight_rows: arrivals.reduce((n, a) => n + a.rows, 0),
-    limit_rows: supplyLimit(
+    // 剩余轮差为负时上限按 0 显示；派单条件 pending + in_flight < limit_rows 同样不成立，fitsLag 仍用原始剩余轮差。
+    limit_rows: Math.max(0, supplyLimit(
       run.samples_per_round,
       run.reuse,
-      run.max_model_lag_rounds,
+      remainingLag,
       run.rows_per_round,
       learning.results.length > 0,
-    ),
+    )),
   };
   const eta = nextBatchEta(needed - available, arrivals, sustainedRowsPerSec);
   const learnSec = run.round_seconds ?? 60;
@@ -134,7 +140,7 @@ export async function runSupply(
       ? eta + learnSec
       : learnSec;
   const fitsLag = shardFitsLag(
-    run.max_model_lag_rounds,
+    remainingLag,
     learnSec,
     learning.results.length ? nextSlot : null,
     ownSeconds ?? TARGET_SHARD_SEC,
@@ -150,5 +156,6 @@ export async function runSupply(
     evalsPerRow,
     sustainedRowsPerSec,
     isLearning: learning.results.length > 0,
+    publishedRound,
   };
 }

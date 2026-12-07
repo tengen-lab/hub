@@ -38,7 +38,8 @@ it.each([2, 32])("bounds learning dispatch with a milestone every %i rounds", as
   await playShard(ctx, actor);
   const job = await m.measure("round 2 dispatch", () => lease(ctx, learner, "learner"));
   expect(job.result?.payload.upload_resume).toBe(milestone === 2);
-  expect(job.read).toBeLessThanOrEqual(milestone === 2 ? 41 : 42);
+  // 每轮供给多读一行已发布上传记录（docs/learner-pipeline.md）。
+  expect(job.read).toBeLessThanOrEqual(42);
   expect(job.written).toBe(4);
 });
 
@@ -61,7 +62,8 @@ it.each([2,3,4,5,8])("measures control-plane writes with %i shards and a piggyba
   const touch=await m.measure("idle contact",()=>lease(ctx,learner,"learner"));expect(touch.written).toBe(1);
   expect(touch.read).toBeLessThanOrEqual(26);
   const direct = await m.measure("direct dispatch", () => lease(ctx,actor,"actor"));
-  expect(direct.read).toBeLessThanOrEqual(30);
+  // +1：对弈按已发布上传记录的轮次派单（docs/learner-pipeline.md）。
+  expect(direct.read).toBeLessThanOrEqual(31);
   expect(direct.written).toBeLessThanOrEqual(4);
   const first = direct.result!;
   const heartbeat=await m.measure("heartbeat",()=>ctx.request(`/api/v1/tasks/${first.lease_id}/heartbeat`,{key:actor.key,

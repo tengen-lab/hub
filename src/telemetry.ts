@@ -129,6 +129,16 @@ export function cleanTimings(input: unknown): Timings | null {
   return Object.keys(t).length ? t : null;
 }
 
+/** /publish 上报的后台计时：真正的后台上传、重领链接和二者合计（docs/learner-pipeline.md）。 */
+const publishSeconds = ["upload", "upload_regrant", "background"] as const;
+export type PublishTimings = Partial<Record<(typeof publishSeconds)[number], number>>;
+export function cleanPublishTimings(input: unknown): PublishTimings | null {
+  if (!object(input)) return null;
+  const t: PublishTimings = {};
+  for (const k of publishSeconds) if (number(input[k])) t[k] = input[k];
+  return Object.keys(t).length ? t : null;
+}
+
 export function timingFields(t: Timings | null) {
   const measured =
     seconds.reduce((s, k) => s + (t?.[k] ?? 0), 0) +
@@ -178,6 +188,8 @@ export interface RoundTelemetry {
   actors: ActorSummary[];
   before_learning: number | null;
   background_delivery?: boolean;
+  /** 延后发布的轮次：/publish 写入的后台计时。 */
+  published?: PublishTimings;
 }
 interface ShardObservation {
   node_id: string;
@@ -310,7 +322,7 @@ function learning(t: Timings | null, actors: ActorSummary[]) {
 }
 export function overviewTelemetry(raw: string | null) {
   if (!raw) return null;
-  const { learner, actors, before_learning, background_delivery }: RoundTelemetry = JSON.parse(raw);
+  const { learner, actors, before_learning, background_delivery, published }: RoundTelemetry = JSON.parse(raw);
   const t = learner.timings;
   const verify = t && [t.self_check, ...verification.map((k) => t.verify?.[k])];
   const inTransfer = t && [t.download, t.decompress, t.p2p];
@@ -325,12 +337,14 @@ export function overviewTelemetry(raw: string | null) {
     x = xIn === null && xOut === null ? null : (xIn ?? 0) + (xOut ?? 0);
   // 客户端量了这一轮自己的前台用时，就直接用它，后台交付是另量的一段；旧客户端只报 total，沿用按预领记录推断的算法。
   const measured = t?.foreground !== undefined;
-  const bg = measured ? (t?.background ?? 0) : background_delivery && xOut ? xOut : 0;
+  // 延后发布的轮次（docs/learner-pipeline.md）：/complete 报的打包和首次登记是前台输出传输，后台只算 /publish 报的那部分。
+  const bg = published ? (published.background ?? (published.upload ?? 0) + (published.upload_regrant ?? 0))
+    : measured ? (t?.background ?? 0) : background_delivery && xOut ? xOut : 0;
   const span = measured ? t?.foreground : t?.total;
   // 后台交付只占一个槽位：上一轮还没交付完（含交单后的收尾），这一轮训练完要在这里等它。这段是这一轮真花掉的时间，单独画出来。
   const waitPredecessor = t?.wait_predecessor ?? 0;
-  // 前台用时里没有后台交付的压缩上传。
-  const spent = measured && bg > 0 ? xIn : x;
+  // 前台用时里没有后台交付的压缩上传；延后发布的轮次压缩和首次登记仍在前台。
+  const spent = measured && bg > 0 && !published ? xIn : x;
   const other = span === undefined ? 0 : Math.max(0, span - (v ?? 0) - (spent ?? 0) - (t?.train ?? 0) - waitPredecessor);
   // 新客户端把“其他”拆开报；旧客户端没有这些字段，返回的结构和以前完全一样。
   const split =
@@ -344,7 +358,7 @@ export function overviewTelemetry(raw: string | null) {
           wait: before_learning,
           verify: v,
           train: t.train ?? null,
-          transfer: x === null ? null : bg > 0 ? (xIn ?? 0) : x,
+          transfer: x === null ? null : bg > 0 && !published ? (xIn ?? 0) : x,
           other,
           ...(bg > 0 ? { background_transfer: bg } : {}),
           ...(t.verify_background ? { verify_background: t.verify_background } : {}),
