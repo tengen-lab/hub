@@ -33,7 +33,7 @@ import { issueBlobDownloadUrl } from "./storage";
 import { readEvalReport, recordVerdicts, shardVerdicts, assessEvidence, validEvidence, validReason, type EvalOpponent, type OfferedShard } from "./verification";
 import type { Env, TrainingRunRow, VerificationMode, WorkerRole } from "./types";
 import { activeLadderNodes } from "./public-ladder";
-import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
+import { AUDIT_BATCH_SHARDS, AUDIT_DEFER_MS, auditBatchSql, auditDeferral, deferrable, isVerificationExempt, LEGACY_SHARD_FORMAT, readableShardFormats, readableSql, ROOT_OUTPUTS_MIN_CLIENT_VERSION, ROOT_OUTPUTS_SHARD_FORMAT, settleAudit, trustedShard } from "./shard-audit";
 import { checkUploads, DELTA_ANCHOR_INTERVAL, resolveReplayChunks, type LeaseRef, type UploadRow, MAX_ACTIVE_LEASES_PER_USER } from "./uploads";
 
 const DELTA_MIN_CLIENT_VERSION = 11;
@@ -117,6 +117,10 @@ export async function registerNode(
   },
 ) {
   const now = new Date().toISOString();
+  // 声明了可读格式就按 readableShardFormats 规范化后入库，SQL 直接读 capabilities_json（nodeFormatsSql）时和这里同一结果；没声明的留空，两边都按旧格式。
+  if (body.capabilities && "shard_formats" in body.capabilities) {
+    body = { ...body, capabilities: { ...body.capabilities, shard_formats: readableShardFormats(body.capabilities) } };
+  }
   const minimum = (await env.DB.prepare("SELECT min_client_version FROM service_settings WHERE id = 1").first<number>("min_client_version"))!;
   const version = body.capabilities?.client_version;
   if ((Number.isSafeInteger(version) ? Number(version) : 0) < minimum) return { error: "client_outdated", min_client_version: minimum };
@@ -264,7 +268,7 @@ function pendingLearnShards(db: D1Database, run: Pick<TrainingRunRow, "id" | "ep
      FROM selfplay_shards s
      LEFT JOIN node_comparison_flags f ON f.run_id = s.run_id AND f.node_id = s.node_id
      WHERE s.run_id = ?1 AND s.epoch = ?2 AND s.status = 'pending' AND s.model_round >= ?3
-       AND s.shard_format IN (SELECT value FROM json_each(?7))
+       AND ${readableSql("?7")}
        AND s.id NOT IN (SELECT j.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') j
          WHERE l.run_id = ?1 AND l.role = 'learner' AND l.status = 'leased' AND l.expires_at > ?4)
      ORDER BY s.model_round ASC, s.created_at ASC, s.id
@@ -346,7 +350,7 @@ async function learnInputs(
   fromRound: number,
   toRound: number,
   reference: (key: string) => string,
-  auditors: Set<string> | null = null,
+  auditable: Set<string> | null = null,
   verificationMode: VerificationMode = "all",
   canDeferClient = false,
 ) {
@@ -355,7 +359,7 @@ async function learnInputs(
   for (const sh of rows) {
     // verification 在领任务这一刻定下，随租约冻结；audit 只管旁路抽检的安排，学习节点不再据它判断是否免检。
     const exempt = isVerificationExempt(verificationMode, sh.producer_role);
-    const sidecar = !exempt && deferrable(sh, auditors);
+    const sidecar = !exempt && deferrable(sh, auditable);
     const wire = shardInput(sh, reference(sh.object_key), sidecar || (exempt && canDeferClient), exempt);
     shards.push(wire);
     offered.push({
@@ -586,6 +590,7 @@ export async function leaseNextTask(
   if(Array.isArray(adminRoles))body={...body,roles:body.roles.filter((r)=>adminRoles.includes(r))};
   const clientVersion = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
   const supportsHandover = clientVersion >= HANDOVER_MIN_CLIENT_VERSION;
+  const readerFormats = readableShardFormats(capabilities);
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + CONTACT_TTL_SEC * 1000).toISOString();
@@ -989,7 +994,7 @@ export async function leaseNextTask(
     let cached = auditRowsByRun.get(runId);
     if (!cached) {
       cached = (await env.DB.prepare(auditBatchSql(`${SHARD_COLUMNS}, s.created_at`))
-        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso, JSON.stringify(readableShardFormats(capabilities)))
+        .bind(runId, node.id, Number(identity.profile.role === "admin"), identity.id, nowIso, JSON.stringify(readerFormats))
         .all<AuditShardRow>()).results;
       auditRowsByRun.set(runId, cached);
     }
@@ -1396,7 +1401,7 @@ export async function leaseNextTask(
         }
 
         const { results: pendingShards } = await pendingLearnShards(env.DB, run, minModelRound, nowIso,
-          clientVersion >= PIPELINE_MIN_CLIENT_VERSION, readableShardFormats(capabilities));
+          clientVersion >= PIPELINE_MIN_CLIENT_VERSION, readerFormats);
 
         const pendingRows = pendingShards.reduce((n, shard) => n + shard.rows_count, 0);
         if (isBootstrap || pendingRows >= supply.needed_rows) {
@@ -1408,10 +1413,11 @@ export async function leaseNextTask(
           const uploadResume = isMilestone || targetRound === 1 || releaseSession || await resumeTimerDue(env.DB, run);
           // 受信生产者的分片在评测机有空时延后抽检，学习节点只做 CPU 检查和根前向；免抽检模式下直接跳过事后抽检。
           const canDeferClient = clientVersion >= PIPELINE_MIN_CLIENT_VERSION;
-          const auditors = node.verification_mode === "all" && selectedShards.some(trustedShard)
-            ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
+          const trusted = selectedShards.filter(trustedShard);
+          const auditable = node.verification_mode === "all" && trusted.length
+            ? await auditDeferral(env.DB, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION, trusted) : null;
           const { shards: shardInputs, offered: offeredShards, models, verifyModels } =
-            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditors, node.verification_mode, canDeferClient);
+            await learnInputs(env.DB, run.id, selectedShards, minModelRound, run.current_round, reference, auditable, node.verification_mode, canDeferClient);
           const resumeReplayChunks = !hasLocal && run.latest_resume_key
             ? (
                 await env.DB.prepare(
@@ -1943,9 +1949,10 @@ export async function leaseLookaheadLearn(
   }
   const files = new Set<string>();
   const reference = (key: string) => (files.add(key), key);
-  const auditors = node.verification_mode === "all" && rows.some(trustedShard)
-    ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION) : null;
-  const { shards, offered, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditors, node.verification_mode, true);
+  const trusted = rows.filter(trustedShard);
+  const auditable = node.verification_mode === "all" && trusted.length
+    ? await auditDeferral(db, run, now.getTime(), PIPELINE_MIN_CLIENT_VERSION, trusted) : null;
+  const { shards, offered, verifyModels } = await learnInputs(db, run.id, rows, minModelRound, run.current_round, reference, auditable, node.verification_mode, true);
   const overrides = safeJsonParse(run.config_overrides_json);
   const payload = {
     kind: "learn_round" as const,

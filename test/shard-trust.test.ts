@@ -279,3 +279,31 @@ describe("shard format pairing", () => {
     expect(audit.payload.shards.map((s: any) => [s.shard_id, s.shard_format])).toEqual([[id, 4]]);
   });
 });
+
+describe("audit deferral follows readability", () => {
+  async function scenario(auditorCaps: Record<string, unknown>) {
+    const { ctx, admin, learner, adminActor, reg } = await trustSetup(V17);
+    await setMode(ctx, admin.cookie, "off");
+    await learnRound(ctx, learner);
+    const id = (await playFormat(ctx, adminActor, 4)).lease.lease_id;
+    await setMode(ctx, admin.cookie, "all");
+    await reg("auditor", ["evaluator"], { ...auditorCaps, python_available: true });
+    const l = (await lease(ctx, learner, "learner"))!;
+    expect(l.payload.shards.map((s: any) => s.shard_id)).toEqual([id]);
+    return { ctx, learner, l, id };
+  }
+
+  it("does not defer an audit when the only online auditor cannot read the shard's format", async () => {
+    const { ctx, learner, l, id } = await scenario(V16);
+    expect(l.payload.shards[0]).toMatchObject({ verification: "full", shard_format: 4 });
+    expect(l.payload.shards[0].audit).toBeUndefined();
+    await prepareRound(ctx, learner, l);
+    expect((await complete(ctx, learner, l.lease_id, learnReport(l))).status).toBe(200);
+    expect(await ctx.env.DB.prepare("SELECT audit_status FROM selfplay_shards WHERE id = ?").bind(id).first("audit_status")).toBe("passed");
+  });
+
+  it("defers it when an online auditor declares the format", async () => {
+    const { l } = await scenario(V17);
+    expect(l.payload.shards[0]).toMatchObject({ verification: "full", shard_format: 4, audit: "deferred" });
+  });
+});
