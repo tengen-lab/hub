@@ -2385,11 +2385,22 @@ export async function completeLease(
                   `INSERT OR IGNORE INTO budget_probes
                      (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-                   WHERE NOT EXISTS (
-                     SELECT 1 FROM budget_probes
-                     WHERE run_id = ?1 AND epoch = ?2 AND from_evals = ?7
-                       AND (status IN ('pending', 'running') OR (status = 'completed' AND milestone >= ?11))
-                   )`,
+                   WHERE EXISTS (
+                     SELECT 1 FROM training_runs r
+                     WHERE r.id = ?1 AND r.status = 'active' AND r.auto_scale_budget = 1 AND r.epoch = ?2
+                       AND COALESCE(json_extract(r.config_overrides_json, '$.n_evals_full'), 32) = ?7
+                       AND COALESCE(r.auto_budget_max_evals, 257) >= ?8
+                       AND r.budget_changed_round < ?3
+                   )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM eval_results er
+                       WHERE er.run_id = ?1 AND er.attempt = 1 AND er.status = 'completed' AND er.milestone > ?3
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM budget_probes
+                       WHERE run_id = ?1 AND epoch = ?2 AND from_evals = ?7
+                         AND (status IN ('pending', 'running') OR (status = 'completed' AND milestone >= ?11))
+                     )`,
                 ).bind(run.id, run.epoch, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, probePairs, nowIso, cooldownFloor));
               }
             }
@@ -2448,6 +2459,7 @@ export async function completeLease(
       return { status: 400, body: { error: "invalid_budget_probe_result" } };
     }
     const score = expectedScore;
+    const authoritativePairedLcb = expectedPairedLcb ?? pairedLcb95;
     const epochMatches = Number(payload.epoch) === run.epoch;
     const currM = effectiveEvalsFull(run.config_overrides_json);
     const maxEvals = run.auto_budget_max_evals ?? DEFAULT_MAX_EVALS;
@@ -2460,7 +2472,7 @@ export async function completeLease(
       Number(run.auto_scale_budget ?? 0) === 1 &&
       currM === fromEvals &&
       toEvals <= maxEvals &&
-      shouldPromoteHorizontal(pairs, pairedLcb95);
+      shouldPromoteHorizontal(pairs, authoritativePairedLcb);
 
     const nonPromoteReason = !epochMatches
       ? "rolled_back"
@@ -2482,13 +2494,13 @@ export async function completeLease(
              score = ?5, paired_se = ?6, paired_lcb95 = ?7, wilson_lcb95 = ?8,
              promoted = 0, wall_sec = ?9, reason = ?10, completed_at = ?11
          WHERE id = ?12 AND status = 'running'`,
-      ).bind(games, wins, draws, losses, score, pairedSe, pairedLcb95, wilsonLcb95, wallSec, nonPromoteReason, nowIso, probeId),
+      ).bind(games, wins, draws, losses, score, pairedSe, authoritativePairedLcb, wilsonLcb95, wallSec, nonPromoteReason, nowIso, probeId),
     ];
     if (wantsPromote) {
       const patchJson = JSON.stringify({ n_evals_full: toEvals });
       const scale = budgetRowsScaleFactor(fromEvals, toEvals);
       const pct = (score * 100).toFixed(1);
-      const lcbPct = ((pairedLcb95 ?? 0) * 100).toFixed(1);
+      const lcbPct = ((authoritativePairedLcb ?? 0) * 100).toFixed(1);
       stmts.push(
         db.prepare(
           `UPDATE training_runs
@@ -2510,7 +2522,7 @@ export async function completeLease(
           run.id,
           {
             probe_id: probeId, milestone: probeMilestone, from_evals: fromEvals, to_evals: toEvals,
-            games, wins, draws, losses, score, paired_lcb95: pairedLcb95, scale,
+            games, wins, draws, losses, score, paired_lcb95: authoritativePairedLcb, scale,
           },
           true,
         ),

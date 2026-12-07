@@ -101,9 +101,15 @@ BEGIN
 END;
 
 -- Invalidate pending/running probes and cancel their leases when a run rolls back (epoch increments).
+-- Also clamp budget_changed_round to NEW.current_round so rewinding past the last budget change
+-- does not skip newly re-trained milestones in the current budget era.
 CREATE TRIGGER invalidate_probes_on_rollback AFTER UPDATE OF epoch ON training_runs
 WHEN NEW.epoch > OLD.epoch
 BEGIN
+  UPDATE training_runs
+  SET budget_changed_round = NEW.current_round
+  WHERE id = NEW.id AND budget_changed_round > NEW.current_round;
+
   UPDATE budget_probes
   SET status = 'failed', reason = 'rolled_back', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
   WHERE run_id = NEW.id AND status IN ('pending', 'running');

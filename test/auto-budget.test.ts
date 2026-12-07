@@ -494,15 +494,39 @@ describe("auto-budget D1 orchestration and EMA rescaling", () => {
     const staleSubmit = await complete(ctx, ev, l2!.lease_id, validReport);
     expect(staleSubmit.status).toBe(409);
 
-    // 3) Rollback epoch increment isolates unique key so re-training milestone 32 can enqueue a fresh probe.
-    await db.prepare("UPDATE training_runs SET epoch = 1 WHERE id = ?").bind(run.id).run();
+    // 3) Rollback epoch increment clamps budget_changed_round to current_round and isolates unique key.
+    await db.prepare("UPDATE training_runs SET epoch = 1, current_round = 16 WHERE id = ?").bind(run.id).run();
+    const afterRbRun = await db.prepare("SELECT budget_changed_round FROM training_runs WHERE id = ?")
+      .bind(run.id).first<{ budget_changed_round: number }>();
+    expect(afterRbRun?.budget_changed_round).toBe(16);
     await db.prepare(
       `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
-       VALUES (?, 1, 32, ?, ?, ?, 49, 65, 16, ?)`,
+       VALUES (?, 1, 32, ?, ?, ?, 49, 65, 50, ?)`,
     ).bind(run.id, up!.id, up!.sha256, up!.size_bytes, nowIso).run();
     const freshRow = await db.prepare("SELECT status FROM budget_probes WHERE run_id = ? AND epoch = 1 AND milestone = 32")
       .bind(run.id).first<{ status: string }>();
     expect(freshRow?.status).toBe("pending");
+
+    // 3b) Recomputed LCB95 (not client-rounded 0.501) governs the 50% promotion boundary.
+    const l3 = await lease(ctx, ev, "evaluator");
+    expect(l3?.payload.kind).toBe("eval_budget_probe");
+    const edgeResp = await complete(ctx, ev, l3!.lease_id, {
+      kind: "budget_probe_done",
+      games: 100,
+      pairs: 50,
+      wins: 20,
+      draws: 72,
+      losses: 8,
+      score: 0.56,
+      paired_se: 0.03681171,
+      paired_lcb95: 0.501, // within 2e-3 of 0.49945, but recomputed LCB95 <= 0.50 must NOT promote
+      wilson_lcb95: wilsonOneSidedLcb95(56, 100),
+      wall_sec: 4.0,
+    });
+    expect(edgeResp.status).toBe(200);
+    const edgeJson = (await edgeResp.json()) as { promoted: boolean; to_evals: number };
+    expect(edgeJson.promoted).toBe(false);
+    expect(edgeJson.to_evals).toBe(49);
 
     // 4) Unsupported game (othello8) rejects auto_scale_budget=true with 400.
     const oth = await ctx.request("/api/v1/admin/runs", {
