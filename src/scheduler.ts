@@ -13,21 +13,21 @@ import {
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import {
-  DEFAULT_CONSECUTIVE_SATURATED_K,
   DEFAULT_MAX_EVALS,
-  DEFAULT_MIN_LONGITUDINAL_GAMES,
   Z95_ONE_SIDED,
   budgetRowsScaleFactor,
-  checkLongitudinalSaturation,
-  defaultProbePairs,
   effectiveEvalsFull,
-  maxProbePairs,
-  nextBudgetOnGrid,
   shouldPromoteHorizontal,
-  summarizeInternalMilestone,
   supportsBudgetProbe,
   wilsonOneSidedLcb95,
 } from "./auto-budget";
+import {
+  evalSliceId,
+  finalizeReadySlicedEvaluations,
+  maybeBudgetProbeStatement,
+  tryFinalizeSlicedEvaluation,
+  type SliceResultCache,
+} from "./eval-slices";
 import type { EvalMatch } from "./strength";
 import { TARGET_SHARD_SEC, learnerCanPlay, neededRows, learnerGapEvals, learnerRetryDelay, retryDelay } from "./dispatch";
 import {
@@ -70,6 +70,7 @@ const expireLease = "UPDATE task_leases SET status='expired',payload_json='{}',c
 export async function sweepExpiredLeases(db: D1Database): Promise<void> {
   const now = new Date().toISOString();
   await db.prepare(expireLease + "user_id IN (SELECT user_id FROM user_profiles) AND expires_at<=?").bind(now,now).run();
+  await finalizeReadySlicedEvaluations(db, now);
 }
 
 export interface AccountPeer {
@@ -731,6 +732,10 @@ export async function leaseNextTask(
         OR (status = 'completed' AND EXISTS (
           SELECT 1 FROM eval_results e WHERE e.run_id = training_runs.id AND e.rejections < 3 AND e.status IN ('pending', 'awaiting_verification')
         ))
+        OR (status = 'completed' AND EXISTS (
+          SELECT 1 FROM eval_results e JOIN eval_slices s ON s.evaluation_id = e.id
+          WHERE e.run_id = training_runs.id AND e.status = 'running' AND s.rejections < 3 AND s.status IN ('pending', 'awaiting_verification')
+        ))
         OR (status = 'completed' AND ?1 AND EXISTS (
           SELECT 1 FROM selfplay_shards s WHERE s.run_id = training_runs.id AND s.audit_status = 'pending'
         ))
@@ -1043,14 +1048,46 @@ export async function leaseNextTask(
       files.add(key);
       return key;
     };
+    type MaterializedSliceInput = {
+      id: string;
+      slice_index: number;
+      opponent_milestone: number;
+      opponent_sha256: string;
+      opponent_key: string;
+      pairs: number;
+    };
     const grant = async (payload: DispatchPayload, role: WorkerRole, modelRound: number | null,
-      milestone: number | null, { evalId = null, probeId = null, opponentsJson = "[]", needsPairs = false, actorEstimatedRows = null, preemptSession = false, maxEvalConcurrency = null, offeredShards }: {
-        evalId?: number | null; probeId?: number | null; opponentsJson?: string; needsPairs?: boolean; actorEstimatedRows?: number | null; preemptSession?: boolean; maxEvalConcurrency?: number | null; offeredShards?: OfferedShard[];
+      milestone: number | null, {
+        evalId = null,
+        evalSliceId: sliceId = null,
+        materializeSlices = null,
+        allOpponentsJson = null,
+        probeId = null,
+        opponentsJson = "[]",
+        needsPairs = false,
+        actorEstimatedRows = null,
+        preemptSession = false,
+        maxEvalConcurrency = null,
+        offeredShards,
+      }: {
+        evalId?: number | null;
+        evalSliceId?: string | null;
+        materializeSlices?: MaterializedSliceInput[] | null;
+        allOpponentsJson?: string | null;
+        probeId?: number | null;
+        opponentsJson?: string;
+        needsPairs?: boolean;
+        actorEstimatedRows?: number | null;
+        preemptSession?: boolean;
+        maxEvalConcurrency?: number | null;
+        offeredShards?: OfferedShard[];
       } = {}) => {
       const leaseId = `lease_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
       const kind = payload.kind;
       const leaseExpiresIso = kind === "learn_round" ? learnExpiresIso : expiresIso;
       const evalState = kind === "verify_eval" ? "awaiting_verification" : kind === "eval_milestone" ? "pending" : null;
+      const isMaterializing = Boolean(sliceId && materializeSlices && materializeSlices.length > 0);
+      const isExistingSlice = Boolean(sliceId && !isMaterializing);
       const stored = {
         ...(parent ? { parent, reply: payload } : {}),
         ...(discardSessions.length > 0 ? { discard_sessions: discardSessions } : {}),
@@ -1074,9 +1111,9 @@ export async function leaseNextTask(
       const db = env.DB;
       const stmts = [db.prepare(
         `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, milestone,
-            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, probe_id, driver,task_kind,wait_reason,versions_json)
+            payload_json, leased_at, heartbeat_at, expires_at, evaluation_id, eval_slice_id, probe_id, driver,task_kind,wait_reason,versions_json)
          SELECT ?1, r.id, n.id, p.user_id, ?2, 'leased', ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-           strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?7, ?13, ?24, ?10, ?12, n.wait_reason, ?17
+           strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?7, ?13, ?25, ?24, ?10, ?12, n.wait_reason, ?17
          FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
          WHERE n.current_lease_id IS ?18 AND (?19 IS NULL OR n.idle_next_json->>'$.parent' IS NOT ?19)
            AND r.id = ?8 AND r.epoch = json_extract(?5, '$.epoch') AND n.id = ?9 AND n.status <> 'quarantined' AND p.approval_status = 'approved'
@@ -1096,14 +1133,30 @@ export async function leaseNextTask(
              WHERE s.id IS NULL OR s.run_id IS NOT r.id OR s.status <> 'consumed' OR s.audit_status IS NOT 'pending'
                OR s.id IN (SELECT k.value->>'$.shard_id' FROM task_leases l, json_each(l.payload_json, '$.shards') k
                  WHERE l.run_id = r.id AND l.task_kind = 'verify_shards' AND l.status = 'leased' AND l.expires_at > ?6)))
-           AND (?11 IS NULL OR EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11
-             AND (?20 = '[]' OR json_type(n.capabilities_json,'$.internal_eval') = 'true')
-             AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
-             AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
-               AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
-           AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (SELECT COUNT(*) FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running') < ?23)
+           AND (?11 IS NULL OR (
+             (NOT ?26 AND EXISTS (SELECT 1 FROM eval_results e WHERE e.id = ?13 AND e.rejections < 3 AND e.status = ?11 AND e.slice_count = 0
+               AND (?20 = '[]' OR json_type(n.capabilities_json,'$.internal_eval') = 'true')
+               AND (NOT ?21 OR json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true')
+               AND (?12 <> 'verify_eval' OR (e.opponents_json = ?20 AND EXISTS (SELECT 1 FROM uploads u WHERE u.id = e.report_key
+                 AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed')))))
+             OR
+             (?26 AND EXISTS (SELECT 1 FROM eval_slices s JOIN eval_results e ON e.id = s.evaluation_id
+               WHERE s.id = ?25 AND s.evaluation_id = ?13 AND e.status = 'running' AND e.slice_count > 0
+                 AND s.rejections < 3 AND s.status = ?11
+                 AND json_type(n.capabilities_json,'$.internal_eval') = 'true'
+                 AND json_type(n.capabilities_json,'$.eval_opponent_pairs') = 'true'
+                 AND (?12 <> 'verify_eval' OR EXISTS (SELECT 1 FROM uploads u WHERE u.id = s.report_key
+                   AND u.sha256 = json_extract(?5, '$.report_download.sha256') AND u.status = 'committed'))))
+           ))
+           AND (?12 <> 'eval_milestone' OR ?23 IS NULL OR (
+             SELECT COUNT(*) FROM task_leases active_ev
+             WHERE active_ev.run_id = r.id AND active_ev.task_kind = 'eval_milestone'
+               AND active_ev.status = 'leased' AND active_ev.expires_at > ?6
+           ) < ?23)
            AND (?24 IS NULL OR (r.auto_scale_budget = 1
-             AND NOT EXISTS (SELECT 1 FROM eval_results er WHERE er.run_id = r.id AND er.status = 'running')
+             AND NOT EXISTS (SELECT 1 FROM eval_results er WHERE er.run_id = r.id AND er.slice_count = 0 AND er.status = 'running')
+             AND NOT EXISTS (SELECT 1 FROM task_leases active_ev WHERE active_ev.run_id = r.id AND active_ev.task_kind = 'eval_milestone'
+               AND active_ev.status = 'leased' AND active_ev.expires_at > ?6)
              AND NOT EXISTS (SELECT 1 FROM budget_probes bp2 WHERE bp2.run_id = r.id AND bp2.status = 'running')
              AND EXISTS (SELECT 1 FROM budget_probes bp WHERE bp.id = ?24 AND bp.status = 'pending'
                AND bp.epoch = r.epoch AND bp.milestone > r.budget_changed_round
@@ -1121,11 +1174,44 @@ export async function leaseNextTask(
                SELECT 1 FROM task_leases l WHERE l.run_id = r.id AND l.role = 'learner' AND l.status = 'leased'
                  AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'))) RETURNING leased_at`,
       ).bind(leaseId, role, modelRound, milestone, JSON.stringify(stored), nowIso, leaseExpiresIso, run.id,
-        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency, probeId), db.prepare(
+        node.id, driver, evalState, kind, evalId, supply.limit_rows, run.session_node, run.session_id, JSON.stringify(versions(capabilities)), previous, parent, opponentsJson, Number(needsPairs), Number(preemptSession), maxEvalConcurrency, probeId, sliceId, Number(isExistingSlice)), db.prepare(
         `UPDATE worker_nodes SET status = 'online', current_run_id = ?, current_role = ?, current_lease_id=?, idle_next_json=NULL, dispatch_json=?, last_seen_at = CASE WHEN last_seen_at<=? THEN ? ELSE last_seen_at END, wait_reason=NULL
          WHERE id = ? AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?)`,
       ).bind(run.id, role, leaseId, requestInfo, seenBefore, nowIso, node.id, leaseId)];
-      if (evalState) {
+      if (evalState && isMaterializing && materializeSlices) {
+        stmts.push(
+          db.prepare(
+            `UPDATE eval_results
+             SET status = 'running', slice_count = ?1, opponents_json = ?2
+             WHERE id = ?3 AND status = 'pending' AND slice_count = 0
+               AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?4)`,
+          ).bind(materializeSlices.length, allOpponentsJson ?? opponentsJson, evalId, leaseId),
+          db.prepare(
+            `INSERT INTO eval_slices
+               (id, evaluation_id, slice_index, opponent_milestone, opponent_sha256, opponent_key, pairs, status, node_id, user_id, created_at)
+             SELECT j.value->>'$.id', ?1, CAST(j.value->>'$.slice_index' AS INTEGER),
+                    CAST(j.value->>'$.opponent_milestone' AS INTEGER),
+                    j.value->>'$.opponent_sha256', j.value->>'$.opponent_key',
+                    CAST(j.value->>'$.pairs' AS INTEGER),
+                    CASE WHEN j.value->>'$.id' = ?2 THEN 'running' ELSE 'pending' END,
+                    CASE WHEN j.value->>'$.id' = ?2 THEN ?3 ELSE NULL END,
+                    CASE WHEN j.value->>'$.id' = ?2 THEN ?4 ELSE NULL END,
+                    ?5
+             FROM json_each(?6) j
+             WHERE EXISTS (SELECT 1 FROM task_leases WHERE id = ?7)`,
+          ).bind(evalId, sliceId, node.id, identity.id, nowIso, JSON.stringify(materializeSlices), leaseId),
+        );
+      } else if (evalState && isExistingSlice && sliceId) {
+        stmts.push(
+          db.prepare(
+            `UPDATE eval_slices
+             SET status = ?1,
+                 node_id = CASE WHEN ?1 = 'running' THEN ?2 ELSE node_id END,
+                 user_id = CASE WHEN ?1 = 'running' THEN ?3 ELSE user_id END
+             WHERE id = ?4 AND status = ?5 AND EXISTS (SELECT 1 FROM task_leases WHERE id = ?6)`,
+          ).bind(kind === "verify_eval" ? "verifying" : "running", node.id, identity.id, sliceId, evalState, leaseId),
+        );
+      } else if (evalState) {
         stmts.push(db.prepare(
           `UPDATE eval_results SET status = ?1, node_id = CASE WHEN ?1 = 'running' THEN ?2 ELSE node_id END,
              user_id = CASE WHEN ?1 = 'running' THEN ?3 ELSE user_id END,
@@ -1174,6 +1260,239 @@ export async function leaseNextTask(
       const skipEvalVerify = !verify && isVerificationExempt(node.verification_mode, identity.profile.role);
       const canAssignPairs = !verify && Boolean(engine) && run.arm !== SMOKE_ARM &&
         (skipEvalVerify || (opponentPairs && wantedRoles.has("learner")) || Boolean(await hasOtherVerifier(true, true)));
+
+      type EvalPlanContext = {
+        activeEvalCount: number;
+        pendingEvalCount: number;
+        cluster: Awaited<ReturnType<typeof getRunCluster>>;
+        evalRate: Map<string, number>;
+        ladderIds: Set<string>;
+      };
+      let evalPlanCtx: EvalPlanContext | null = null;
+      const getEvalPlanContext = async (): Promise<EvalPlanContext> => {
+        if (evalPlanCtx) return evalPlanCtx;
+        const [evalCounts, cluster, evalSpeeds, ladderNow] = await Promise.all([
+          env.DB.prepare(
+            `SELECT
+               (SELECT COUNT(*) FROM task_leases
+                WHERE run_id = ?1 AND task_kind = 'eval_milestone' AND status = 'leased' AND expires_at > ?2) AS running,
+               (SELECT COUNT(*) FROM eval_results
+                WHERE run_id = ?1 AND status = 'pending' AND slice_count = 0 AND rejections < 3) +
+               (SELECT COUNT(*) FROM eval_slices s JOIN eval_results er ON er.id = s.evaluation_id
+                WHERE er.run_id = ?1 AND er.status = 'running' AND er.slice_count > 0
+                  AND s.status = 'pending' AND s.rejections < 3) AS pending`,
+          ).bind(run.id, nowIso).first<{ running: number | null; pending: number | null }>(),
+          getRunCluster(cand, true),
+          // 评测代价要用各机器实测的评测速度（同棋种近 7 天，兼容未切片父行与已完成切片）和谁在下公开天梯。
+          env.DB.prepare(
+            `SELECT node_id, SUM(evals) AS evals, SUM(run) AS run FROM (
+               SELECT e.node_id,
+                      json_extract(e.eval_telemetry,'$.timings.evals') AS evals,
+                      json_extract(e.eval_telemetry,'$.timings.run') AS run
+               FROM eval_results e JOIN training_runs r ON r.id = e.run_id
+               WHERE r.game = ?1 AND e.slice_count = 0 AND e.completed_at >= ?2 AND e.eval_telemetry IS NOT NULL
+               UNION ALL
+               SELECT s.node_id,
+                      json_extract(s.eval_telemetry,'$.timings.evals') AS evals,
+                      json_extract(s.eval_telemetry,'$.timings.run') AS run
+               FROM eval_slices s
+               JOIN eval_results e ON e.id = s.evaluation_id
+               JOIN training_runs r ON r.id = e.run_id
+               WHERE r.game = ?1 AND s.status = 'completed' AND s.completed_at >= ?2 AND s.eval_telemetry IS NOT NULL
+             ) GROUP BY node_id`,
+          ).bind(run.game, new Date(now.getTime() - 7 * 86400_000).toISOString())
+            .all<{ node_id: string; evals: number | null; run: number | null }>(),
+          activeLadderNodes(env.DB, nowIso),
+        ]);
+        const evalRate = new Map(
+          evalSpeeds.results
+            .filter((s) => s.node_id && s.evals && s.run && s.run > 0)
+            .map((s) => [s.node_id, s.evals! / s.run!]),
+        );
+        const ladderIds = new Set([...ladderNow.values()].filter((l) => l.dedicated_games > 0).map((l) => l.node_id));
+        evalPlanCtx = {
+          activeEvalCount: Number(evalCounts?.running ?? 0),
+          pendingEvalCount: Number(evalCounts?.pending ?? 0),
+          cluster,
+          evalRate,
+          ladderIds,
+        };
+        return evalPlanCtx;
+      };
+      const decideEvalPlan = async (opts: {
+        createdAt: string;
+        attempt: number;
+        lastRejectedNode: string | null;
+        originalNodeId: string | null;
+        canRunInternalOnly: boolean;
+        sliced: boolean;
+        pendingOverride?: number;
+      }): Promise<{ allow: boolean; maxConcurrency: number | null }> => {
+        if (verify || run.status !== "active") return { allow: true, maxConcurrency: null };
+        const ctx = await getEvalPlanContext();
+        const evalNodes: ClusterNode[] = ctx.cluster.nodes.map((n) => {
+          const canRunForTarget =
+            n.can_evaluate &&
+            n.roles.includes("evaluator") &&
+            (opts.sliced
+              ? n.internal_eval && n.eval_opponent_pairs
+              : !engine || n.can_play_external || (opts.canRunInternalOnly && n.internal_eval && n.eval_opponent_pairs)) &&
+            (n.id === node.id || opts.lastRejectedNode !== n.id) &&
+            (opts.attempt === 1 || opts.originalNodeId !== n.id);
+          return {
+            ...n,
+            can_evaluate_current: canRunForTarget,
+            eval_rate: ctx.evalRate.get(n.id) ?? null,
+            ladder: ctx.ladderIds.has(n.id),
+          };
+        });
+        const selfNode = evalNodes.find((n) => n.id === node.id);
+        if (!selfNode) return { allow: true, maxConcurrency: null };
+        const evalPlan = planEvaluation({
+          ladderNodeCount: ctx.ladderIds.size,
+          pendingSec: Math.max(0, (now.getTime() - Date.parse(opts.createdAt)) / 1000),
+          requestingNode: selfNode,
+          allNodes: evalNodes,
+          runStatus: run.status,
+          activeEvalCount: ctx.activeEvalCount,
+          pendingEvalCount: opts.pendingOverride ?? ctx.pendingEvalCount,
+          rowsPerRound: Math.ceil(run.samples_per_round / Math.max(1, run.reuse)),
+          roundSeconds: run.round_seconds,
+          priors: ctx.cluster.priors,
+          reservedLearnerId: ctx.cluster.learnerPlan.bestNodeId,
+          currentRunId: run.id,
+          sliced: opts.sliced,
+        });
+        if (ctx.activeEvalCount >= evalPlan.maxConcurrency) {
+          return { allow: false, maxConcurrency: evalPlan.maxConcurrency };
+        }
+        if (opts.attempt === 1 && evalPlan.shouldYield) {
+          return { allow: false, maxConcurrency: evalPlan.maxConcurrency };
+        }
+        return { allow: true, maxConcurrency: evalPlan.maxConcurrency };
+      };
+
+      let sawPendingSlices = false;
+      const trySliceDispatch = async () => {
+        if (!internalEval || !opponentPairs) return null;
+        if (!verify && !canAssignPairs) return null;
+        const slices = (await env.DB.prepare(
+          `SELECT s.id, s.evaluation_id, s.slice_index, s.opponent_milestone, s.opponent_sha256, s.opponent_key, s.pairs,
+                  s.report_key, s.created_at, s.last_rejected_node,
+                  e.milestone, e.attempt, e.checkpoint_key, e.checkpoint_sha256, e.checkpoint_size, e.created_at AS eval_created_at,
+                  ru.size_bytes AS report_size, ru.sha256 AS report_sha256,
+                  ou.size_bytes AS opponent_size
+           FROM eval_slices s
+           JOIN eval_results e ON e.id = s.evaluation_id
+           JOIN uploads ou ON ou.id = s.opponent_key AND ou.sha256 = s.opponent_sha256 AND ou.status = 'committed' AND ou.deleting = 0 AND ou.invalidated = 0
+           LEFT JOIN uploads ru ON ru.id = s.report_key
+           WHERE e.run_id = ?1 AND e.status = 'running' AND e.slice_count > 0 AND e.checkpoint_key IS NOT NULL
+             AND s.status = ?2 AND s.rejections < 3
+             AND (?3 OR (NOT ?7 AND s.last_rejected_node IS NOT ?4) OR NOT EXISTS (
+               SELECT 1 FROM eligible_evaluators other JOIN worker_nodes peer ON peer.id = other.id
+               WHERE other.id <> ?4 AND other.last_seen_at >= ?5
+                 AND json_type(other.capabilities_json, '$.internal_eval') = 'true'
+                 AND json_type(other.capabilities_json, '$.eval_opponent_pairs') = 'true'
+                 AND (peer.dispatch_json IS NULL OR ('evaluator' IN (SELECT value FROM json_each(peer.dispatch_json, '$.roles')) AND
+                   COALESCE(peer.dispatch_json->>'$.run_id', e.run_id) = e.run_id AND peer.dispatch_json->>'$.driver' = ?8 AND
+                   e.run_id NOT IN (SELECT value FROM json_each(COALESCE(peer.dispatch_json->'$.exclude_runs', '[]'))) AND
+                   (json_array_length(peer.dispatch_json, '$.games') = 0 OR ?6 IN (SELECT value FROM json_each(peer.dispatch_json, '$.games')))))
+                 AND (COALESCE(json_array_length(other.capabilities_json, '$.supported_games'), 0) = 0 OR
+                   ?6 IN (SELECT value FROM json_each(other.capabilities_json, '$.supported_games')))
+             ))
+           ORDER BY e.milestone ASC, s.slice_index ASC
+           LIMIT 4`,
+        ).bind(run.id, verify ? "awaiting_verification" : "pending", Number(verify), node.id,
+          onlineSince(now.getTime()), run.game, Number(holding), driver).all<{
+          id: string;
+          evaluation_id: number;
+          slice_index: number;
+          opponent_milestone: number;
+          opponent_sha256: string;
+          opponent_key: string;
+          pairs: number;
+          report_key: string | null;
+          created_at: string;
+          last_rejected_node: string | null;
+          milestone: number;
+          attempt: number;
+          checkpoint_key: string;
+          checkpoint_sha256: string;
+          checkpoint_size: number;
+          eval_created_at: string;
+          report_size: number | null;
+          report_sha256: string | null;
+          opponent_size: number;
+        }>()).results;
+        if (!slices.length) return null;
+        sawPendingSlices = true;
+        if (verify && holding && await hasOtherVerifier(true, true, true)) return null;
+        const first = slices[0];
+        const plan = await decideEvalPlan({
+          createdAt: first.eval_created_at,
+          attempt: first.attempt,
+          lastRejectedNode: first.last_rejected_node,
+          originalNodeId: null,
+          canRunInternalOnly: true,
+          sliced: true,
+        });
+        if (!plan.allow) return null;
+        for (const s of slices) {
+          if (verify && (!s.report_key || s.report_size == null || !s.report_sha256)) continue;
+          files.clear();
+          const singleOppJson = JSON.stringify([
+            { milestone: s.opponent_milestone, sha256: s.opponent_sha256, object_key: s.opponent_key, pairs: s.pairs },
+          ]);
+          const payload = {
+            kind: verify ? "verify_eval" : "eval_milestone",
+            run: toRunSummary(run),
+            milestone: s.milestone,
+            checkpoint_download: {
+              url: reference(s.checkpoint_key),
+              sha256: s.checkpoint_sha256,
+              size_bytes: s.checkpoint_size,
+              filename: `model_r${s.milestone}.pt`,
+            },
+            ...(verify && s.report_key
+              ? {
+                  report_download: {
+                    url: reference(s.report_key),
+                    size_bytes: s.report_size!,
+                    sha256: s.report_sha256!,
+                    filename: "report.json",
+                  },
+                }
+              : {}),
+            opponents: [
+              {
+                milestone: s.opponent_milestone,
+                pairs: s.pairs,
+                checkpoint_download: {
+                  url: reference(s.opponent_key),
+                  sha256: s.opponent_sha256,
+                  size_bytes: s.opponent_size,
+                  filename: `model_r${s.opponent_milestone}.pt`,
+                },
+              },
+            ],
+            config_overrides: overrides,
+          };
+          const res = await grant(payload, verify ? "learner" : "evaluator", null, s.milestone, {
+            evalId: s.evaluation_id,
+            evalSliceId: s.id,
+            opponentsJson: singleOppJson,
+            needsPairs: true,
+            maxEvalConcurrency: verify ? null : plan.maxConcurrency,
+          });
+          if (res) return res;
+          files.clear();
+        }
+        return null;
+      };
+
+      const sliceRes = await trySliceDispatch();
+      if (sliceRes) return sliceRes;
+
       const internalOnly = `(?12 AND e.attempt=1 AND EXISTS (
         SELECT 1 FROM eval_results prior JOIN uploads u ON u.id=prior.checkpoint_key
         WHERE prior.run_id=e.run_id AND prior.milestone<e.milestone AND prior.attempt=1
@@ -1186,7 +1505,7 @@ export async function leaseNextTask(
                 ) ELSE NULL END AS original_node_id
          FROM eval_results e
          LEFT JOIN uploads u ON e.report_key = u.id
-         WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.rejections < 3 AND
+         WHERE e.run_id = ?1 AND e.checkpoint_key IS NOT NULL AND e.status = ?2 AND e.slice_count = 0 AND e.rejections < 3 AND
            (NOT ?3 OR ?10 OR e.opponents_json = '[]') AND
            (NOT ?3 OR ?11 OR NOT EXISTS (SELECT 1 FROM json_each(e.opponents_json) o WHERE o.value->>'$.pairs' IS NOT NULL)) AND
            (?3 OR ?13 OR (?11 AND ${internalOnly})) AND
@@ -1222,7 +1541,7 @@ export async function leaseNextTask(
       }>();
       if (!e) {
         const canRunProbe = identity.profile.role === "admin" || skipEvalVerify;
-        if (!verify && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && supportsBudgetProbe(run.game) && canRunProbe && Boolean(capabilities.budget_probe)) {
+        if (!verify && !sawPendingSlices && run.status === "active" && Number(run.auto_scale_budget ?? 0) === 1 && supportsBudgetProbe(run.game) && canRunProbe && Boolean(capabilities.budget_probe)) {
           const currM = effectiveEvalsFull(run.config_overrides_json);
           // Retire any pending probe whose checkpoint was deleted/invalidated so future milestones aren't blocked.
           await env.DB.prepare(
@@ -1262,94 +1581,13 @@ export async function leaseNextTask(
         }
         continue;
       }
-      let maxEvalConcurrency: number | null = null;
-      if (!verify && run.status === "active") {
-        const evalCounts = await env.DB.prepare(
-          `SELECT SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
-                  SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending
-           FROM eval_results
-           WHERE run_id = ? AND status IN ('running', 'pending') AND rejections < 3`,
-        )
-          .bind(run.id)
-          .first<{ running: number | null; pending: number | null }>();
-        const activeEvalCount = Number(evalCounts?.running ?? 0);
-        const pendingEvalCount = Number(evalCounts?.pending ?? 0);
-        const cluster = await getRunCluster(cand, true);
-        let canRunInternalOnly = false;
-        if (
-          engine &&
-          run.game === "xiangqi" &&
-          e.attempt === 1 &&
-          run.arm !== SMOKE_ARM &&
-          canAssignPairs &&
-          cluster.nodes.some(
-            (n) => n.id !== node.id && !n.can_play_external && n.internal_eval && n.eval_opponent_pairs,
-          )
-        ) {
-          const hasPrior = await env.DB.prepare(
-            `SELECT 1 FROM eval_results prior JOIN uploads u ON u.id = prior.checkpoint_key
-             WHERE prior.run_id = ?1 AND prior.milestone < ?2 AND prior.attempt = 1
-               AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
-             LIMIT 1`,
-          )
-            .bind(run.id, e.milestone)
-            .first();
-          canRunInternalOnly = Boolean(hasPrior);
-        }
-        const evalNodes: ClusterNode[] = cluster.nodes.map((n) => {
-          const canRunForMilestone =
-            n.can_evaluate &&
-            n.roles.includes("evaluator") &&
-            (!engine || n.can_play_external || (canRunInternalOnly && n.internal_eval && n.eval_opponent_pairs)) &&
-            (n.id === node.id || e.last_rejected_node !== n.id) &&
-            (e.attempt === 1 || e.original_node_id !== n.id);
-          return { ...n, can_evaluate_current: canRunForMilestone };
-        });
-        // 评测代价要用各机器实测的评测速度（同棋种近 7 天）和谁在下公开天梯。
-        const [evalSpeeds, ladderNow] = await Promise.all([
-          env.DB.prepare(
-            `SELECT e.node_id, SUM(json_extract(e.eval_telemetry,'$.timings.evals')) AS evals,
-                    SUM(json_extract(e.eval_telemetry,'$.timings.run')) AS run
-             FROM eval_results e JOIN training_runs r ON r.id = e.run_id
-             WHERE r.game = ?1 AND e.completed_at >= ?2 AND e.eval_telemetry IS NOT NULL
-             GROUP BY e.node_id`,
-          ).bind(run.game, new Date(now.getTime() - 7 * 86400_000).toISOString())
-            .all<{ node_id: string; evals: number | null; run: number | null }>(),
-          activeLadderNodes(env.DB, nowIso),
-        ]);
-        const evalRate = new Map(evalSpeeds.results.filter((s) => s.node_id && s.evals && s.run && s.run > 0).map((s) => [s.node_id, s.evals! / s.run!]));
-        const ladderIds = new Set([...ladderNow.values()].filter((l) => l.dedicated_games > 0).map((l) => l.node_id));
-        for (const n of evalNodes) {
-          n.eval_rate = evalRate.get(n.id) ?? null;
-          n.ladder = ladderIds.has(n.id);
-        }
-        const selfNode = evalNodes.find((n) => n.id === node.id);
-        if (selfNode) {
-          const evalPlan = planEvaluation({
-            ladderNodeCount: ladderIds.size,
-            pendingSec: Math.max(0, (now.getTime() - Date.parse(e.created_at)) / 1000),
-            requestingNode: selfNode,
-            allNodes: evalNodes,
-            runStatus: run.status,
-            activeEvalCount,
-            pendingEvalCount,
-            rowsPerRound: Math.ceil(run.samples_per_round / Math.max(1, run.reuse)),
-            roundSeconds: run.round_seconds,
-            priors: cluster.priors,
-            reservedLearnerId: cluster.learnerPlan.bestNodeId,
-            currentRunId: run.id,
-          });
-          maxEvalConcurrency = evalPlan.maxConcurrency;
-          if (activeEvalCount >= evalPlan.maxConcurrency) continue;
-          if (e.attempt === 1 && evalPlan.shouldYield) continue;
-        }
-      }
       const assigned = JSON.parse(e.opponents_json) as EvalOpponent[];
       const assignedPairs = assigned.some(o => o.pairs !== undefined);
       if (verify && holding && await hasOtherVerifier(assigned.length > 0, assignedPairs, true)) continue;
 
       type OpponentFile = EvalOpponent & { size_bytes: number };
       let opponents: OpponentFile[] = [];
+      let hasPriorCheckpoint = false;
       if (verify && assigned.length) {
         const downloads = (await env.DB.prepare(
           `SELECT u.size_bytes
@@ -1367,6 +1605,7 @@ export async function leaseNextTask(
            WHERE e.run_id=?1 AND e.milestone<?2 AND e.attempt=1 AND u.status='committed' AND u.deleting=0 AND u.invalidated=0
            ORDER BY e.milestone DESC LIMIT ?3`,
         ).bind(run.id, e.milestone, newFormat ? 10 : 4).all<OpponentFile>()).results;
+        hasPriorCheckpoint = prior.length > 0;
         if (newFormat && prior.length) {
           const history = (await env.DB.prepare(
             `SELECT e.milestone, m.value->>'$.opponent_milestone' AS opponent,
@@ -1384,8 +1623,111 @@ export async function leaseNextTask(
       }
       const needsPairs = opponents.some(o => o.pairs !== undefined);
       if (!verify && !canPlayExternal && !needsPairs) continue;
+      const useSlices = !verify && run.game === "xiangqi" && e.attempt === 1 && run.arm !== SMOKE_ARM && needsPairs && opponents.length > 1;
+
+      let maxEvalConcurrency: number | null = null;
+      if (!verify && run.status === "active") {
+        let canRunInternalOnly = useSlices || (needsPairs && run.game === "xiangqi" && e.attempt === 1);
+        if (
+          !canRunInternalOnly &&
+          engine &&
+          run.game === "xiangqi" &&
+          e.attempt === 1 &&
+          run.arm !== SMOKE_ARM &&
+          canAssignPairs
+        ) {
+          const ctx = await getEvalPlanContext();
+          if (ctx.cluster.nodes.some((n) => n.id !== node.id && !n.can_play_external && n.internal_eval && n.eval_opponent_pairs)) {
+            if (hasPriorCheckpoint) {
+              canRunInternalOnly = true;
+            } else {
+              const hasPrior = await env.DB.prepare(
+                `SELECT 1 FROM eval_results prior JOIN uploads u ON u.id = prior.checkpoint_key
+                 WHERE prior.run_id = ?1 AND prior.milestone < ?2 AND prior.attempt = 1
+                   AND u.status = 'committed' AND u.deleting = 0 AND u.invalidated = 0
+                 LIMIT 1`,
+              ).bind(run.id, e.milestone).first();
+              canRunInternalOnly = Boolean(hasPrior);
+            }
+          }
+        }
+        const ctx = await getEvalPlanContext();
+        const plan = await decideEvalPlan({
+          createdAt: e.created_at,
+          attempt: e.attempt,
+          lastRejectedNode: e.last_rejected_node,
+          originalNodeId: e.original_node_id,
+          canRunInternalOnly,
+          sliced: useSlices,
+          pendingOverride: useSlices ? Math.max(ctx.pendingEvalCount, opponents.length) : undefined,
+        });
+        maxEvalConcurrency = plan.maxConcurrency;
+        if (!plan.allow) continue;
+      }
+
       const opponentsJson = verify ? e.opponents_json : JSON.stringify(opponents.map(({ milestone, sha256, object_key, pairs }) =>
         ({ milestone, sha256, object_key, pairs })));
+      if (useSlices) {
+        files.clear();
+        const materializeSlices = opponents.map((o, idx) => ({
+          id: evalSliceId(e.id, idx),
+          slice_index: idx,
+          opponent_milestone: o.milestone,
+          opponent_sha256: o.sha256,
+          opponent_key: o.object_key,
+          pairs: o.pairs!,
+        }));
+        // Register every materialized opponent upload in files so grant() verifies all of them are committed & live.
+        for (const o of opponents) reference(o.object_key);
+        const firstOpp = opponents[0];
+        const singleOpp0Json = JSON.stringify([
+          { milestone: firstOpp.milestone, sha256: firstOpp.sha256, object_key: firstOpp.object_key, pairs: firstOpp.pairs },
+        ]);
+        const payload = {
+          kind: "eval_milestone" as const,
+          run: toRunSummary(run),
+          milestone: e.milestone,
+          checkpoint_download: {
+            url: reference(e.checkpoint_key),
+            sha256: e.checkpoint_sha256,
+            size_bytes: e.checkpoint_size,
+            filename: `model_r${e.milestone}.pt`,
+          },
+          opponents: [
+            {
+              milestone: firstOpp.milestone,
+              pairs: firstOpp.pairs,
+              checkpoint_download: {
+                url: reference(firstOpp.object_key),
+                sha256: firstOpp.sha256,
+                size_bytes: firstOpp.size_bytes,
+                filename: `model_r${firstOpp.milestone}.pt`,
+              },
+            },
+          ],
+          config_overrides: overrides,
+        };
+        const result = await grant(payload, "evaluator", null, e.milestone, {
+          evalId: e.id,
+          evalSliceId: materializeSlices[0].id,
+          materializeSlices,
+          allOpponentsJson: opponentsJson,
+          opponentsJson: singleOpp0Json,
+          needsPairs: true,
+          maxEvalConcurrency,
+        });
+        if (result) return result;
+        // Another evaluator may have materialized this milestone concurrently; immediately grab one of its pending slices.
+        files.clear();
+        evalPlanCtx = null;
+        onlineRowsCache = null;
+        clusterByRun.delete(run.id);
+        const racedSlice = await trySliceDispatch();
+        if (racedSlice) return racedSlice;
+        continue;
+      }
+
+      files.clear();
       const payload = {
         kind: verify ? "verify_eval" : "eval_milestone", run: toRunSummary(run), milestone: e.milestone,
         checkpoint_download: { url: reference(e.checkpoint_key), sha256: e.checkpoint_sha256,
@@ -2018,8 +2360,14 @@ export async function leaseLookaheadLearn(
     return { status: 400, body: { error: "invalid_lookahead_request" } };
   }
   const creditAfter = Math.min(run.samples_per_round, balance - planned);
-  // 预领期间学习节点不再普通轮询：有待复核的评测就让它回去领；有别的学习节点在线时，隔一轮回去重新规划交接。
-  if (await db.prepare("SELECT 1 FROM eval_results WHERE status = 'awaiting_verification' AND rejections < 3 LIMIT 1").first()) {
+  // 预领期间学习节点不再普通轮询：有待复核的评测（含切片评测）就让它回去领；有别的学习节点在线时，隔一轮回去重新规划交接。
+  if (await db.prepare(
+    `SELECT 1 FROM eval_results WHERE status = 'awaiting_verification' AND rejections < 3
+     UNION ALL
+     SELECT 1 FROM eval_slices s JOIN eval_results e ON e.id = s.evaluation_id
+     WHERE e.status = 'running' AND s.status = 'awaiting_verification' AND s.rejections < 3
+     LIMIT 1`,
+  ).first()) {
     return none("verification_pending");
   }
   const chained = cur.predecessor_id ? await db.prepare("SELECT 1 FROM task_leases WHERE id = ? AND task_kind = 'learn_round'")
@@ -2155,7 +2503,7 @@ export async function completeLease(
     `SELECT * FROM task_leases WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, body.node_id, identity.id)
-    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; probe_id: number | null; driver: string; leased_at: string; versions_json:string|null; wait_reason:string|null }>();
+    .first<LeaseRef & { node_id: string; user_id: string; status: string; payload_json: string; expires_at: string; evaluation_id: number | null; eval_slice_id: string | null; probe_id: number | null; driver: string; leased_at: string; versions_json:string|null; wait_reason:string|null }>();
 
   if (!lease) {
     return { status: 404, body: { error: "lease_not_found" } };
@@ -2285,6 +2633,137 @@ export async function completeLease(
     const engine = GAME_CATALOG.find((g) => g.game_id === run.game)?.external_engine;
     const external = run.arm !== SMOKE_ARM && Boolean(engine);
     const evalId = lease.evaluation_id!;
+    if (lease.eval_slice_id) {
+      const sliceId = lease.eval_slice_id;
+      const submission = await db.prepare(
+        `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes,
+                s.id AS slice_id, s.slice_index, s.opponent_milestone, s.opponent_sha256, s.opponent_key, s.pairs,
+                s.node_id, s.user_id, e.attempt, e.checkpoint_key, e.checkpoint_sha256, e.checkpoint_size,
+                p.role AS evaluator_role,
+                (SELECT verification_mode FROM service_settings WHERE id = 1) AS verification_mode
+         FROM eval_slices s
+         JOIN eval_results e ON e.id = s.evaluation_id
+         JOIN uploads u ON u.run_id = e.run_id AND u.kind = 'report' AND
+           ((?1 AND s.status = 'verifying' AND s.report_key = u.id AND u.status = 'committed') OR
+            (NOT ?1 AND s.status = 'running' AND u.lease_id = ?2 AND u.status = 'issued'))
+         LEFT JOIN user_profiles p ON p.user_id = s.user_id
+         WHERE s.id = ?3 AND e.id = ?4 AND e.status = 'running'`,
+      ).bind(Number(verify), lease.id, sliceId, evalId).first<UploadRow & {
+        slice_id: string;
+        slice_index: number;
+        opponent_milestone: number;
+        opponent_sha256: string;
+        opponent_key: string;
+        pairs: number;
+        node_id: string;
+        user_id: string;
+        attempt: number;
+        checkpoint_key: string | null;
+        checkpoint_sha256: string | null;
+        checkpoint_size: number | null;
+        evaluator_role: string | null;
+        verification_mode: VerificationMode;
+      }>();
+      if (!submission) return unavailableArtifact(db, lease.id, { error: "missing_artifact", kind: "report" });
+      let invalid: string | null = null;
+      let code = "corrupt";
+      let measured: number | null = null;
+      let sliceCompleted = false;
+      const stmts = [db.prepare(
+        "UPDATE user_profiles SET gpu_seconds = gpu_seconds + ?, updated_at = ? WHERE user_id = ?",
+      ).bind(rep.wall_sec, nowIso, identity.id)];
+      const reportHead = !verify ? await env.ARTIFACT_BUCKET.head(submission.object_key) : null;
+      if (!verify) {
+        stmts.push(
+          db.prepare("UPDATE uploads SET status='committed', stored_bytes=?, observed_at=? WHERE id=?")
+            .bind(reportHead?.size ?? null, nowIso, submission.id),
+          db.prepare("UPDATE eval_slices SET report_key = ?, wall_sec = ?, eval_telemetry = ?, verify_telemetry = NULL WHERE id = ?")
+            .bind(submission.object_key, rep.wall_sec, taskJson, sliceId),
+        );
+      }
+      const skipEvalVerify = !verify && isVerificationExempt(submission.verification_mode, identity.profile.role);
+      if (!verify && (!reportHead || reportHead.size !== submission.size_bytes)) {
+        invalid = "评测报告缺失或大小不符";
+      } else if (external && !verify && !skipEvalVerify) {
+        stmts.push(db.prepare("UPDATE eval_slices SET status = 'awaiting_verification' WHERE id = ?").bind(sliceId));
+      } else if (verify && (payload.report_download.sha256 !== submission.sha256 || payload.report_download.size_bytes !== submission.size_bytes)) {
+        invalid = "评测报告与校验任务的指纹不符";
+      } else if (verify && rep.outcome === "rejected") {
+        code = String(rep.reason_code);
+        measured = rep.log_e as number | null;
+        invalid = (rep.reason as string | null) || "评测校验未通过";
+      } else {
+        const singleOpponent: EvalOpponent = {
+          milestone: submission.opponent_milestone,
+          sha256: submission.opponent_sha256,
+          object_key: submission.opponent_key,
+          pairs: submission.pairs,
+        };
+        const result = await readEvalReport(env, submission, run.game, milestone, external, [singleOpponent]);
+        if (result.error) {
+          invalid = result.error;
+        } else if (
+          result.played !== 0 ||
+          result.matches.length !== 1 ||
+          !Array.isArray(result.summary.internal_rows) ||
+          result.summary.internal_rows.length !== 1
+        ) {
+          invalid = "切片评测报告应为纯内战单对手";
+        } else {
+          sliceCompleted = true;
+          if (verify) {
+            stmts.push(...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测`, null, rep.log_e as number | null));
+          }
+          const cache: SliceResultCache = {
+            internal_row: result.summary.internal_rows[0] as Record<string, unknown>,
+            match: result.matches[0],
+            samples: result.samples as Record<string, unknown>[],
+            total_games: result.totalGames,
+          };
+          stmts.push(
+            db.prepare(
+              `UPDATE eval_slices
+               SET rejections = 0, rejection_reason = NULL, last_rejected_node = NULL,
+                   status = 'completed', result_json = ?, completed_at = ?,
+                   verify_telemetry = CASE WHEN ? THEN ? ELSE verify_telemetry END
+               WHERE id = ?`,
+            ).bind(JSON.stringify(cache), nowIso, Number(verify), taskJson, sliceId),
+            db.prepare(
+              "UPDATE user_profiles SET eval_matches_contributed = eval_matches_contributed + ? WHERE user_id = ?",
+            ).bind(result.totalGames, submission.user_id),
+          );
+        }
+      }
+      if (invalid) {
+        stmts.push(
+          ...assessEvidence(db, submission.node_id, run.id, `第 ${milestone} 轮评测：${invalid}`, code, measured),
+          db.prepare("UPDATE uploads SET status = 'issued' WHERE id = ?").bind(submission.id),
+          db.prepare(
+            `UPDATE eval_slices
+             SET status = 'pending', report_key = NULL, node_id = NULL, user_id = NULL,
+                 wall_sec = 0, result_json = NULL, rejections = rejections + 1,
+                 last_rejected_node = ?, rejection_reason = ?,
+                 verify_telemetry = CASE WHEN ? THEN ? ELSE verify_telemetry END
+             WHERE id = ?`,
+          ).bind(submission.node_id, invalid, Number(verify), taskJson, sliceId),
+        );
+      }
+      const finished = await finishLease(
+        db,
+        lease.id,
+        nowIso,
+        stmts,
+        { ok: true, quarantined_shards: [] },
+        timingsJson,
+        selfCheck,
+        body.next,
+      );
+      if (finished.status === 200 && sliceCompleted) {
+        await tryFinalizeSlicedEvaluation(db, evalId, run, nowIso);
+      }
+      return finished;
+    }
+
     const submission = await db.prepare(
       `SELECT u.id, u.kind, u.object_key, u.sha256, u.size_bytes, e.node_id, e.user_id, e.attempt, e.opponents_json,
               e.checkpoint_key, e.checkpoint_sha256, e.checkpoint_size,
@@ -2348,73 +2827,19 @@ export async function completeLease(
           const prob = await db.prepare("SELECT spot_check_prob FROM service_settings WHERE id = 1").first<number>("spot_check_prob");
           if (Math.random() < prob!) stmts.push(scheduleRepeat(db, evalId, engine, run.game, nowIso));
         }
-        // idea-0044 Gate 1 (longitudinal saturation): when enabled on an active run,
-        // enqueue a horizontal same-model search-elasticity probe after consecutive
-        // milestones in the current budget era fail to beat predecessors (LCB95 <= 50%).
-        if (
-          submission.attempt === 1 &&
-          run.status === "active" &&
-          Number(run.auto_scale_budget ?? 0) === 1 &&
-          supportsBudgetProbe(run.game) &&
-          submission.checkpoint_key &&
-          submission.checkpoint_sha256
-        ) {
-          const currM = effectiveEvalsFull(run.config_overrides_json);
-          const maxEvals = run.auto_budget_max_evals ?? DEFAULT_MAX_EVALS;
-          const nextM = nextBudgetOnGrid(currM, maxEvals);
-          const eraStart = Number(run.budget_changed_round ?? 0);
-          const curSample = milestone > eraStart ? summarizeInternalMilestone(milestone, result.matches) : null;
-          if (nextM !== null && curSample !== null && curSample.games >= DEFAULT_MIN_LONGITUDINAL_GAMES) {
-            const eraRows = (await db.prepare(
-              `SELECT milestone, matches_json FROM eval_results
-               WHERE run_id = ?1 AND attempt = 1 AND status = 'completed'
-                 AND milestone > ?2
-               ORDER BY milestone ASC`,
-            ).bind(run.id, eraStart).all<{ milestone: number; matches_json: string | null }>()).results;
-            const hasNewerCompleted = eraRows.some((r) => r.milestone > milestone);
-            if (!hasNewerCompleted) {
-              const samples = eraRows
-                .filter((r) => r.milestone < milestone)
-                .map((r) =>
-                  (r.matches_json ? summarizeInternalMilestone(r.milestone, JSON.parse(r.matches_json) as EvalMatch[]) : null) ??
-                  { milestone: r.milestone, games: 0, score: 0 },
-                );
-              samples.push(curSample);
-              const consecutiveK = run.auto_budget_consecutive_k ?? DEFAULT_CONSECUTIVE_SATURATED_K;
-              const sat = checkLongitudinalSaturation(samples, consecutiveK);
-              if (sat.saturated) {
-                const cooldownFloor = milestone - Math.max(1, run.milestone_interval) * 2;
-                const probePairs = Math.min(
-                  maxProbePairs(run.game),
-                  run.auto_budget_probe_pairs ?? defaultProbePairs(run.game),
-                );
-                const expectedCompletedCount = eraRows.filter((r) => r.milestone !== milestone).length + 1;
-                stmts.push(db.prepare(
-                  `INSERT OR IGNORE INTO budget_probes
-                     (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
-                   SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-                   WHERE EXISTS (
-                     SELECT 1 FROM training_runs r
-                     WHERE r.id = ?1 AND r.status = 'active' AND r.auto_scale_budget = 1 AND r.epoch = ?2
-                       AND COALESCE(json_extract(r.config_overrides_json, '$.n_evals_full'), 32) = ?7
-                       AND COALESCE(r.auto_budget_max_evals, 257) >= ?8
-                       AND r.budget_changed_round = ?12 AND r.budget_changed_round < ?3
-                   )
-                     AND (SELECT COUNT(*) FROM eval_results er
-                          WHERE er.run_id = ?1 AND er.attempt = 1 AND er.status = 'completed' AND er.milestone > ?12) = ?13
-                     AND NOT EXISTS (
-                       SELECT 1 FROM eval_results er
-                       WHERE er.run_id = ?1 AND er.attempt = 1 AND er.status = 'completed' AND er.milestone > ?3
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM budget_probes
-                       WHERE run_id = ?1 AND epoch = ?2 AND from_evals = ?7
-                         AND (status IN ('pending', 'running') OR (status = 'completed' AND milestone >= ?11))
-                     )`,
-                ).bind(run.id, run.epoch, milestone, submission.checkpoint_key, submission.checkpoint_sha256, submission.checkpoint_size ?? 0, currM, nextM, probePairs, nowIso, cooldownFloor, eraStart, expectedCompletedCount));
-              }
-            }
-          }
+        // idea-0044 Gate 1 (longitudinal saturation): shared helper with sliced evaluation finalization.
+        if (submission.attempt === 1) {
+          const probeStmt = await maybeBudgetProbeStatement(
+            db,
+            run,
+            milestone,
+            submission.checkpoint_key,
+            submission.checkpoint_sha256,
+            submission.checkpoint_size,
+            result.matches,
+            nowIso,
+          );
+          if (probeStmt) stmts.push(probeStmt);
         }
       }
     }

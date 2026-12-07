@@ -1,6 +1,6 @@
 # D1 触发器
 
-Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。训练与存储规则见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)，导入交单规则见 [0005 迁移](../migrations/0005_import_existing_training.sql)，异步续训存档规则见 [0008 迁移](../migrations/0008_async_resume_upload.sql)，旁路抽检规则见 [0021 迁移](../migrations/0021_pipeline_and_sidecar_audit.sql)。
+Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D1 没有供 Worker 在事务中途读结果、再决定下一条写入的交互式事务。下表列出必须在写入当刻核对的条件，以及必须随原写入一起提交或回滚的操作。训练与存储规则见 [0004 迁移](../migrations/0004_training_verification_and_storage.sql)，导入交单规则见 [0005 迁移](../migrations/0005_import_existing_training.sql)，异步续训存档规则见 [0008 迁移](../migrations/0008_async_resume_upload.sql)，旁路抽检规则见 [0021 迁移](../migrations/0021_pipeline_and_sidecar_audit.sql)，按对手并行评测切片见 [0028 迁移](../migrations/0028_parallel_eval_slices.sql)。
 
 ### 租约、上传和分片
 
@@ -13,7 +13,7 @@ Worker 用 D1 的 `batch()` 把一组已准备好的写入放进同一事务。D
 | `enforce_upload_quota` | 账号已用额度增加时检查过去 24 小时的授权总量。超过额度则终止，包括这次文件登记。 | 同时领链接的请求不能各自花掉同一笔剩余额度。 |
 | `pin_publish_receipt` | 延后发布的学习轮交单时，确认发布回执指向的登记仍是 `issued`，否则终止整批写入。见 [学习轮流水线](learner-pipeline.md)。 | 读取登记和交单写入之间，同一租约的新登记可能取代它。 |
 | `commit_current_upload` | 文件改为已提交前，确认核对过的那条记录仍是 `issued` 且未进入清理，否则终止。 | 查验 R2 和交单之间可能有人重领链接或开始清理。 |
-| `account_finished_lease`、`return_evaluation` | 结束任务时累计该线该角色的任务数与耗时；同一台机器上重叠的租约（`predecessor_id`：预领的学习轮、后台收尾的对弈）从前驱实际计费的终点算起，前驱交单或失败取交单时间，取消或过期取末次心跳，两份一起取消时结果与先后无关；看板对在途租约用同一规则。评测或校验失败、取消、过期时恢复对应队列。 | 重试交付只统计一次，排队与租约同时生效。 |
+| `account_finished_lease`、`return_evaluation` | 结束任务时累计该线该角色的任务数与耗时；同一台机器上重叠的租约（`predecessor_id`：预领的学习轮、后台收尾的对弈）从前驱实际计费的终点算起，前驱交单或失败取交单时间，取消或过期取末次心跳，两份一起取消时结果与先后无关；看板对在途租约用同一规则。评测或校验失败、取消、过期时恢复对应队列（带 `eval_slice_id` 的切片租约只退回对应的 `eval_slices` 行，不重置父 `eval_results`）。 | 重试交付只统计一次，排队与租约同时生效。 |
 | `remember_self_check_failure`、`unlink_last_lease` | 自检失败时把错误留在节点记录。清理节点最后一份租约时，把最后联系时间和速度留给节点。 | 租约过期清理后，管理页仍可查看诊断，节点页也保有最后一次联系时间。节点若已接新任务，清理旧租约不会改动新状态。 |
 | `ingest_pending_shard` | 分片改为已吸收前，确认原状态是待吸收，否则终止。 | 学习节点处理期间分片可能已被隔离，接受权重和记贡献必须一并撤销。 |
 | `shard_settled` | 分片状态变化后，记录吸收或隔离时间；回到待吸收时清空时间。 | 清理按这个时间起算。学习、隔离或回退任一路径改变状态，计时都要同步。 |

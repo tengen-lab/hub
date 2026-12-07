@@ -548,6 +548,8 @@ export function planEvaluation(input: {
   pendingSec?: number;
   /** Machines playing the public ladder, including ones that never evaluate. */
   ladderNodeCount?: number;
+  /** True when dispatching fine-grained per-opponent evaluation slices (~1-2 min each). */
+  sliced?: boolean;
 }): EvalPlan {
   if (input.runStatus === "completed") {
     return { maxConcurrency: Number.MAX_SAFE_INTEGER, shouldYield: false };
@@ -587,13 +589,26 @@ export function planEvaluation(input: {
     !n.ladder;
 
   const pureEvaluatorCount = input.allNodes.filter(isPureEvaluator).length;
-  const actorConcurrency =
+  const eligibleEvaluators = input.allNodes.filter(
+    (n) => n.id !== input.reservedLearnerId && !n.holds_other_session && canRunThisEval(n),
+  ).length;
+  const totalEvalWork = input.activeEvalCount + input.pendingEvalCount;
+  // When dispatching short per-opponent slices, allow up to 3-4 concurrent evaluators as long as
+  // remaining actor supply stays healthy (>= 0.80x learner demand), avoiding single-node bottlenecks.
+  const slicedActorConcurrency =
+    input.sliced && totalEvalWork >= 2 && eligibleEvaluators >= 2 && supplyRatio >= 0.8
+      ? Math.min(totalEvalWork, eligibleEvaluators, supplyRatio >= 1.25 ? 4 : 3)
+      : 1;
+  const actorConcurrency = Math.max(
+    slicedActorConcurrency,
     totalOnline >= 4 && supplyRatio >= 1.25 && input.pendingEvalCount >= 3
       ? Math.min(input.pendingEvalCount, 4, 1 + Math.floor((supplyRatio - 1) / 0.25))
-      : 1;
+      : 1,
+  );
+  const pureWorkCount = input.sliced ? totalEvalWork : input.pendingEvalCount;
   const maxConcurrency =
-    isPureEvaluator(input.requestingNode) && input.pendingEvalCount >= 2
-      ? Math.min(input.pendingEvalCount, Math.max(2, pureEvaluatorCount, actorConcurrency))
+    isPureEvaluator(input.requestingNode) && pureWorkCount >= 2
+      ? Math.min(pureWorkCount, Math.max(2, pureEvaluatorCount, actorConcurrency))
       : actorConcurrency;
 
   if (input.activeEvalCount >= maxConcurrency) {
@@ -613,7 +628,8 @@ export function planEvaluation(input: {
   const own = costs.get(input.requestingNode.id)!;
   const waitedTooLong = (input.pendingSec ?? 0) >= EVAL_YIELD_MAX_WAIT_SEC;
   // 有不占自对弈/天梯产能且明显更快的空闲评测机时始终让给它；其余情况只在未超时前让给代价更低的节点。
-  const hasCheaperPeer = takers.some((peer) => {
+  // 当还有多个并发槽位和待领切片时，仅当更便宜的可用节点数量足以占满剩余槽位才让位。
+  const cheaperTakers = takers.filter((peer) => {
     const theirs = costs.get(peer.id)!;
     if (theirs.cost === 0 && !peer.busy && theirs.seconds * EVAL_FAST_IDLE_RATIO <= own.seconds) {
       return true;
@@ -621,7 +637,9 @@ export function planEvaluation(input: {
     if (waitedTooLong) return false;
     if (own.cost > 0) return theirs.cost * EVAL_YIELD_MIN_RATIO <= own.cost;
     return theirs.cost === 0 && !peer.busy && theirs.seconds * EVAL_YIELD_MIN_RATIO <= own.seconds;
-  });
+  }).length;
+  const remainingSlots = Math.max(1, Math.min(maxConcurrency - input.activeEvalCount, Math.max(1, input.pendingEvalCount)));
+  const hasCheaperPeer = cheaperTakers >= remainingSlots;
 
   const hasAnyOtherEvaluator = input.allNodes.some(
     (n) => n.id !== input.requestingNode.id && canRunThisEval(n),

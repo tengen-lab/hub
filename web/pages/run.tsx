@@ -264,11 +264,25 @@ function Strength({ d, demo }: { d: RunDetail; demo: boolean }) {
   const pending = d.evals.filter((e) => e.status !== "completed");
   const wait = pending.length
     ? pending.map((e) => {
-        const job = d.active_leases.find((l) => l.task_kind === "eval_milestone" && l.milestone === e.milestone);
+        const jobs = d.active_leases.filter((l) => l.task_kind === "eval_milestone" && l.milestone === e.milestone);
+        const isSliced = Boolean(e.slices_total && e.slices_total > 0);
+        const inFlightGames = jobs.reduce((sum, l) => sum + Math.max(0, l.last_games_done), 0);
+        const doneGames = isSliced ? (e.slice_games_done ?? 0) + inFlightGames : (jobs[0]?.last_games_done ?? 0);
         // 五子棋每组开局按三种规则各下一遍，总盘数另算，这里只报已下的
-        const total = gameSpec(d.run.game)?.kind === "gomoku" ? null : job?.opening_games;
-        const done = e.status === "pending" ? 0 : e.status === "running" ? (total && job ? Math.min(1, job.last_games_done / total) : 0) : 1;
-        const text = `${STATUS[e.status]?.[0] ?? e.status}${job && job.last_games_done > 0 ? `，已下 ${int(job.last_games_done)}${total ? ` / ${int(total)}` : ""} 盘` : ""}`;
+        const total = gameSpec(d.run.game)?.kind === "gomoku"
+          ? null
+          : isSliced
+            ? (e.slice_games_total ?? null)
+            : (jobs[0]?.opening_games ?? null);
+        const done = isSliced && total
+          ? Math.min(1, doneGames / total)
+          : e.status === "pending"
+            ? 0
+            : e.status === "running"
+              ? (total ? Math.min(1, doneGames / total) : 0)
+              : 1;
+        const sliceNote = isSliced ? `（${e.slices_done ?? 0}/${e.slices_total} 对手${jobs.length > 1 ? `，${jobs.length} 机并行` : ""}）` : "";
+        const text = `${STATUS[e.status]?.[0] ?? e.status}${sliceNote}${doneGames > 0 ? `，已下 ${int(doneGames)}${total ? ` / ${int(total)}` : ""} 盘` : ""}`;
         return (
           <p key={e.milestone} className={`ev-wait is-${e.status}`} title={text}>
             <span className="num">第{e.milestone}轮</span>

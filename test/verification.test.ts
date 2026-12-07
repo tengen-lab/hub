@@ -397,47 +397,71 @@ describe("evaluation verification", () => {
 
     const warm = await node("learner", ["learner"], [], undefined, true, true);
     warm.sessions = learner.sessions;
-    const l = (await lease(ctx, evaluator, "evaluator"))!;
-    expect(l.payload).toMatchObject({ kind: "eval_milestone", milestone: 13 });
-    const opponents = l.payload.opponents as { milestone: number; pairs: number; checkpoint_download: { sha256: string } }[];
-    expect(opponents.map(o => o.milestone)).toEqual([12, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
-    expect(opponents[0].pairs).toBe(50);
-    expect(opponents.reduce((n, o) => n + o.pairs, 0)).toBe(80);
+    const firstLease = (await lease(ctx, evaluator, "evaluator"))!;
+    expect(firstLease.payload).toMatchObject({ kind: "eval_milestone", milestone: 13 });
+    expect(firstLease.payload.opponents).toHaveLength(1);
     const assigned = JSON.parse((await db.prepare("SELECT opponents_json FROM eval_results WHERE run_id=? AND milestone=13")
-      .bind(run.id).first<string>("opponents_json"))!);
-    expect(assigned).toMatchObject(opponents.map(o => ({ milestone: o.milestone, pairs: o.pairs, sha256: o.checkpoint_download.sha256 })));
-
-    const internal_rows = opponents.map(o => ({ opponent_milestone: o.milestone, opponent_sha256: o.checkpoint_download.sha256,
-      weights: "raw", our_evals: 64, opponent_evals: 64, games: 2 * o.pairs, pairs: o.pairs,
-      wins: 0, draws: 2 * o.pairs, losses: 0, score: 0.5 }));
-    const games = internal_rows.flatMap((row, tier) => Array.from({ length: row.games }, (_, i) => ({
-      game_id: `m13_t${tier}_g${i}`, opponent: `Checkpoint r${row.opponent_milestone}`, rule: "standard",
-      result: "draw", tengen_color: i % 2 ? "white" : "black", moves: [1], moves_uci: ["a0a1"],
-    })));
-    await upload(ctx, evaluator, l.lease_id, "report", JSON.stringify({
-      milestone: 13, game: "xiangqi", games_played: 0, win_rate: null, elo_estimate: null, wins: 0, draws: 0, losses: 0,
-      engine: null, ladder_version: 3, games, sample_games: [games[0]], internal_rows, pikafish_rows: [],
-    }));
-    expect((await complete(ctx, evaluator, l.lease_id, { kind: "eval_done", milestone: 13, wall_sec: 2 })).ok).toBe(true);
-    expect(await lease(ctx, legacyVerifier, "learner")).toBeNull();
-    const v = (await lease(ctx, warm, "learner"))!;
-    expect(v.payload).toMatchObject({
-      kind: "verify_eval", milestone: 13,
-      opponents: opponents.map(o => ({
-        milestone: o.milestone, pairs: o.pairs, checkpoint_download: { sha256: o.checkpoint_download.sha256 },
-      })),
+      .bind(run.id).first<string>("opponents_json"))!) as { milestone: number; pairs: number; sha256: string }[];
+    expect(assigned.map(o => o.milestone)).toEqual([12, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
+    expect(assigned[0].pairs).toBe(50);
+    expect(assigned.reduce((n, o) => n + o.pairs, 0)).toBe(80);
+    expect(firstLease.payload.opponents[0]).toMatchObject({
+      milestone: assigned[0].milestone,
+      pairs: assigned[0].pairs,
+      checkpoint_download: { sha256: assigned[0].sha256 },
     });
-    expect((await verify(ctx, warm, v)).ok).toBe(true);
-    expect(await db.prepare("SELECT status,games_played,win_rate,fixed_score FROM eval_results WHERE run_id=? AND milestone=13 AND attempt=1")
-      .bind(run.id).first()).toEqual({ status: "completed", games_played: 0, win_rate: null, fixed_score: null });
+
+    const expectedMatches: { kind: "internal"; games: number; opponent_milestone: number }[] = [];
+    for (let idx = 0; idx < assigned.length; idx++) {
+      const l = idx === 0 ? firstLease : (await lease(ctx, evaluator, "evaluator"))!;
+      expect(l.payload).toMatchObject({ kind: "eval_milestone", milestone: 13 });
+      const [opp] = l.payload.opponents as { milestone: number; pairs: number; checkpoint_download: { sha256: string } }[];
+      expect(opp.milestone).toBe(assigned[idx].milestone);
+      expect(opp.pairs).toBe(assigned[idx].pairs);
+      const row = {
+        opponent_milestone: opp.milestone, opponent_sha256: opp.checkpoint_download.sha256,
+        weights: "raw", our_evals: 64, opponent_evals: 64, games: 2 * opp.pairs, pairs: opp.pairs,
+        wins: 0, draws: 2 * opp.pairs, losses: 0, score: 0.5,
+      };
+      expectedMatches.push({ kind: "internal", games: row.games, opponent_milestone: row.opponent_milestone });
+      const games = Array.from({ length: row.games }, (_, i) => ({
+        game_id: `m13_t0_g${i}`, opponent: `Checkpoint r${row.opponent_milestone}`, rule: "standard",
+        result: "draw", tengen_color: i % 2 ? "white" : "black", moves: [1], moves_uci: ["a0a1"],
+      }));
+      await upload(ctx, evaluator, l.lease_id, "report", JSON.stringify({
+        milestone: 13, game: "xiangqi", games_played: 0, win_rate: null, elo_estimate: null, wins: 0, draws: 0, losses: 0,
+        engine: null, ladder_version: 3, games, sample_games: [games[0]], internal_rows: [row], pikafish_rows: [],
+      }));
+      expect((await complete(ctx, evaluator, l.lease_id, { kind: "eval_done", milestone: 13, wall_sec: 2 })).ok).toBe(true);
+      if (idx === 0) expect(await lease(ctx, legacyVerifier, "learner")).toBeNull();
+      const v = (await lease(ctx, warm, "learner"))!;
+      expect(v.payload).toMatchObject({
+        kind: "verify_eval", milestone: 13,
+        opponents: [{
+          milestone: opp.milestone, pairs: opp.pairs, checkpoint_download: { sha256: opp.checkpoint_download.sha256 },
+        }],
+      });
+      expect((await verify(ctx, warm, v)).ok).toBe(true);
+    }
+    expect(await db.prepare("SELECT status,games_played,win_rate,fixed_score,slice_count FROM eval_results WHERE run_id=? AND milestone=13 AND attempt=1")
+      .bind(run.id).first()).toEqual({ status: "completed", games_played: 0, win_rate: null, fixed_score: null, slice_count: 10 });
     expect(await db.prepare("SELECT id FROM eval_results WHERE run_id=? AND milestone=13 AND attempt=2").bind(run.id).first()).toBeNull();
     expect((await overview(ctx)).leaderboard[0].eval_matches_contributed).toBe(160);
     expect((await detail(ctx, run.id)).evals.at(-1)).toMatchObject({
       status: "completed",
-      matches: internal_rows.map(row => ({ kind: "internal", games: row.games, opponent_milestone: row.opponent_milestone })),
+      matches: expectedMatches,
     });
-    expect((await (await ctx.request(`/api/v1/runs/${run.id}/games/13`)).json() as any).rounds[0].games).toEqual([{ ...games[0], ending: "rules" }]);
-    expect((await overview(ctx)).latest_sample).toMatchObject({ milestone: 13, record: games[0] });
+    const savedGames = ((await (await ctx.request(`/api/v1/runs/${run.id}/games/13`)).json()) as any).rounds[0].games;
+    expect(savedGames).toHaveLength(6);
+    expect(new Set(savedGames.map((g: any) => g.game_id)).size).toBe(6);
+    expect(savedGames[0]).toMatchObject({
+      game_id: `${run.id}_m13_t0_g0`,
+      opponent: "Checkpoint r12",
+      rule: "standard",
+      result: "draw",
+      ending: "rules",
+    });
+    expect((await overview(ctx)).latest_sample).toMatchObject({ milestone: 13, record: { game_id: `${run.id}_m13_t0_g0`, opponent: "Checkpoint r12" } });
   });
 
   it("verifies without yielding to a learner holding another run's session", async () => {

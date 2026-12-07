@@ -181,6 +181,10 @@ export interface EvalRow extends Rating {
   checkpoint_key?: string | null;
   id: number;
   evaluator_owner: string | null;
+  slices_total?: number;
+  slices_done?: number;
+  slice_games_done?: number;
+  slice_games_total?: number;
 }
 
 type Phases = NonNullable<ReturnType<typeof import("../src/telemetry").overviewTelemetry>>["phases"];
@@ -234,6 +238,8 @@ export interface LeaseRow {
   last_sps: number;
   /** 按分配的开局组数算的总盘数；旧格式的评测没有 */
   opening_games?: number | null;
+  /** 并行切片评测时的对手里程碑轮次 */
+  opponent_milestone?: number | null;
   leased_at: string;
   heartbeat_at: string;
   node_name: string;
@@ -248,6 +254,7 @@ export interface FinishedTask {
   task_kind: string | null;
   model_round: number | null;
   milestone: number | null;
+  opponent_milestone?: number | null;
   leased_at: string;
   completed_at: string;
   /** 失败、超时，或交来的棋谱被隔离 */
