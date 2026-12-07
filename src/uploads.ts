@@ -43,6 +43,19 @@ const fail = (status: number, error: string, extra: Record<string, unknown> = {}
 
 export const DELTA_ANCHOR_INTERVAL = 16;
 
+/**
+ * 学习租约完成后的后续动作（延后发布的权重重领链接、发布）的资格，同延迟存档：训练线 epoch 未变、未归档、
+ * 没有因校验暂停，会话为空或仍归该节点，节点未隔离，账号已批准、可学习、没有校验停用原因。
+ */
+export async function learnerFollowUpAllowed(db: D1Database, runId: string, epoch: number, nodeId: string) {
+  return Boolean(await db.prepare(
+    `SELECT 1 FROM training_runs r, worker_nodes n JOIN user_profiles p ON p.user_id = n.user_id
+     WHERE r.id = ?1 AND r.epoch = ?2 AND (r.session_node IS NULL OR r.session_node = ?3) AND r.status <> 'archived'
+       AND r.verification_pause_reason IS NULL AND n.id = ?3 AND n.status <> 'quarantined'
+       AND p.approval_status = 'approved' AND (p.role = 'admin' OR p.can_learn) AND p.verification_reason IS NULL`,
+  ).bind(runId, epoch, nodeId).first());
+}
+
 export async function requestUpload(
   env: Env,
   origin: string,
@@ -55,18 +68,31 @@ export async function requestUpload(
     `SELECT id, run_id, role, model_round, milestone, status,
        COALESCE(task_kind, json_extract(payload_json, '$.kind')) AS task_kind,
        json_extract(payload_json, '$.upload_resume') AS upload_resume,
-       json_extract(payload_json, '$.epoch') AS epoch
+       json_extract(payload_json, '$.epoch') AS epoch,
+       json_extract(payload_json, '$.publish.upload_id') AS publish_upload_id,
+       json_extract(payload_json, '$.publish.epoch') AS publish_epoch
      FROM task_leases
      WHERE id = ? AND node_id = ? AND user_id = ?`,
   )
     .bind(leaseId, nodeId, identity.id)
-    .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null }>();
+    .first<LeaseRef & { status: string; task_kind: string | null; upload_resume: number | null; epoch: number | null;
+      publish_upload_id: string | null; publish_epoch: number | null }>();
   if (!lease) return fail(404, "lease_not_found");
   // 抽检任务只读已有分片和权重，不产出任何文件。
   if (lease.task_kind === "verify_shards") return fail(403, "upload_not_allowed_for_task");
 
   const kind = body.kind as ArtifactKind;
-  if (lease.status !== "leased") {
+  // 延后发布的权重：完成后只能为发布回执里的那条记录重领链接（同一 sha256，沿用原大小和 delta 基底）。
+  const regrant = lease.status === "completed" && kind === "actor_model" && lease.publish_upload_id !== null;
+  if (regrant) {
+    const sha = String(body.sha256 ?? "").toLowerCase();
+    if (!lease.publish_upload_id!.endsWith(`/${sha}.${KINDS.actor_model.ext}`)) {
+      return fail(409, "publish_record_mismatch");
+    }
+    const run = await env.DB.prepare("SELECT epoch FROM training_runs WHERE id = ?").bind(lease.run_id).first<number>("epoch");
+    if (run === null || run !== lease.publish_epoch) return fail(409, "stale_round");
+    if (!await learnerFollowUpAllowed(env.DB, lease.run_id, run, nodeId)) return fail(409, "publish_not_allowed");
+  } else if (lease.status !== "leased") {
     const delayedResume =
       (kind === "resume" || kind === "replay_chunk") &&
       lease.task_kind === "learn_round" &&
@@ -111,7 +137,7 @@ export async function requestUpload(
   if (!/^[0-9a-f]{64}$/.test(sha256)) return fail(400, "invalid_sha256");
 
   let deltaBaseKey: string | null = null;
-  if (body.delta_base_sha256 !== undefined && body.delta_base_sha256 !== null && body.delta_base_sha256 !== "") {
+  if (!regrant && body.delta_base_sha256 !== undefined && body.delta_base_sha256 !== null && body.delta_base_sha256 !== "") {
     if (
       kind !== "actor_model" ||
       lease.task_kind !== "learn_round" ||
@@ -355,8 +381,9 @@ export async function pruneTrainingHistory(db: D1Database, now: number) {
   const dayAgo = new Date(now - ABANDONED_MS).toISOString();
   const settledBefore = new Date(now - SHARD_KEEP_MS).toISOString();
   const statements = [
+    // 发布回执所在的租约在发布或回退前保留（pending_publish，docs/learner-pipeline.md）。
     db.prepare(`DELETE FROM task_leases WHERE id IN (SELECT id FROM task_leases
-      WHERE status<>'leased' AND completed_at<=? LIMIT 500)`).bind(dayAgo),
+      WHERE status<>'leased' AND completed_at<=? AND id NOT IN (SELECT lease_id FROM pending_publish) LIMIT 500)`).bind(dayAgo),
     db.prepare(`DELETE FROM selfplay_shards WHERE id IN (
       SELECT s.id FROM training_runs r CROSS JOIN selfplay_shards s INDEXED BY recent_run_shards
       WHERE s.run_id=r.id AND s.created_at<=?1 AND s.status<>'pending' AND s.settled_at<=?1

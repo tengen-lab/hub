@@ -39,7 +39,7 @@ import { getLibrary } from "./library";
 import { archiveLadderGames, listLadderArchives } from "./ladder-archive";
 import { getLadderTiers, setLadderTiers, activeLadderNodes, applyLadderPresence, canRunLadder, compareNodePresence, getLadderGames, getPublicLadder, ladderCheckpoints, leaseLadderPairs, releaseLadderLeases, pruneLadderActivity, renewLadderLeases, saveLadderResults, sweepExpiredLadderLeases } from "./public-ladder";
 import { GAME_CATALOG } from "./games";
-import { commitResume, completeLease, failLease, heartbeatLease, leaseImport, leaseLookaheadLearn, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
+import { commitResume, completeLease, failLease, publishActorModel, heartbeatLease, leaseImport, leaseLookaheadLearn, leaseNextTask, listAccountPeers, prefetchLearnInputs, registerNode, releaseSessions, sweepExpiredLeases, type LeaseRequest } from "./scheduler";
 import { getServiceSettings, shouldBootstrapFirstUserAdmin } from "./settings";
 import { handleBlob } from "./storage";
 import { downloadRelease } from "./releases";
@@ -430,6 +430,14 @@ app.post("/api/v1/tasks/:id/uploads", async (c) =>
     (await readJson(c.req.raw)) ?? {},
   ),
 );
+
+// 延后发布的权重传完后发布（docs/learner-pipeline.md）。
+app.post("/api/v1/tasks/:id/publish", async (c) => {
+  const body = await readJson<{ node_id?: string; timings?: unknown }>(c.req.raw);
+  if (typeof body?.node_id !== "string" || !body.node_id) return c.json({ error: "node_id required" }, 400);
+  const res = await publishActorModel(c.env, c.get("identity"), c.req.param("id"), body.node_id, body.timings);
+  return Response.json(res.body, { status: res.status });
+});
 
 app.post("/api/v1/tasks/:id/resume", async (c) => {
   const body = await readJson<{ node_id?: string; replay_chunks?: unknown }>(c.req.raw);

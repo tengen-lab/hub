@@ -1,6 +1,6 @@
 # 学习轮流水线：提交与发布分开（v17 设计稿）
 
-本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。只是设计，尚未实现。
+本文取代 PR #12 的“接续租约”方案，并按 hub#14 设计评审修订。行号指 `origin/main`（f30aca2）。hub 端已按本文实现（迁移 `0024_deferred_publish.sql`），引擎端按文末清单实现。
 
 ## 为什么改
 
@@ -154,20 +154,21 @@ v16 的预领子轮如果抢先交单，仍先返回 `predecessor_not_completed`
 7. **计时**：按上一节填写。
 8. **协议**：`DeltaBaseHint` 和对弈载荷都不变。
 
-## hub 实现清单（评审通过后再做）
+## hub 端实现
 
-- **迁移**：
-  - 视图 `pending_publish`，并接入 `storage_files` 的保护原因；
-  - 修改 `grant_active_upload`，放开完成后重领回执里的那条记录。
-- **`/complete` 的 deferred 分支**：判断会话是否继续、写发布回执、不检查 R2；同时加入“上一轮已发布”的检查（排在 `predecessor_not_completed` 之后）。
-- **新接口 `/publish`**：回执、资格检查、幂等、写入计时。
-- **对弈派单和预取**：改读已发布上传记录，并改用剩余轮差。
+- **迁移 `0024_deferred_publish.sql`**：
+  - 视图 `pending_publish`，并作为 `storage_files` 的保护原因；
+  - 修改 `grant_active_upload`，完成后可以为回执里的那条记录重领链接。
+- **`/complete`**：
+  - 报告带 `actor_model: "deferred"` 时，只认已登记的 `actor_model` 记录，不查 R2、不提交、不推进已发布指针，并在租约回执里写 `publish`。
+  - 会话就此结束的轮次返回 400 `deferral_not_allowed`。
+  - 所有学习轮都要求上一轮已发布，否则返回 409 `previous_round_unpublished`；这项检查排在 `predecessor_not_completed` 和 `round_already_advanced` 之后。
+- **`POST /api/v1/tasks/:id/publish`**，请求体 `{ node_id, timings? }`，`timings` 可含 `upload`、`upload_regrant`、`background`。返回：
+  - 200 `{ ok: true }`，包括幂等的重复调用；
+  - 409 `stale_round`、`publish_not_allowed`、`previous_round_unpublished`、`delta_base_unavailable`；
+  - 400 `missing_artifact`、`artifact_size_mismatch`、`publish_not_expected`。
+- **重领链接**：`POST /tasks/:id/uploads` 对已完成租约只接受回执里那条记录的 sha256（其余返回 409 `publish_record_mismatch`），资格不符返回 `stale_round` 或 `publish_not_allowed`。
+- **对弈派单和预取**：从已发布上传记录取轮次、文件和 delta 基底；`runSupply` 用剩余轮差算 `limit_rows` 和 `fitsLag`。
 - **`pruneTrainingHistory`**：跳过 `pending_publish` 里的租约。
-- **测试**：
-  - “失败情况”中的每一项；
-  - 最后一轮和交接轮拒绝延后；
-  - 重复和过期的 `/publish`；
-  - 三种清理都保住待发布记录；
-  - 零轮差下对弈等待；
-  - 导入线的已发布轮次；
-  - v16 行为和错误码不变。
+- **计时**：已发布轮次的 telemetry 带 `published`；`overviewTelemetry` 据此把 `compress` 和 `upload_grant` 计入前台传输，`background_transfer` 取 `published.background`。
+- **测试**：`test/learner-publish.test.ts`。
