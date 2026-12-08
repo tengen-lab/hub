@@ -445,6 +445,8 @@ export interface LeaseRequest {
   live_sessions?: LiveSession[];
   /** 本节点正在后台收尾（自检、上传、交单）的对弈租约；领新任务时不回收它，但它仍占账号的在途名额。 */
   finalizing_lease_id?: string | null;
+  /** 学习节点主动停机交接中：只领未存档会话的交接轮，不接新活。 */
+  departing?: boolean;
 }
 type NodeRow = {
   id: string;
@@ -463,8 +465,15 @@ type NodeRow = {
   current_release_session: number | string | null;
   admin_roles_json: string | null;
 };
-async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:WorkerRole[]):Promise<
-  {denied:{status:number;body:Record<string,unknown>}} | {node:NodeRow;capabilities:Record<string,unknown>}> {
+async function eligibleNode(
+  env: Env,
+  identity: Identity,
+  nodeId: string,
+  roles: WorkerRole[],
+  options: { allowOutdated?: boolean } = {},
+): Promise<
+  { denied: { status: number; body: Record<string, unknown> } } | { node: NodeRow; capabilities: Record<string, unknown>; outdated: boolean }
+> {
   const deny=(status:number,error:string,detail:Record<string,unknown>={})=>({denied:{status,body:{error,...detail}}});
   if(identity.profile.approval_status!=="approved") return deny(403,"account_not_approved",{message:"Account has not been approved by an administrator yet."});
   const node=await env.DB.prepare(`SELECT n.id,n.status,n.gpu_name,n.capabilities_json,n.current_lease_id,n.idle_next_json,n.admin_roles_json,l.status AS current_status,l.task_kind AS current_kind,l.leased_at AS current_started,
@@ -473,13 +482,15 @@ async function eligibleNode(env:Env,identity:Identity,nodeId:string,roles:Worker
     FROM worker_nodes n JOIN service_settings s ON s.id=1 LEFT JOIN task_leases l ON l.id=n.current_lease_id WHERE n.id=? AND n.user_id=?`).bind(nodeId,identity.id).first<NodeRow>();
   if(!node)return deny(404,"unknown_node",{message:"Worker node not found for this account."});
   const capabilities=safeJsonParse(node.capabilities_json);
-  if((Number.isSafeInteger(capabilities.client_version)?Number(capabilities.client_version):0)<node.minimum)
+  const clientVer = Number.isSafeInteger(capabilities.client_version) ? Number(capabilities.client_version) : 0;
+  const outdated = clientVer < node.minimum;
+  if (outdated && !options.allowOutdated)
     return deny(426,"client_outdated",{min_client_version:node.minimum});
   if(node.status==="quarantined") return deny(403,"node_quarantined",{message:"This node is currently quarantined."});
   if(identity.profile.verification_reason) return deny(403,"account_nodes_quarantined",{reason:identity.profile.verification_reason});
   for(const role of roles) if(!identity.allowedRoles.includes(role)) return deny(403,"forbidden_role",{
     message:`Role '${role}' is not allowed for this account/token (allowed: ${identity.allowedRoles.join(", ")})`});
-  return {node,capabilities};
+  return {node,capabilities,outdated};
 }
 
 export async function leaseImport(env:Env, identity:Identity, nodeId:string, runId:string) {
@@ -618,9 +629,9 @@ export async function leaseNextTask(
   env: Env, origin: string, identity: Identity, body: LeaseRequest,
   parent: string | null = null, receivedAt = new Date().toISOString(),
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const access=await eligibleNode(env,identity,body.node_id,body.roles);
+  const access = await eligibleNode(env, identity, body.node_id, body.roles, { allowOutdated: true });
   if("denied" in access)return access.denied;
-  const {node,capabilities}=access;
+  const { node, capabilities, outdated } = access;
   // 管理员限制了这台机器能做的活时，只按允许的角色派。
   const adminRoles=node.admin_roles_json?safeJsonParse(node.admin_roles_json):null;
   if(Array.isArray(adminRoles))body={...body,roles:body.roles.filter((r)=>adminRoles.includes(r))};
@@ -640,6 +651,49 @@ export async function leaseNextTask(
       !Array.isArray(locals) || !locals.every((x) => x && typeof x.run_id === "string" && Number.isSafeInteger(x.epoch) &&
         Number.isSafeInteger(x.round) && typeof x.session_id === "string" && x.session_id.length)) {
     return { status: 400, body: { error: "invalid_live_sessions" } };
+  }
+  let departing = false;
+  let awaitingCompletedRunHandover = false;
+  if (outdated || body.departing === true) {
+    const sessionState =
+      body.roles.includes("learner") && locals.length > 0
+        ? await env.DB.prepare(
+            `SELECT
+               MAX(CASE WHEN r.status = 'active' AND (r.target_rounds = 0 OR r.current_round < r.target_rounds) THEN 1 ELSE 0 END) AS active_unarchived,
+               MAX(CASE WHEN EXISTS (
+                 SELECT 1 FROM task_leases hl
+                 WHERE hl.run_id = r.id AND hl.node_id = ?1
+                   AND hl.role = 'learner' AND hl.status = 'completed'
+                   AND hl.model_round = r.current_round
+                   AND hl.completed_at >= ?3
+                   AND json_extract(hl.payload_json, '$.release_session') = 1
+               ) THEN 1 ELSE 0 END) AS awaiting_commit
+             FROM training_runs r, json_each(?2) j
+             WHERE r.session_node = ?1
+               AND r.current_round > r.latest_resume_round
+               AND j.value->>'$.run_id' = r.id
+               AND j.value->>'$.session_id' = r.session_id
+               AND j.value->>'$.epoch' = r.epoch
+               AND (
+                 j.value->>'$.round' = r.current_round
+                 OR (?4 AND j.value->>'$.round' = r.current_round + 1 AND EXISTS (
+                   SELECT 1 FROM task_leases dl
+                   WHERE dl.run_id = r.id AND dl.node_id = ?1
+                     AND dl.role = 'learner' AND dl.task_kind = 'learn_round' AND dl.status = 'leased'
+                     AND dl.model_round = r.current_round + 1
+                     AND dl.payload_json->>'$.session_id' = r.session_id
+                 ))
+               )`,
+          )
+            .bind(node.id, JSON.stringify(locals), handoverGraceIso, Number(clientVersion >= PIPELINE_MIN_CLIENT_VERSION))
+            .first<{ active_unarchived: number | null; awaiting_commit: number | null }>()
+        : null;
+    const hasUnarchivedSession = Boolean(sessionState?.active_unarchived || sessionState?.awaiting_commit);
+    if (outdated && !hasUnarchivedSession) {
+      return { status: 426, body: { error: "client_outdated", min_client_version: node.minimum } };
+    }
+    departing = true;
+    awaitingCompletedRunHandover = Boolean(sessionState?.awaiting_commit);
   }
   const previous = node.current_lease_id;
   if (parent && (previous !== parent || JSON.parse(node.idle_next_json ?? "null")?.parent === parent)) {
@@ -760,7 +814,7 @@ export async function leaseNextTask(
         (smoke && run.arm !== SMOKE_ARM) || (run.worker_driver && run.worker_driver !== driver)) continue;
     const hasLocal = run.session_node === node.id && locals.some((x) => x.run_id === run.id && x.session_id === run.session_id &&
       x.epoch === run.epoch && x.round === run.current_round);
-    if (!hasLocal && wantedRoles.has("learner") && run.status === "active" && run.current_round > run.latest_resume_round)
+    if (!departing && !hasLocal && wantedRoles.has("learner") && run.status === "active" && run.current_round > run.latest_resume_round)
       run = await rollbackIfUnavailable(env.DB, run, nowIso) ?? run;
     candidates.push({ run, hasLocal, ...await runSupply(env.DB, run, now.getTime(), node.id) });
   }
@@ -806,7 +860,7 @@ export async function leaseNextTask(
   const ownerEta = Math.min(...owned.map((c) => c.eta));
   const warmFirst=[...owned,...candidates.filter((c)=>!owned.includes(c))];
   let waitingEta = holding && ownerEta >= 0 ? ownerEta : Infinity;
-  let handoverPending = false;
+  let handoverPending = awaitingCompletedRunHandover;
   const nodeVramMb =
     typeof capabilities.gpu_vram_mb === "number" && Number.isFinite(capabilities.gpu_vram_mb)
       ? capabilities.gpu_vram_mb
@@ -1045,6 +1099,9 @@ export async function leaseNextTask(
     return cached;
   };
   for (const phase of ["verify", "learn", "audit", "evaluate", "play", "audit_tail"] as const) for (const cand of phase==="learn"?warmFirst:candidates) {
+    if (departing && (phase !== "learn" || !cand.hasLocal || cand.run.current_round <= cand.run.latest_resume_round)) {
+      continue;
+    }
     const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning, publishedRound } = cand;
     const overrides = safeJsonParse(run.config_overrides_json);
 
@@ -1854,7 +1911,9 @@ export async function leaseNextTask(
         let preemptSession = false;
 
         if (hasLocal) {
-          if (supportsHandover && (await hasOtherOnlineLearner())) {
+          if (departing && run.current_round > run.latest_resume_round) {
+            releaseSession = true;
+          } else if (supportsHandover && (await hasOtherOnlineLearner())) {
             const cluster = await getRunCluster(cand);
             const plan = cluster.learnerPlan;
             if (plan.shouldHandover) {
@@ -2536,7 +2595,7 @@ async function finishLease(db: D1Database, leaseId: string, now: string, effects
     ...extraReceipt,
     ...(next ? { next_request: { node_id: next.node_id, roles: next.roles, games: next.games,
       driver: next.driver, run_id: next.run_id, exclude_runs: next.exclude_runs, live_sessions: next.live_sessions,
-      finalizing_lease_id: next.finalizing_lease_id } } : {}),
+      finalizing_lease_id: next.finalizing_lease_id, ...(next.departing === true ? { departing: true } : {}) } } : {}),
   };
   try {
     // 数据库在交单时检查租约，并在提交成功时登记对弈或评测的提交单位，见 docs/d1-triggers.md。
