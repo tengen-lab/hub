@@ -3,6 +3,7 @@ import type { WorkerRole } from "./domain";
 export const HANDOVER_MIN_GAIN = 1.15;
 export const EVAL_YIELD_MIN_RATIO = 1.15;
 export const CO_RUN_ACTOR_MIN_VRAM_MB = 18 * 1024;
+export const CO_RUN_NATIVE_ACTOR_MIN_VRAM_MB = 15.5 * 1024;
 export const MIN_LEARNER_VRAM_MB = 14 * 1024;
 
 const DEFAULT_LEARNER_SEC = 90;
@@ -39,6 +40,8 @@ export interface ClusterNode {
   eval_rate?: number | null;
   /** Whether this node is currently playing public-ladder games. */
   ladder?: boolean;
+  /** Whether this node runs the current run's self-play in the low-VRAM native-cuda private context. */
+  native_actor?: boolean;
 }
 
 export interface SpeedSampleRow {
@@ -244,19 +247,46 @@ export function estimateActorRowsPerSec(
 }
 
 /**
- * 16 GiB cards (e.g. RTX 4070 Ti SUPER) keep ~12.5 GiB inside the resident CUDAGraph pool
- * while holding a live learning session. Avoid co-running native self-play on that same GPU
- * whenever any other online actor can supply positions; allow solo fallback only if truly alone.
+ * True when a worker executes `self_play_batch` for `game` in the isolated Rust `native-cuda`
+ * private context (~0.65 GiB, destroyed via `cuCtxDestroy` before `learn_round`) rather than
+ * falling back to the resident Python `pytorch` process.
+ */
+export function supportsNativeCudaSelfPlay(
+  actorBackend: string | null | undefined,
+  game: string,
+  workerVersion?: string | null,
+): boolean {
+  if (actorBackend !== "native-cuda") return false;
+  if (game === "xiangqi") return true;
+  if (game === "gomoku15_multirule") {
+    if (typeof workerVersion !== "string") return false;
+    const raw = workerVersion.trim().replace(/^v/, "");
+    const m = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(raw);
+    if (!m) return false;
+    const major = Number(m[1]);
+    const minor = Number(m[2]);
+    return major > 0 || minor >= 32;
+  }
+  return false;
+}
+
+/**
+ * 16 GiB cards (e.g. RTX 4070 Ti SUPER) keep ~13 GiB inside the resident CUDAGraph pool
+ * while holding a live learning session. Avoid co-running Python self-play on < 18 GiB GPUs
+ * whenever any other online actor can supply positions; allow >= 15.5 GiB when self-play runs
+ * in the isolated `native-cuda` context (~0.65 GiB, destroyed before the next `learn_round`).
  */
 export function canCoRunActorWithSession(
   gpuVramMb: number | null | undefined,
   hasOtherActors: boolean,
+  nativeCudaActor = false,
 ): boolean {
   if (!hasOtherActors) return true;
   if (typeof gpuVramMb !== "number" || !Number.isFinite(gpuVramMb) || gpuVramMb <= 0) {
     return true;
   }
-  return gpuVramMb >= CO_RUN_ACTOR_MIN_VRAM_MB;
+  const minVramMb = nativeCudaActor ? CO_RUN_NATIVE_ACTOR_MIN_VRAM_MB : CO_RUN_ACTOR_MIN_VRAM_MB;
+  return gpuVramMb >= minVramMb;
 }
 
 function isLearnerEligible(node: ClusterNode): boolean {
@@ -347,7 +377,11 @@ export function clusterThroughputForLearner(
     rate = learnRate;
   } else if (
     candidate.roles.includes("actor") &&
-    canCoRunActorWithSession(candidate.gpu_vram_mb, otherActors.length > 0)
+    canCoRunActorWithSession(
+      candidate.gpu_vram_mb,
+      otherActors.length > 0,
+      candidate.native_actor === true && !candidate.holds_other_session,
+    )
   ) {
     const ownActorRps = estimateActorRowsPerSec(candidate, priors);
     const coRunRate = (otherActorRps + ownActorRps) / (targetRows + learnSec * ownActorRps);
