@@ -36,6 +36,7 @@ import {
   computeGpuSpeedPriors,
   planEvaluation,
   planLearner,
+  supportsNativeCudaSelfPlay,
   type ClusterNode,
   type GpuSpeedPriors,
   type LearnerPlan,
@@ -1043,6 +1044,13 @@ export async function leaseNextTask(
           other.session_id !== null &&
           r.last_seen_at >= nodeSessionCutoff,
       );
+      const nativeActor =
+        !smoke &&
+        supportsNativeCudaSelfPlay(
+          typeof caps.actor_backend === "string" ? caps.actor_backend : null,
+          c.run.game,
+          typeof caps.worker_version === "string" ? caps.worker_version : null,
+        );
 
       clusterNodes.push({
         id: r.id,
@@ -1062,6 +1070,7 @@ export async function leaseNextTask(
         active_run_id: isSelf ? null : r.current_run_id,
         actor_rows_per_sec: actorRps,
         learner_seconds: learnSec,
+        native_actor: nativeActor,
       });
     }
 
@@ -2059,14 +2068,23 @@ export async function leaseNextTask(
       if (handoverPending && hasLocal) {
         continue;
       }
-      const holdsAnySession = holding || locals.some((l) => !discardSessions.includes(l.run_id));
+      const retainedSessions = locals.filter((l) => !discardSessions.includes(l.run_id));
+      const holdsAnySession = holding || retainedSessions.length > 0;
       if (holdsAnySession && wantedRoles.has("learner")) {
-        // Protect <= 18 GiB GPUs (e.g. 4070 Ti SUPER 16 GiB) from co-running native self-play
-        // while holding a ~12.5 GiB resident CUDAGraph learner session whenever other actors exist
-        // (including between active actor leases or while holding a paused run's session).
-        if (!canCoRunActorWithSession(nodeVramMb, true)) {
+        const selfNativeActor =
+          !smoke &&
+          retainedSessions.length <= 1 &&
+          supportsNativeCudaSelfPlay(
+            typeof capabilities.actor_backend === "string" ? capabilities.actor_backend : null,
+            run.game,
+            typeof capabilities.worker_version === "string" ? capabilities.worker_version : null,
+          );
+        // Protect <= 18 GiB GPUs from co-running Python self-play while holding a resident CUDAGraph
+        // learner session whenever other actors exist; allow >= 15.5 GiB (e.g. 4070 Ti SUPER 16 GiB)
+        // when self-play runs in the isolated native-cuda context (~0.65 GiB, released before learn_round).
+        if (!canCoRunActorWithSession(nodeVramMb, true, selfNativeActor)) {
           const hasOtherActors = sustainedRowsPerSec > 0 || (await hasOtherOnlineActor(run));
-          if (!canCoRunActorWithSession(nodeVramMb, hasOtherActors)) {
+          if (!canCoRunActorWithSession(nodeVramMb, hasOtherActors, selfNativeActor)) {
             if (holding) waitingEta = Math.min(waitingEta, ownerEta);
             continue;
           }

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { learnerCanPlay, learnerGapEvals } from "../src/dispatch";
 import {
+  CO_RUN_NATIVE_ACTOR_MIN_VRAM_MB,
   canCoRunActorWithSession,
   computeGpuSpeedPriors,
   estimateGpuModelPrior,
   estimateLearnerSpeed,
   planEvaluation,
   planLearner,
+  supportsNativeCudaSelfPlay,
   type ClusterNode,
 } from "../src/planner";
 import { SESSION_TTL_SEC } from "../src/timing";
@@ -40,6 +42,7 @@ async function registerWithHardware(
   gpuName: string,
   gpuVramMb: number,
   engines: string[] = [],
+  extraCaps: Record<string, unknown> = {},
 ): Promise<TestNode> {
   const res = await ctx.request("/api/v1/nodes/register", {
     key,
@@ -54,6 +57,7 @@ async function registerWithHardware(
         external_engines: engines,
         internal_eval: true,
         eval_opponent_pairs: true,
+        ...extraCaps,
       },
     },
   });
@@ -236,11 +240,22 @@ describe("dynamic cluster planner (unit)", () => {
     expect(handoverG4.bestNodeId).toBe("colab-g4");
   });
 
-  it("guards 16 GiB GPUs from co-running actor with a resident CUDAGraph learner session unless solo", () => {
+  it("guards 16 GiB GPUs from co-running actor with a resident CUDAGraph learner session unless solo or native-cuda", () => {
+    expect(CO_RUN_NATIVE_ACTOR_MIN_VRAM_MB).toBe(15.5 * 1024);
     expect(canCoRunActorWithSession(16375, true)).toBe(false);
+    expect(canCoRunActorWithSession(16375, true, false)).toBe(false);
+    expect(canCoRunActorWithSession(16375, true, true)).toBe(true);
+    expect(canCoRunActorWithSession(15109, true, true)).toBe(false);
     expect(canCoRunActorWithSession(16375, false)).toBe(true);
     expect(canCoRunActorWithSession(22563, true)).toBe(true);
     expect(canCoRunActorWithSession(40441, true)).toBe(true);
+
+    expect(supportsNativeCudaSelfPlay("native-cuda", "xiangqi", "0.31.0")).toBe(true);
+    expect(supportsNativeCudaSelfPlay("native-cuda", "gomoku15_multirule", "0.31.0")).toBe(false);
+    expect(supportsNativeCudaSelfPlay("native-cuda", "gomoku15_multirule", "0.32.0")).toBe(true);
+    expect(supportsNativeCudaSelfPlay("native-cuda", "gomoku15_multirule", "0.32.1")).toBe(true);
+    expect(supportsNativeCudaSelfPlay("native-cuda", "go9", "0.32.1")).toBe(false);
+    expect(supportsNativeCudaSelfPlay("pytorch", "xiangqi", "0.32.1")).toBe(false);
   });
 
   it("routes milestone evaluations to cheaper idle actors and caps concurrency", () => {
@@ -1182,5 +1197,172 @@ describe("dynamic scheduling end-to-end (D1)", () => {
     expect(sp!).toBeLessThanOrEqual(76);
     expect(rs!).toBeGreaterThan(70);
     expect(rs!).toBeLessThanOrEqual(76);
+  });
+
+  it("allows 16 GiB learners to co-run native-cuda gap self-play on supported games while guarding Python fallbacks and multi-session", async () => {
+    const { ctx, run: xqRun, learner, admin } = await setup({
+      game: "xiangqi",
+      arm: "XQ_b6c512",
+      milestone_interval: 16,
+      samples_per_round: 65536,
+      reuse: 4,
+    });
+    const oldOffline = new Date(Date.now() - 3600_000).toISOString();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET last_seen_at=? WHERE id=?").bind(oldOffline, learner.nodeId).run();
+
+    const rtx4070 = await registerWithHardware(
+      ctx,
+      learner.key,
+      "4070tis",
+      ["learner", "actor"],
+      "NVIDIA GeForce RTX 4070 Ti SUPER",
+      16375,
+      [],
+      {
+        client_version: 20,
+        actor_backend: "native-cuda",
+        worker_version: "0.32.1",
+        supported_games: ["xiangqi", "gomoku15_multirule", "go9"],
+      },
+    );
+    const ext2080 = await registerWithHardware(
+      ctx,
+      learner.key,
+      "2080ti-0",
+      ["actor"],
+      "NVIDIA GeForce RTX 2080 Ti",
+      22000,
+      [],
+      { client_version: 20, actor_backend: "native-cuda", worker_version: "0.32.1" },
+    );
+
+    // 4070tis completes round 1 on xiangqi and holds its live learner session.
+    const r1 = (await pollNode(ctx, rtx4070, ["learner", "actor"], ["xiangqi"])).lease;
+    expect(r1.payload.kind).toBe("learn_round");
+    await prepareRound(ctx, rtx4070, r1);
+    expect(
+      (
+        await complete(ctx, rtx4070, r1.lease_id, {
+          kind: "learn_done",
+          rows_added: 0,
+          samples_trained: 0,
+          session_id: r1.sessionId,
+          shard_verdicts: [],
+        })
+      ).status,
+    ).toBe(200);
+
+    // Give both nodes realistic speeds and put ext2080 in-flight with a long ETA (~170s remaining for 16,384 rows).
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(
+        "INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,actor_seconds,actor_play_seconds,actor_evals,actor_rows) VALUES(?,?,90,88,430000,4400)",
+      ).bind(xqRun.id, ext2080.nodeId),
+      ctx.env.DB.prepare(
+        "INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds,actor_seconds,actor_play_seconds,actor_evals,actor_rows) VALUES(?,?,45,65,64,750000,7700)",
+      ).bind(xqRun.id, rtx4070.nodeId),
+    ]);
+    const extLease = (await pollNode(ctx, ext2080, ["actor"], ["xiangqi"])).lease;
+    expect(extLease.payload.kind).toBe("self_play_batch");
+
+    // 1. Holding a single xiangqi session with native-cuda: 4070tis claims a gap self_play_batch!
+    const gapPlay = (await pollNode(ctx, rtx4070, ["learner", "actor"], ["xiangqi"])).lease;
+    expect(gapPlay).toBeTruthy();
+    expect(gapPlay.payload.kind).toBe("self_play_batch");
+    expect(gapPlay.payload.run.id).toBe(xqRun.id);
+
+    // Release 4070tis's actor lease so we can test guard rails cleanly.
+    await ctx.env.DB.prepare("UPDATE task_leases SET status='cancelled' WHERE id=?").bind(gapPlay.lease_id).run();
+    await ctx.env.DB.prepare("UPDATE worker_nodes SET current_lease_id=NULL, current_role=NULL WHERE id=?").bind(rtx4070.nodeId).run();
+
+    // 2. Holding >1 resident learning sessions simultaneously: guard stays active even on native-cuda xiangqi.
+    const secondRunRes = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "gm", game: "gomoku15_multirule", arm: "GM15_b4c384", samples_per_round: 65536, reuse: 4, milestone_interval: 16 },
+    });
+    const gmRun = ((await secondRunRes.json()) as any).run;
+    await ctx.env.DB.prepare("UPDATE training_runs SET status='paused', session_node=?, session_id='sess-gm', current_round=1 WHERE id=?")
+      .bind(rtx4070.nodeId, gmRun.id)
+      .run();
+    const savedSessions = [...rtx4070.sessions!];
+    rtx4070.sessions = [...savedSessions, { run_id: gmRun.id, epoch: 0, round: 1, session_id: "sess-gm" }];
+    const multiSessionPoll = await pollNode(ctx, rtx4070, ["learner", "actor"], ["xiangqi"]);
+    expect(multiSessionPoll.lease).toBeNull();
+    rtx4070.sessions = savedSessions;
+
+    // 3. On go9 (no native-cuda self-play), 4070tis still stays guarded while holding its session.
+    const go9Res = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "go9", game: "go9", arm: "b3c128", samples_per_round: 65536, reuse: 4, milestone_interval: 16 },
+    });
+    const go9Run = ((await go9Res.json()) as any).run;
+    await ctx.env.DB.prepare("UPDATE training_runs SET status='paused' WHERE id=?").bind(xqRun.id).run();
+    const go9r1 = (await pollNode(ctx, rtx4070, ["learner", "actor"], ["go9"])).lease;
+    expect(go9r1.payload.kind).toBe("learn_round");
+    await prepareRound(ctx, rtx4070, go9r1);
+    expect(
+      (
+        await complete(ctx, rtx4070, go9r1.lease_id, {
+          kind: "learn_done",
+          rows_added: 0,
+          samples_trained: 0,
+          session_id: go9r1.sessionId,
+          shard_verdicts: [],
+        })
+      ).status,
+    ).toBe(200);
+    await pollNode(ctx, ext2080, ["actor"], ["go9"]);
+    const go9Poll = await pollNode(ctx, rtx4070, ["learner", "actor"], ["go9"]);
+    expect(go9Poll.lease).toBeNull();
+
+    // 4. On gomoku15_multirule: worker_version 0.31.0 is guarded (Python fallback), 0.32.1 is allowed (native-cuda).
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE training_runs SET status='paused' WHERE id=?").bind(go9Run.id),
+      ctx.env.DB.prepare("UPDATE training_runs SET status='active', session_node=NULL, session_id=NULL, current_round=0 WHERE id=?").bind(gmRun.id),
+    ]);
+    rtx4070.sessions = [];
+    const gmR1 = (await pollNode(ctx, rtx4070, ["learner", "actor"], ["gomoku15_multirule"])).lease;
+    expect(gmR1.payload.kind).toBe("learn_round");
+    await prepareRound(ctx, rtx4070, gmR1);
+    expect(
+      (
+        await complete(ctx, rtx4070, gmR1.lease_id, {
+          kind: "learn_done",
+          rows_added: 0,
+          samples_trained: 0,
+          session_id: gmR1.sessionId,
+          shard_verdicts: [],
+        })
+      ).status,
+    ).toBe(200);
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(
+        "INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,actor_seconds,actor_play_seconds,actor_evals,actor_rows) VALUES(?,?,90,88,430000,4400)",
+      ).bind(gmRun.id, ext2080.nodeId),
+      ctx.env.DB.prepare(
+        "INSERT OR REPLACE INTO node_run_speeds(run_id,node_id,learner_seconds,actor_seconds,actor_play_seconds,actor_evals,actor_rows) VALUES(?,?,45,65,64,750000,7700)",
+      ).bind(gmRun.id, rtx4070.nodeId),
+    ]);
+    const extGmLease = (await pollNode(ctx, ext2080, ["actor"], ["gomoku15_multirule"])).lease;
+    expect(extGmLease.payload.kind).toBe("self_play_batch");
+
+    // Downgrade capabilities worker_version to 0.31.0 -> must be guarded on gomoku15_multirule.
+    await ctx.env.DB.prepare(
+      "UPDATE worker_nodes SET capabilities_json=json_set(capabilities_json,'$.worker_version','0.31.0') WHERE id=?",
+    )
+      .bind(rtx4070.nodeId)
+      .run();
+    const gmOldPoll = await pollNode(ctx, rtx4070, ["learner", "actor"], ["gomoku15_multirule"]);
+    expect(gmOldPoll.lease).toBeNull();
+
+    // Restore 0.32.1 -> allowed to co-run native-cuda on gomoku15_multirule!
+    await ctx.env.DB.prepare(
+      "UPDATE worker_nodes SET capabilities_json=json_set(capabilities_json,'$.worker_version','0.32.1') WHERE id=?",
+    )
+      .bind(rtx4070.nodeId)
+      .run();
+    const gmNewPoll = await pollNode(ctx, rtx4070, ["learner", "actor"], ["gomoku15_multirule"]);
+    expect(gmNewPoll.lease).toBeTruthy();
+    expect(gmNewPoll.lease.payload.kind).toBe("self_play_batch");
+    expect(gmNewPoll.lease.payload.run.id).toBe(gmRun.id);
   });
 });
