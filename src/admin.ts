@@ -130,6 +130,24 @@ export async function handleAdminSettingsPatch(
   if (body.min_client_version !== undefined && (!Number.isSafeInteger(body.min_client_version) || body.min_client_version < 0)) {
     return Response.json({ error: "min_client_version must be a non-negative integer" }, { status: 400 });
   }
+  if (body.min_client_version !== undefined) {
+    const nowIso = new Date().toISOString();
+    const req = await env.DB.prepare(
+      `SELECT COALESCE(MAX(${overrideRequiredVersionSql("ov")}), 0) AS req
+       FROM (
+         SELECT config_overrides_json AS ov FROM training_runs WHERE status IN ('active', 'paused')
+         UNION ALL
+         SELECT config_overrides_json AS ov FROM selfplay_shards
+         WHERE (status = 'pending' OR audit_status = 'pending') AND config_overrides_json IS NOT NULL
+         UNION ALL
+         SELECT json_extract(payload_json, '$.config_overrides') AS ov FROM task_leases
+         WHERE status = 'leased' AND expires_at > ?1 AND json_extract(payload_json, '$.config_overrides') IS NOT NULL
+       )`,
+    ).bind(nowIso).first<{ req: number }>();
+    if ((req?.req ?? 0) > body.min_client_version) {
+      return Response.json({ error: "client_upgrade_required" }, { status: 409 });
+    }
+  }
   if (body.spot_check_prob !== undefined && (typeof body.spot_check_prob !== "number" || !Number.isFinite(body.spot_check_prob) ||
       body.spot_check_prob < 0 || body.spot_check_prob > 1)) return Response.json({ error: "spot_check_prob must be in 0..1" }, { status: 400 });
   const rate = body.gpu_hour_rate;
@@ -274,15 +292,45 @@ export async function handleAdminCreateRun(
     ? Math.max(1, Math.round(2 ** 20 / samples))
     : Math.max(1, Math.floor(Number(body.milestone_interval)));
   const maxLag = Math.max(0, Math.floor(Number(body.max_model_lag_rounds ?? 32)));
-  const overrides =
-    body.config_overrides && typeof body.config_overrides === "object"
-      ? JSON.stringify(body.config_overrides)
-      : "{}";
-
   const history = body.import === undefined ? null : importHistory(body.import);
   if (typeof history === "string") return Response.json({error:"invalid_import",field:history},{status:400});
   if (history && body.config_overrides !== undefined && (!body.config_overrides || typeof body.config_overrides!=="object" || Array.isArray(body.config_overrides))) {
     return Response.json({error:"invalid_import",field:"config_overrides"},{status:400});
+  }
+  let overrides = "{}";
+  if (history) {
+    if (body.config_overrides && typeof body.config_overrides === "object") {
+      const reqVer = requiredClientVersionForOverrides(body.config_overrides as Record<string, unknown>);
+      if (reqVer > 0) {
+        const minVer =
+          (await env.DB.prepare("SELECT min_client_version FROM service_settings WHERE id = 1").first<number>("min_client_version")) ?? 0;
+        if (minVer < reqVer) {
+          return Response.json({ error: "client_upgrade_required" }, { status: 409 });
+        }
+      }
+      overrides = JSON.stringify(body.config_overrides);
+    }
+  } else if (body.config_overrides !== undefined) {
+    const parsed = overridePatch(body.config_overrides);
+    if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
+    const cleaned = Object.fromEntries(
+      Object.entries(body.config_overrides as Record<string, unknown>).filter(([, v]) => v !== null),
+    );
+    if (
+      cleaned.publish_swa_actor === "on" &&
+      !(typeof cleaned.swa_scale === "number" && Number.isSafeInteger(cleaned.swa_scale) && cleaned.swa_scale >= 1)
+    ) {
+      return Response.json({ error: "config_overrides.publish_swa_actor requires swa_scale >= 1" }, { status: 400 });
+    }
+    const reqVer = requiredClientVersionForOverrides(cleaned);
+    if (reqVer > 0) {
+      const minVer =
+        (await env.DB.prepare("SELECT min_client_version FROM service_settings WHERE id = 1").first<number>("min_client_version")) ?? 0;
+      if (minVer < reqVer) {
+        return Response.json({ error: "client_upgrade_required" }, { status: 409 });
+      }
+    }
+    overrides = JSON.stringify(cleaned);
   }
   const db=env.DB;
   const create = db.prepare(`INSERT INTO training_runs (
@@ -307,9 +355,40 @@ export async function handleAdminCreateRun(
 }
 
 /** 训练线运行中可改的配置，和客户端认得的覆盖项一致；写错一个字，所有机器都会拒绝这条线。 */
-const OVERRIDE_NUMBERS = ["n_parallel_sp", "n_evals_full", "root_buf_cap", "lr_decay_rounds", "eval_mcts_evals", "eval_pairs", "swa_scale"];
+const OVERRIDE_NUMBERS = [
+  "n_parallel_sp",
+  "n_evals_full",
+  "n_evals_fast",
+  "max_considered_actions",
+  "root_buf_cap",
+  "lr_decay_rounds",
+  "eval_mcts_evals",
+  "eval_pairs",
+  "swa_scale",
+];
 const OVERRIDE_WORDS = ["compile_eval", "compile_train", "grad_checkpoint", "publish_swa_actor"];
 const V15_OVERRIDES = ["swa_scale", "publish_swa_actor"];
+const V22_OVERRIDES = ["max_considered_actions", "n_evals_fast"];
+
+export function requiredClientVersionForOverrides(overrides: Record<string, unknown>): number {
+  let req = 0;
+  for (const [key, v] of Object.entries(overrides)) {
+    if (v === null || v === undefined) continue;
+    if (V22_OVERRIDES.includes(key)) req = Math.max(req, 22);
+    else if (V15_OVERRIDES.includes(key)) req = Math.max(req, 15);
+  }
+  return req;
+}
+
+function overrideRequiredVersionSql(expr: string): string {
+  return `(CASE
+    WHEN json_type(${expr}, '$.max_considered_actions') IS NOT NULL
+      OR json_type(${expr}, '$.n_evals_fast') IS NOT NULL THEN 22
+    WHEN json_type(${expr}, '$.swa_scale') IS NOT NULL
+      OR json_type(${expr}, '$.publish_swa_actor') IS NOT NULL THEN 15
+    ELSE 0
+  END)`;
+}
 const PATCH_FIELDS = [
   "status",
   "priority",
@@ -326,14 +405,15 @@ const PATCH_FIELDS = [
 ];
 
 /** 合并进现有覆盖项的 JSON（null 表示删掉该项），不合法时返回错误说明。 */
-function overridePatch(value: unknown): { json: string; requiresV15: boolean } | { error: string } {
+function overridePatch(value: unknown): { json: string; requiredClientVersion: number } | { error: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "config_overrides must be an object" };
-  let requiresV15 = false;
+  let requiredClientVersion = 0;
   for (const [key, v] of Object.entries(value)) {
     if (v === null) continue;
     const validNum =
       key === "root_buf_cap" ? (v === 0 || Number(v) >= 16)
       : key === "swa_scale" ? Number(v) >= 0
+      : key === "max_considered_actions" ? Number(v) >= 2
       : Number(v) >= 1;
     const validWord =
       key === "publish_swa_actor" ? (v === "on" || v === "off")
@@ -342,9 +422,10 @@ function overridePatch(value: unknown): { json: string; requiresV15: boolean } |
       : !OVERRIDE_WORDS.includes(key) || !validWord) {
       return { error: OVERRIDE_NUMBERS.includes(key) || OVERRIDE_WORDS.includes(key) ? `config_overrides.${key} is invalid` : `Unknown config override: ${key}` };
     }
-    if (V15_OVERRIDES.includes(key)) requiresV15 = true;
+    if (V22_OVERRIDES.includes(key)) requiredClientVersion = Math.max(requiredClientVersion, 22);
+    else if (V15_OVERRIDES.includes(key)) requiredClientVersion = Math.max(requiredClientVersion, 15);
   }
-  return { json: JSON.stringify(value), requiresV15 };
+  return { json: JSON.stringify(value), requiredClientVersion };
 }
 
 export async function handleAdminPatchRun(
@@ -438,23 +519,25 @@ export async function handleAdminPatchRun(
   }
   const overrides = body.config_overrides === undefined ? null : overridePatch(body.config_overrides);
   if (overrides && "error" in overrides) return Response.json({ error: overrides.error }, { status: 400 });
-  const requiresV15 = overrides?.requiresV15 ?? false;
-  const minLearnerVersion = requiresV15 ? 15 : 10;
+  const postOverridesExpr = "CASE WHEN ?6 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?6) END";
+  const postReqVerExpr = overrideRequiredVersionSql(postOverridesExpr);
+  const diagPostOverridesExpr = "CASE WHEN ?3 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?3) END";
+  const diagReqVerExpr = overrideRequiredVersionSql(diagPostOverridesExpr);
   const nowIso = new Date().toISOString();
   const [edit] = await env.DB.batch([env.DB.prepare(
     `UPDATE training_runs SET status = CASE WHEN ?1 = 'active' AND verification_pause_reason IS NOT NULL
         AND COALESCE(?7, target_rounds) > 0 AND current_round >= COALESCE(?7, target_rounds) THEN 'completed' ELSE COALESCE(?1,status) END,
        verification_pause_reason = CASE WHEN ?1 IN ('active','completed') THEN NULL ELSE verification_pause_reason END,
        priority = COALESCE(?2, priority), milestone_interval = COALESCE(?5, milestone_interval), updated_at = ?3,
-       config_overrides_json = CASE WHEN ?6 IS NULL THEN config_overrides_json ELSE json_patch(config_overrides_json, ?6) END,
+       config_overrides_json = ${postOverridesExpr},
        target_rounds = COALESCE(?7, target_rounds),
        max_model_lag_rounds = COALESCE(?8, max_model_lag_rounds),
        samples_per_round = COALESCE(?9, samples_per_round),
        reuse = COALESCE(?10, reuse),
-       auto_scale_budget = COALESCE(?13, auto_scale_budget),
-       auto_budget_consecutive_k = CASE WHEN ?14 = 1 THEN ?15 ELSE auto_budget_consecutive_k END,
-       auto_budget_max_evals = CASE WHEN ?16 = 1 THEN ?17 ELSE auto_budget_max_evals END,
-       auto_budget_probe_pairs = CASE WHEN ?18 = 1 THEN ?19 ELSE auto_budget_probe_pairs END,
+       auto_scale_budget = COALESCE(?11, auto_scale_budget),
+       auto_budget_consecutive_k = CASE WHEN ?12 = 1 THEN ?13 ELSE auto_budget_consecutive_k END,
+       auto_budget_max_evals = CASE WHEN ?14 = 1 THEN ?15 ELSE auto_budget_max_evals END,
+       auto_budget_probe_pairs = CASE WHEN ?16 = 1 THEN ?17 ELSE auto_budget_probe_pairs END,
        budget_changed_round = CASE WHEN ?6 IS NOT NULL
          AND COALESCE(json_extract(json_patch(config_overrides_json, ?6), '$.n_evals_full'), 32)
              IS NOT COALESCE(json_extract(config_overrides_json, '$.n_evals_full'), 32)
@@ -480,17 +563,19 @@ export async function handleAdminPatchRun(
          OR COALESCE(json_extract(json_patch(config_overrides_json, ?6), '$.publish_swa_actor'), '') <> 'on'
          OR (COALESCE(json_type(json_patch(config_overrides_json, ?6), '$.swa_scale'), '') = 'integer'
              AND COALESCE(json_extract(json_patch(config_overrides_json, ?6), '$.swa_scale'), 0) >= 1))
-       AND (?12 = 0 OR (SELECT min_client_version FROM service_settings WHERE id = 1) >= 15)
+       AND ((?6 IS NULL AND (?1 IS NULL OR ?1 <> 'active'))
+         OR ${postReqVerExpr} = 0
+         OR (SELECT min_client_version FROM service_settings WHERE id = 1) >= ${postReqVerExpr})
        AND ((?6 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL)
-         OR ((session_id IS NULL OR COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) >= ?11)
+         OR ((session_id IS NULL OR COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) >= MAX(10, ${postReqVerExpr}))
            AND NOT EXISTS (
              SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id
              WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round'
-               AND l.status = 'leased' AND l.expires_at > ?3 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < ?11
+               AND l.status = 'leased' AND l.expires_at > ?3 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < MAX(10, ${postReqVerExpr})
            )))`,
   ).bind(
     status, priority, nowIso, runId, interval ?? null, overrides?.json ?? null, targetRounds ?? null,
-    maxLag ?? null, samples ?? null, reuse ?? null, minLearnerVersion, requiresV15 ? 1 : 0,
+    maxLag ?? null, samples ?? null, reuse ?? null,
     autoScaleBudget === undefined ? null : Number(autoScaleBudget),
     consecutiveK === undefined ? 0 : 1, consecutiveK ?? null,
     maxEvals === undefined ? 0 : 1, maxEvals ?? null,
@@ -506,11 +591,12 @@ export async function handleAdminPatchRun(
            AND NOT (COALESCE(json_type(json_patch(config_overrides_json, ?3), '$.swa_scale'), '') = 'integer'
              AND COALESCE(json_extract(json_patch(config_overrides_json, ?3), '$.swa_scale'), 0) >= 1)) AS swa_invalid,
          (SELECT min_client_version FROM service_settings WHERE id = 1) AS min_client_version,
-         ((session_id IS NOT NULL AND COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) < ?4)
-           OR EXISTS(SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?1 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < ?4)) AS legacy_session_learner
+         ${diagReqVerExpr} AS required_client_version,
+         ((session_id IS NOT NULL AND COALESCE((SELECT json_extract(capabilities_json, '$.client_version') FROM worker_nodes WHERE id = training_runs.session_node), 0) < MAX(10, ${diagReqVerExpr}))
+           OR EXISTS(SELECT 1 FROM task_leases l JOIN worker_nodes wn ON wn.id = l.node_id WHERE l.run_id = training_runs.id AND l.role = 'learner' AND COALESCE(l.task_kind, json_extract(l.payload_json, '$.kind')) = 'learn_round' AND l.status = 'leased' AND l.expires_at > ?1 AND COALESCE(json_extract(wn.capabilities_json, '$.client_version'), 0) < MAX(10, ${diagReqVerExpr}))) AS legacy_session_learner
        FROM training_runs WHERE id = ?2`,
-    ).bind(nowIso, runId, overrides?.json ?? null, minLearnerVersion)
-      .first<{id:string;status:string;restore_blocked:number;current_round:number;import_pending:number;leased_round:number;swa_invalid:number;min_client_version:number;legacy_session_learner:number}>();
+    ).bind(nowIso, runId, overrides?.json ?? null)
+      .first<{id:string;status:string;restore_blocked:number;current_round:number;import_pending:number;leased_round:number;swa_invalid:number;min_client_version:number;required_client_version:number;legacy_session_learner:number}>();
     if (!exists) return Response.json({ error: "Run not found" }, { status: 404 });
     if (exists.swa_invalid) {
       return Response.json({ error: "config_overrides.publish_swa_actor requires swa_scale >= 1" }, { status: 400 });
@@ -523,7 +609,7 @@ export async function handleAdminPatchRun(
     if (targetRounds !== undefined && targetRounds > 0 && targetRounds <= exists.leased_round) {
       return Response.json({ error: "target_rounds_already_reached" }, { status: 409 });
     }
-    if (requiresV15 && exists.min_client_version < 15) {
+    if ((overrides !== null || status === "active") && exists.required_client_version > 0 && exists.min_client_version < exists.required_client_version) {
       return Response.json({ error: "client_upgrade_required" }, { status: 409 });
     }
     if ((overrides !== null || maxLag !== undefined || samples !== undefined || reuse !== undefined) && exists.legacy_session_learner) {
