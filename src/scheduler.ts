@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { requiredClientVersionForOverrides } from "./admin";
 import { cleanPublishTimings, cleanTimings, diagnostic, summarizeActors, versions, type TaskTelemetry } from "./telemetry";
 import {
   CONTACT_TTL_SEC,
@@ -502,6 +503,9 @@ export async function leaseImport(env:Env, identity:Identity, nodeId:string, run
   const run=await db.prepare("SELECT * FROM training_runs WHERE id=?").bind(runId).first<TrainingRunRow>();
   if(!run)return {status:404,body:{error:"run_not_found"}};
   if(run.created_by!==identity.id)return {status:403,body:{error:"import_owner_required"}};
+  const importReqVer=requiredClientVersionForOverrides(safeJsonParse(run.config_overrides_json));
+  const importClientVer=Number.isSafeInteger(access.capabilities.client_version)?Number(access.capabilities.client_version):0;
+  if(importClientVer<importReqVer)return {status:426,body:{error:"client_outdated",min_client_version:importReqVer}};
   await sweepExpiredLeases(db);
   const id=`lease_${crypto.randomUUID().replaceAll("-","").slice(0,14)}`;
   const now=new Date(),at=now.toISOString(),end=new Date(now.getTime()+CONTACT_TTL_SEC*1000).toISOString();
@@ -978,11 +982,15 @@ export async function leaseNextTask(
     const legacySessionCutoff = onlineSince(now.getTime());
     const clusterNodes: ClusterNode[] = [];
 
+    const runMinimum = Math.max(
+      node.minimum,
+      requiredClientVersionForOverrides(safeJsonParse(c.run.config_overrides_json)),
+    );
     for (const r of rows) {
       const isSelf = r.id === node.id;
       const caps = isSelf ? capabilities : safeJsonParse(r.capabilities_json);
       const clientVer = Number.isSafeInteger(caps.client_version) ? Number(caps.client_version) : 0;
-      if (clientVer < node.minimum) continue;
+      if (clientVer < runMinimum) continue;
       if (
         Array.isArray(caps.supported_games) &&
         caps.supported_games.length > 0 &&
@@ -1113,6 +1121,8 @@ export async function leaseNextTask(
     }
     const { run, hasLocal, supply, ownSeconds, targetEvals, estimatedRows, fitsLag, evalsPerRow, sustainedRowsPerSec, isLearning, publishedRound } = cand;
     const overrides = safeJsonParse(run.config_overrides_json);
+    const runOverrideMinVer = requiredClientVersionForOverrides(overrides);
+    if (clientVersion < runOverrideMinVer) continue;
 
     const files = new Set<string>();
     const reference = (key: string) => {
@@ -1318,14 +1328,14 @@ export async function leaseNextTask(
          WHERE n.id<>?1 AND n.status<>'quarantined' AND n.last_seen_at>=?2 AND p.approval_status='approved' AND p.verification_reason IS NULL
          AND (NOT ?6 OR json_type(n.capabilities_json,'$.internal_eval')='true')
          AND (NOT ?7 OR json_type(n.capabilities_json,'$.eval_opponent_pairs')='true')
-         AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=s.min_client_version
+         AND (p.role='admin' OR p.can_learn) AND COALESCE(n.capabilities_json->>'$.client_version',0)>=MAX(s.min_client_version,?9)
          AND 'learner' IN (SELECT value FROM json_each(COALESCE(n.dispatch_json->'$.roles',n.roles_json)))
          AND (COALESCE(json_array_length(n.capabilities_json,'$.supported_games'),0)=0 OR ?3 IN (SELECT value FROM json_each(n.capabilities_json,'$.supported_games')))
          AND (?8=0 OR NOT EXISTS (SELECT 1 FROM training_runs WHERE session_node=n.id))
          AND (n.dispatch_json IS NULL OR (COALESCE(n.dispatch_json->>'$.run_id',?4)=?4 AND n.dispatch_json->>'$.driver'=?5 AND
            ?4 NOT IN (SELECT value FROM json_each(n.dispatch_json,'$.exclude_runs')) AND
            (json_array_length(n.dispatch_json,'$.games')=0 OR ?3 IN (SELECT value FROM json_each(n.dispatch_json,'$.games'))))) LIMIT 1`,
-      ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(needsInternal), Number(needsPairs), Number(sessionFree)).first();
+      ).bind(node.id, onlineSince(now.getTime()), run.game, run.id, driver, Number(needsInternal), Number(needsPairs), Number(sessionFree), runOverrideMinVer).first();
       const skipEvalVerify = !verify && isVerificationExempt(node.verification_mode, identity.profile.role);
       const canAssignPairs = !verify && Boolean(engine) && run.arm !== SMOKE_ARM &&
         (skipEvalVerify || (opponentPairs && wantedRoles.has("learner")) || Boolean(await hasOtherVerifier(true, true)));

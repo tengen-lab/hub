@@ -96,7 +96,7 @@ curl -sS -X POST $HUB/api/v1/admin/runs \
 | `reuse` | 4 | 每个通过校验的新根局面可学几条，正整数 |
 | `milestone_interval` | `1048576 / samples_per_round`，四舍五入，至少 1 轮 | 每隔多少轮保存一份里程碑权重并安排评测。每轮学 65,536 个局面时，默认每 16 轮一次 |
 | `max_model_lag_rounds` | 32 | 棋谱所用权重最多允许落后几轮 |
-| `config_overrides` | `{}` | 原样传给 engine 的配置覆盖。`eval_mcts_evals` 是里程碑评测（含复核）时天元每步的评估次数，不设时用 engine 天梯文件里的值（象棋 64）；评测和复核各自读任务里的覆盖项，改它要等手上的评测都复核完，以免一次评测按旧值下、按新值复核 |
+| `config_overrides` | `{}` | 原样传给 engine 的配置覆盖。`eval_mcts_evals` 是里程碑评测（含复核）时天元每步的评估次数，不设时用 engine 天梯文件里的值（象棋 64）；评测和复核各自读任务里的覆盖项，改它要等手上的评测都复核完，以免一次评测按旧值下、按新值复核。热改 `max_considered_actions`（至少 2）或 `n_evals_fast`（至少 1）要求 `min_client_version ≥ 22` |
 
 常规训练线建好就是 `active`，有节点在线会立刻开始派任务。
 

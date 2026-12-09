@@ -1033,4 +1033,160 @@ describe("tengen/hub control plane, registration modes & distributed scheduler",
     expect((await patchOverrides({ publish_swa_actor: null, swa_scale: null })).status).toBe(200);
     expect(await readOverrides()).toEqual({ n_evals_full: 64 });
   });
+
+  it("validates max_considered_actions and n_evals_fast overrides and gates them on client_version >= 22", async () => {
+    const ctx = createTestEnv();
+    const admin = await ctx.signupAndLogin("admin@tengen.local", { name: "Admin" });
+    const workerKey = ((await (
+      await ctx.request("/api/v1/account/keys", { cookie: admin.cookie, body: { name: "w" } })
+    ).json()) as any).key;
+    const run = ((await (await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "WidthFastRun", game: "xiangqi", arm: "XQ_b6c512" },
+    })).json()) as any).run;
+
+    const patchOverrides = (config_overrides: Record<string, unknown>) =>
+      ctx.request(`/api/v1/admin/runs/${run.id}`, { cookie: admin.cookie, method: "PATCH", body: { config_overrides } });
+    const readOverrides = async () =>
+      JSON.parse((await ctx.env.DB.prepare("SELECT config_overrides_json FROM training_runs WHERE id=?").bind(run.id).first<string>("config_overrides_json"))!);
+
+    for (const bad of [
+      { max_considered_actions: 0 },
+      { max_considered_actions: 1 },
+      { max_considered_actions: -8 },
+      { max_considered_actions: 8.5 },
+      { max_considered_actions: "8" },
+      { max_considered_actions: true },
+      { n_evals_fast: 0 },
+      { n_evals_fast: -1 },
+      { n_evals_fast: 2.5 },
+      { n_evals_fast: "4" },
+      { n_evals_fast: false },
+    ]) {
+      expect((await patchOverrides(bad)).status).toBe(400);
+    }
+
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 21 } });
+    // POST /api/v1/admin/runs validates config_overrides and enforces min_client_version >= 22.
+    expect(
+      (
+        await ctx.request("/api/v1/admin/runs", {
+          cookie: admin.cookie,
+          body: { title: "BadK", game: "xiangqi", arm: "XQ_b6c512", config_overrides: { max_considered_actions: 1 } },
+        })
+      ).status,
+    ).toBe(400);
+    const createNeedV22 = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "CreateFast", game: "xiangqi", arm: "XQ_b6c512", config_overrides: { n_evals_fast: 4 } },
+    });
+    expect(createNeedV22.status).toBe(409);
+    expect(await createNeedV22.json()).toEqual({ error: "client_upgrade_required" });
+
+    const needMin22K = await patchOverrides({ max_considered_actions: 8 });
+    expect(needMin22K.status).toBe(409);
+    expect(await needMin22K.json()).toEqual({ error: "client_upgrade_required" });
+    const needMin22Fast = await patchOverrides({ n_evals_fast: 4 });
+    expect(needMin22Fast.status).toBe(409);
+    expect(await needMin22Fast.json()).toEqual({ error: "client_upgrade_required" });
+
+    const v21Id = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: workerKey, body: { node_name: "learn-v21", machine_fingerprint: "fp-l21", roles: ["learner"], capabilities: { client_version: 21 } },
+    })).json()) as any).node_id;
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 22 } });
+    const v22Id = ((await (await ctx.request("/api/v1/nodes/register", {
+      key: workerKey, body: { node_name: "learn-v22", machine_fingerprint: "fp-l22", roles: ["learner"], capabilities: { client_version: 22 } },
+    })).json()) as any).node_id;
+
+    // Creating a v22 run succeeds once min_client_version >= 22.
+    const createOkV22 = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "CreateFastOk", game: "xiangqi", arm: "XQ_b6c512", config_overrides: { max_considered_actions: 8, n_evals_fast: 4 } },
+    });
+    expect(createOkV22.status).toBe(201);
+    const createdRunId = ((await createOkV22.json()) as any).run.id;
+    await ctx.request(`/api/v1/admin/runs/${createdRunId}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { status: "archived" },
+    });
+
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id='s21', session_node=? WHERE id=?").bind(v21Id, run.id).run();
+    const v21Blocked = await patchOverrides({ max_considered_actions: 8 });
+    expect(v21Blocked.status).toBe(409);
+    expect(await v21Blocked.json()).toEqual({ error: "learner_client_upgrade_required" });
+    expect((await patchOverrides({ n_evals_full: 97 })).status).toBe(200);
+
+    await ctx.env.DB.prepare("UPDATE training_runs SET session_id='s22', session_node=? WHERE id=?").bind(v22Id, run.id).run();
+    expect((await patchOverrides({ max_considered_actions: 8, n_evals_fast: 4 })).status).toBe(200);
+    expect(await readOverrides()).toEqual({ n_evals_full: 97, max_considered_actions: 8, n_evals_fast: 4 });
+
+    // Lowering min_client_version below 22 is blocked while an active/paused run still uses v22 overrides.
+    const downgradeBlocked = await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { min_client_version: 21 },
+    });
+    expect(downgradeBlocked.status).toBe(409);
+    expect(await downgradeBlocked.json()).toEqual({ error: "client_upgrade_required" });
+
+    // Defense-in-depth: even if min_client_version were lowered directly in DB, partial removal leaving n_evals_fast=4 stays blocked,
+    // scheduler skips dispatching the v22 run to a v21 node, and removing both v22 overrides succeeds.
+    await ctx.env.DB.prepare("UPDATE service_settings SET min_client_version = 21 WHERE id = 1").run();
+    const partialDelete = await patchOverrides({ max_considered_actions: null });
+    expect(partialDelete.status).toBe(409);
+    expect(await partialDelete.json()).toEqual({ error: "client_upgrade_required" });
+    const v21Claim = await ctx.request("/api/v1/tasks/lease", {
+      key: workerKey,
+      body: { node_id: v21Id, roles: ["learner"], live_sessions: [], games: ["xiangqi"], driver: "pytorch" },
+    });
+    expect(v21Claim.status).toBe(200);
+    expect(((await v21Claim.json()) as any).lease).toBeNull();
+
+    expect((await patchOverrides({ max_considered_actions: null, n_evals_fast: null })).status).toBe(200);
+    expect(await readOverrides()).toEqual({ n_evals_full: 97 });
+
+    // An in-flight actor lease carrying v22 overrides still blocks lowering min_client_version below 22.
+    await ctx.env.DB.prepare("UPDATE service_settings SET min_client_version = 22 WHERE id = 1").run();
+    const futureIso = new Date(Date.now() + 600_000).toISOString();
+    await ctx.env.DB.prepare(
+      `INSERT INTO task_leases (id, run_id, node_id, user_id, role, status, model_round, payload_json, leased_at, heartbeat_at, expires_at, driver, task_kind)
+       VALUES ('lease_v22_inflight', ?, ?, ?, 'actor', 'leased', 1, ?, ?, ?, ?, 'pytorch', 'self_play_batch')`,
+    ).bind(
+      run.id, v22Id, run.created_by,
+      JSON.stringify({ kind: "self_play_batch", config_overrides: { max_considered_actions: 8, n_evals_fast: 4 } }),
+      new Date().toISOString(), new Date().toISOString(), futureIso,
+    ).run();
+    expect(
+      (await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 21 } })).status,
+    ).toBe(409);
+    await ctx.env.DB.prepare("DELETE FROM task_leases WHERE id = 'lease_v22_inflight'").run();
+
+    // Now lowering min_client_version via API succeeds once no active/paused run, shard, or in-flight lease requires v22.
+    expect(
+      (await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 21 } })).status,
+    ).toBe(200);
+
+    // Import runs with v22 overrides also enforce min_client_version >= 22 on create and client_version >= 22 on leaseImport.
+    const importTotals = { round: 10, total_evals: 1000, total_games: 10, total_rows: 100, total_flops: 1e12, samples_trained: 512 };
+    expect(
+      (await ctx.request("/api/v1/admin/runs", {
+        cookie: admin.cookie,
+        body: { title: "ImportV22Blocked", game: "xiangqi", arm: "XQ_b6c512", config_overrides: { n_evals_fast: 4 }, import: importTotals },
+      })).status,
+    ).toBe(409);
+    await ctx.request("/api/v1/admin/settings", { cookie: admin.cookie, method: "PATCH", body: { min_client_version: 22 } });
+    const impCreated = await ctx.request("/api/v1/admin/runs", {
+      cookie: admin.cookie,
+      body: { title: "ImportV22Ok", game: "xiangqi", arm: "XQ_b6c512", config_overrides: { n_evals_fast: 4 }, import: importTotals },
+    });
+    expect(impCreated.status).toBe(201);
+    const impRunId = ((await impCreated.json()) as any).run.id;
+    await ctx.env.DB.prepare("UPDATE service_settings SET min_client_version = 21 WHERE id = 1").run();
+    const impV21 = await ctx.request("/api/v1/tasks/import", {
+      key: workerKey,
+      body: { node_id: v21Id, run_id: impRunId },
+    });
+    expect(impV21.status).toBe(426);
+  });
 });
