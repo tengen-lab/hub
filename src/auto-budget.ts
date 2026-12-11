@@ -4,9 +4,10 @@ import type { EvalMatch } from "./strength";
 export const GUMBEL_SH_GRID_K16 = [17, 32, 49, 65, 97, 129, 193, 257] as const;
 
 export const DEFAULT_EVALS_FULL = 32;
+export const DEFAULT_EVALS_FAST = 1;
 export const DEFAULT_FULL_SEARCH_PROB = 0.25;
 export const DEFAULT_PROBE_PAIRS = 64;
-export const DEFAULT_CONSECUTIVE_SATURATED_K = 2;
+export const DEFAULT_CONSECUTIVE_SATURATED_K = 3;
 export const DEFAULT_MIN_LONGITUDINAL_GAMES = 16;
 export const DEFAULT_MIN_HORIZONTAL_PAIRS = 16;
 
@@ -51,6 +52,22 @@ export function effectiveEvalsFull(
   return fallback;
 }
 
+/** Parse effective `n_evals_fast` from a run's `config_overrides_json`. */
+export function effectiveEvalsFast(
+  configOverridesJson: string | null | undefined,
+  fallback = DEFAULT_EVALS_FAST,
+): number {
+  if (!configOverridesJson) return fallback;
+  try {
+    const parsed = JSON.parse(configOverridesJson) as Record<string, unknown>;
+    const v = parsed?.n_evals_fast;
+    if (typeof v === "number" && Number.isSafeInteger(v) && v >= 1) return v;
+  } catch {
+    // Malformed JSON falls back to default.
+  }
+  return fallback;
+}
+
 /** Smallest tier on `_GUMBEL_SH_GRID_K16` strictly greater than `curr` and `<= maxEvals`. */
 export function nextBudgetOnGrid(
   curr: number,
@@ -65,10 +82,11 @@ export function nextBudgetOnGrid(
 }
 
 /**
- * Expected `rows_per_eval` multiplier `(old_cost / new_cost)` when `n_evals_full` changes.
+ * Expected `rows_per_eval` multiplier `(old_cost / new_cost)` when `n_evals_full`
+ * or `n_evals_fast` changes.
  *
- * With playout-cap randomization (`p_full = 0.25`, `M_fast = 1`), each full-search
- * root row costs `M_full + (1 - p) / p = M_full + 3` evals on average.
+ * With playout-cap randomization (`p_full = 0.25`), each full-search root row costs
+ * `M_full + ((1 - p) / p) * M_fast = M_full + 3 * M_fast` evals on average.
  * Scaling `node_run_speeds.actor_rows` by this factor updates `evalsPerRow` and
  * `actor_rows_per_sec` instantaneously without waiting ~10 shards for EMA decay.
  */
@@ -76,15 +94,20 @@ export function budgetRowsScaleFactor(
   oldEvalsFull: number,
   newEvalsFull: number,
   fullSearchProb = DEFAULT_FULL_SEARCH_PROB,
+  oldEvalsFast = DEFAULT_EVALS_FAST,
+  newEvalsFast = DEFAULT_EVALS_FAST,
 ): number {
   if (oldEvalsFull <= 0 || newEvalsFull <= 0) {
     throw new Error(`Invalid budgets: ${oldEvalsFull} -> ${newEvalsFull}`);
   }
+  if (!Number.isFinite(oldEvalsFast) || !Number.isFinite(newEvalsFast) || oldEvalsFast < 1 || newEvalsFast < 1) {
+    throw new Error(`Invalid fast budgets: ${oldEvalsFast} -> ${newEvalsFast}`);
+  }
   if (!(fullSearchProb > 0 && fullSearchProb <= 1)) {
     throw new Error(`Invalid fullSearchProb: ${fullSearchProb}`);
   }
-  const fastOverhead = (1 - fullSearchProb) / fullSearchProb;
-  return (oldEvalsFull + fastOverhead) / (newEvalsFull + fastOverhead);
+  const fastRatio = (1 - fullSearchProb) / fullSearchProb;
+  return (oldEvalsFull + fastRatio * oldEvalsFast) / (newEvalsFull + fastRatio * newEvalsFast);
 }
 
 /** One-sided 95% Wilson lower confidence bound (matches engine `wilson_one_sided_lcb`). */
@@ -110,6 +133,7 @@ export interface LongitudinalSaturationResult {
   consecutiveSaturated: number;
   evaluatedMilestones: number[];
   recentLcb95: number[];
+  pooledLcb95: number;
   reason: string;
 }
 
@@ -138,7 +162,9 @@ export function summarizeInternalMilestone(
 /**
  * Gate 1 (Longitudinal saturation): true iff the latest `consecutiveK` completed
  * milestones in the current budget era ALL have enough internal predecessor games
- * (`>= minGames`) and fail to beat predecessors at 95% confidence (`LCB95 <= 0.50`).
+ * (`>= minGames`), EACH fails to beat predecessors at 95% confidence (`LCB95 <= 0.50`),
+ * AND their pooled sufficient-statistic one-sided 95% Wilson LCB across those `K`
+ * milestones ALSO satisfies `pooledLcb95 <= 0.50`.
  * Milestones without internal matches (passed with `games: 0`) break the streak
  * instead of being skipped across gaps.
  */
@@ -159,6 +185,7 @@ export function checkLongitudinalSaturation(
           ? (m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games))
           : 1,
       ),
+      pooledLcb95: 1,
       reason: `insufficient_milestones(${ordered.length}<${consecutiveK})`,
     };
   }
@@ -174,6 +201,7 @@ export function checkLongitudinalSaturation(
           ? (m.lcb95 != null ? m.lcb95 : wilsonOneSidedLcb95(m.score * m.games, m.games))
           : 1,
       ),
+      pooledLcb95: 1,
       reason: "incomplete_internal_streak",
     };
   }
@@ -186,13 +214,21 @@ export function checkLongitudinalSaturation(
     if (lcbs[i] <= 0.5) consec++;
     else break;
   }
-  const saturated = consec >= consecutiveK;
+  let totalPoints = 0;
+  let totalGames = 0;
+  for (const m of tail) {
+    totalPoints += m.score * m.games;
+    totalGames += m.games;
+  }
+  const pooledLcb95 = wilsonOneSidedLcb95(totalPoints, totalGames);
+  const saturated = consec >= consecutiveK && pooledLcb95 <= 0.5;
   return {
     saturated,
     consecutiveSaturated: consec,
     evaluatedMilestones: tail.map((m) => m.milestone),
     recentLcb95: lcbs,
-    reason: saturated ? "saturated" : "still_improving",
+    pooledLcb95,
+    reason: saturated ? "saturated" : consec >= consecutiveK ? "pooled_still_improving" : "still_improving",
   };
 }
 
