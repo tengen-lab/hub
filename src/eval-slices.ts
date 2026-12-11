@@ -112,11 +112,56 @@ export async function maybeBudgetProbeStatement(
   samples.push(curSample);
   samples.sort((a, b) => a.milestone - b.milestone);
 
+  const latestCandidateMilestone = samples.at(-1)!.milestone;
+  let gateSamples = samples;
+  if (eraStart > 0) {
+    // Causal replay-window turnover guard: after a budget change, wait until cumulative
+    // new rows added since `budget_changed_round` cover at least one full replay window
+    // before a milestone can count toward Gate 1 saturation.
+    const [rwRow, roundRows] = await Promise.all([
+      db
+        .prepare(
+          `SELECT CAST(json_extract(telemetry_json, '$.learning.replay_window') AS REAL) AS replay_window
+           FROM round_metrics
+           WHERE run_id = ?1 AND round <= ?2
+             AND json_extract(telemetry_json, '$.learning.replay_window') IS NOT NULL
+           ORDER BY round DESC LIMIT 1`,
+        )
+        .bind(run.id, latestCandidateMilestone)
+        .first<{ replay_window: number | null }>(),
+      db
+        .prepare(
+          `SELECT round, rows_added
+           FROM round_metrics
+           WHERE run_id = ?1 AND round > ?2 AND round <= ?3
+           ORDER BY round ASC`,
+        )
+        .bind(run.id, eraStart, latestCandidateMilestone)
+        .all<{ round: number; rows_added: number | null }>(),
+    ]);
+    const replayWindow = Number(rwRow?.replay_window ?? 0);
+    if (Number.isFinite(replayWindow) && replayWindow > 0) {
+      let rIdx = 0;
+      let cumRows = 0;
+      const metrics = roundRows.results;
+      gateSamples = [];
+      for (const s of samples) {
+        while (rIdx < metrics.length && metrics[rIdx].round <= s.milestone) {
+          cumRows += Math.max(0, Number(metrics[rIdx].rows_added ?? 0));
+          rIdx++;
+        }
+        if (cumRows >= replayWindow) {
+          gateSamples.push(s);
+        }
+      }
+    }
+  }
+
   const consecutiveK = run.auto_budget_consecutive_k ?? DEFAULT_CONSECUTIVE_SATURATED_K;
-  const sat = checkLongitudinalSaturation(samples, consecutiveK);
+  const sat = checkLongitudinalSaturation(gateSamples, consecutiveK);
   if (!sat.saturated) return null;
 
-  const latestMilestone = samples.at(-1)!.milestone;
+  const latestMilestone = gateSamples.at(-1)!.milestone;
   const latestRow = latestMilestone === milestone ? null : priorRows.find((r) => r.milestone === latestMilestone) ?? null;
   const targetKey = latestRow ? latestRow.checkpoint_key : checkpointKey;
   const targetSha256 = latestRow ? latestRow.checkpoint_sha256 : checkpointSha256;

@@ -14,9 +14,11 @@ import {
 } from "./timing";
 import { pendingSupply, runSupply } from "./supply";
 import {
+  DEFAULT_FULL_SEARCH_PROB,
   DEFAULT_MAX_EVALS,
   Z95_ONE_SIDED,
   budgetRowsScaleFactor,
+  effectiveEvalsFast,
   effectiveEvalsFull,
   shouldPromoteHorizontal,
   supportsBudgetProbe,
@@ -1185,7 +1187,13 @@ export async function leaseNextTask(
           : kind === "learn_round"
             ? { config_overrides: overrides, samples_per_round: run.samples_per_round, reuse: run.reuse }
             : kind === "eval_budget_probe"
-              ? { probe_id: payload.probe_id, from_evals: payload.from_evals, to_evals: payload.to_evals, pairs: payload.pairs }
+              ? {
+                  config_overrides: overrides,
+                  probe_id: payload.probe_id,
+                  from_evals: payload.from_evals,
+                  to_evals: payload.to_evals,
+                  pairs: payload.pairs,
+                }
               : {}),
         report_download: payload.report_download && { sha256: payload.report_download.sha256, size_bytes: payload.report_download.size_bytes },
       };
@@ -3089,7 +3097,8 @@ export async function completeLease(
     ];
     if (wantsPromote) {
       const patchJson = JSON.stringify({ n_evals_full: toEvals });
-      const scale = budgetRowsScaleFactor(fromEvals, toEvals);
+      const currFast = effectiveEvalsFast(run.config_overrides_json);
+      const scale = budgetRowsScaleFactor(fromEvals, toEvals, DEFAULT_FULL_SEARCH_PROB, currFast, currFast);
       const pct = (score * 100).toFixed(1);
       const lcbPct = ((authoritativePairedLcb ?? 0) * 100).toFixed(1);
       stmts.push(

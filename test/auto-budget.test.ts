@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_CONSECUTIVE_SATURATED_K,
   budgetRowsScaleFactor,
   checkLongitudinalSaturation,
   defaultProbePairs,
+  effectiveEvalsFast,
   effectiveEvalsFull,
   GUMBEL_SH_GRID_K16,
   nextBudgetOnGrid,
@@ -10,6 +12,7 @@ import {
   summarizeInternalMilestone,
   wilsonOneSidedLcb95,
 } from "../src/auto-budget";
+import { maybeBudgetProbeStatement } from "../src/eval-slices";
 import { planEvaluation, type ClusterNode, type GpuSpeedPriors } from "../src/planner";
 import { upload } from "./helpers";
 import { complete, learnRound, lease, playShard, setup } from "./training";
@@ -29,7 +32,14 @@ describe("auto-budget pure logic", () => {
     expect(effectiveEvalsFull(null)).toBe(32);
     expect(effectiveEvalsFull("{}")).toBe(32);
     expect(effectiveEvalsFull('{"n_evals_full":65}')).toBe(65);
+    expect(effectiveEvalsFast(null)).toBe(1);
+    expect(effectiveEvalsFast("{}")).toBe(1);
+    expect(effectiveEvalsFast('{"n_evals_fast":4}')).toBe(4);
     expect(budgetRowsScaleFactor(32, 65)).toBeCloseTo(35 / 68, 9);
+    expect(budgetRowsScaleFactor(129, 129, 0.25, 1, 4)).toBeCloseTo(132 / 141, 9);
+    expect(budgetRowsScaleFactor(129, 193, 0.25, 4, 4)).toBeCloseTo(141 / 205, 9);
+    expect(() => budgetRowsScaleFactor(129, 129, 0.25, 0, 1)).toThrow();
+    expect(DEFAULT_CONSECUTIVE_SATURATED_K).toBe(3);
     expect(defaultProbePairs("go9")).toBe(50);
     expect(defaultProbePairs("gomoku15_multirule")).toBe(60);
     expect(defaultProbePairs("xiangqi")).toBe(64);
@@ -83,6 +93,42 @@ describe("auto-budget pure logic", () => {
         2,
       ).saturated,
     ).toBe(false);
+  });
+
+  it("gates longitudinal saturation on pooled K=3 Wilson LCB95 <= 0.50", () => {
+    // Three consecutive milestones at 54.0% (160g each): each individual Wilson LCB95 is 0.474 <= 0.50,
+    // but pooled over 480 games Wilson LCB95 = 0.5024 > 0.50 -> still improving, NOT saturated.
+    const slowClimb = [
+      { milestone: 5696, games: 160, score: 0.54 },
+      { milestone: 5728, games: 160, score: 0.54 },
+      { milestone: 5760, games: 160, score: 0.54 },
+    ];
+    const pooledHold = checkLongitudinalSaturation(slowClimb);
+    expect(pooledHold.saturated).toBe(false);
+    expect(pooledHold.consecutiveSaturated).toBe(3);
+    expect(pooledHold.pooledLcb95).toBeGreaterThan(0.5);
+    expect(pooledHold.reason).toBe("pooled_still_improving");
+
+    // Actual XQ_b6c512 Dec 10 sequence around r5696..r5760 must NOT falsely trigger under pooled K=3.
+    const dec10 = [
+      { milestone: 5664, games: 160, score: 0.56875 },
+      { milestone: 5696, games: 160, score: 0.534375 },
+      { milestone: 5728, games: 160, score: 0.55625 },
+      { milestone: 5760, games: 160, score: 0.53125 },
+    ];
+    expect(checkLongitudinalSaturation(dec10).saturated).toBe(false);
+    expect(checkLongitudinalSaturation(dec10).pooledLcb95).toBeGreaterThan(0.5);
+
+    // Genuine plateau (e.g., XQ_b6c512 r4384 / r4448 / r5152 style ~50-52% over 3 milestones): triggers cleanly.
+    const plateau = [
+      { milestone: 5088, games: 160, score: 0.51875 },
+      { milestone: 5120, games: 160, score: 0.50625 },
+      { milestone: 5152, games: 160, score: 0.525 },
+    ];
+    const sat = checkLongitudinalSaturation(plateau);
+    expect(sat.saturated).toBe(true);
+    expect(sat.pooledLcb95).toBeLessThanOrEqual(0.5);
+    expect(sat.reason).toBe("saturated");
   });
 
   it("gates horizontal promotion strictly on paired LCB95 > 0.50", () => {
@@ -986,5 +1032,174 @@ describe("unified budget probe planner and priority scheduling", () => {
 
     const agedLease = await leaseRoles(expensiveEv, ["actor", "evaluator"]);
     expect(agedLease?.payload.kind).toBe("eval_budget_probe");
+  });
+
+  it("gates Gate 1 on causal replay-window turnover and rescales actor_rows on n_evals_fast without cancelling probes", async () => {
+    const s = await setup({ milestone_interval: 16 });
+    const { ctx, admin, run, learner } = s;
+    const db = ctx.env.DB;
+    await db
+      .prepare(`UPDATE worker_nodes SET capabilities_json = json_set(capabilities_json, '$.client_version', 22) WHERE id = ?`)
+      .bind(learner.nodeId)
+      .run();
+    const actor = await s.node("actor-fast", ["actor"], [], undefined, undefined, undefined, { client_version: 22 });
+    const ev = await s.node("ev-fast", ["evaluator"], [], undefined, undefined, undefined, {
+      client_version: 22,
+      budget_probe: true,
+    });
+    await learnRound(ctx, learner);
+    const up = await db
+      .prepare("SELECT id, sha256, size_bytes FROM uploads WHERE run_id = ? AND kind = 'actor_model' AND status = 'committed' LIMIT 1")
+      .bind(run.id)
+      .first<{ id: string; sha256: string; size_bytes: number }>();
+
+    // Set run to M=129, K=8, auto_scale_budget=1, K=2 for compact turnover test.
+    await ctx.request("/api/v1/admin/settings", {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { min_client_version: 22 },
+    });
+    await db.prepare("UPDATE training_runs SET current_round = 100 WHERE id = ?").bind(run.id).run();
+    const initPatch = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: {
+        config_overrides: { n_evals_full: 129, max_considered_actions: 8 },
+        auto_scale_budget: true,
+        auto_budget_consecutive_k: 2,
+      },
+    });
+    expect(initPatch.status).toBe(200);
+
+    // Seed actor speed + a pending probe; verify n_evals_fast 1 -> 4 rescales actor_rows by 132/141
+    // WITHOUT cancelling the pending probe, and that leased probe carries config_overrides in task_leases.
+    await db
+      .prepare(
+        `INSERT INTO node_run_speeds (run_id, node_id, actor_seconds, actor_play_seconds, actor_evals, actor_rows)
+         VALUES (?, ?, 100, 90, 1320000, 10000)`,
+      )
+      .bind(run.id, actor.nodeId)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO budget_probes (run_id, epoch, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, from_evals, to_evals, pairs, created_at)
+         VALUES (?, 0, 116, ?, ?, ?, 129, 193, 64, ?)`,
+      )
+      .bind(run.id, up!.id, up!.sha256, up!.size_bytes, new Date().toISOString())
+      .run();
+
+    const fastPatch = await ctx.request(`/api/v1/admin/runs/${run.id}`, {
+      cookie: admin.cookie,
+      method: "PATCH",
+      body: { config_overrides: { n_evals_fast: 4 } },
+    });
+    expect(fastPatch.status).toBe(200);
+
+    const speedAfterFast = await db
+      .prepare("SELECT actor_rows FROM node_run_speeds WHERE run_id = ? AND node_id = ?")
+      .bind(run.id, actor.nodeId)
+      .first<{ actor_rows: number }>();
+    expect(speedAfterFast?.actor_rows).toBeCloseTo(10000 * (132 / 141), 3);
+
+    const probeAfterFast = await db
+      .prepare("SELECT status FROM budget_probes WHERE run_id = ? AND milestone = 116")
+      .bind(run.id)
+      .first<{ status: string }>();
+    expect(probeAfterFast?.status).toBe("pending");
+
+    const probeLease = await lease(ctx, ev, "evaluator");
+    expect(probeLease?.payload.kind).toBe("eval_budget_probe");
+    expect(probeLease?.payload.config_overrides).toMatchObject({
+      n_evals_full: 129,
+      n_evals_fast: 4,
+      max_considered_actions: 8,
+    });
+    const storedLease = await db
+      .prepare("SELECT payload_json FROM task_leases WHERE id = ?")
+      .bind(probeLease!.lease_id)
+      .first<{ payload_json: string }>();
+    expect(JSON.parse(storedLease!.payload_json).config_overrides).toMatchObject({
+      n_evals_full: 129,
+      n_evals_fast: 4,
+      max_considered_actions: 8,
+    });
+    // Cancel probe & lease so we can test Gate 1 turnover cleanly.
+    await db.prepare("UPDATE task_leases SET status = 'cancelled' WHERE id = ?").bind(probeLease!.lease_id).run();
+    await db.prepare("UPDATE budget_probes SET status = 'failed', reason = 'test_cleanup' WHERE run_id = ?").bind(run.id).run();
+
+    // Seed round_metrics with replay_window = 100000 after budget_changed_round = 100.
+    // r116 has 40k cumulative rows (< 100k), r132 has 80k (< 100k), r148 has 120k (>= 100k), r164 has 160k (>= 100k).
+    const rwTelemetry = JSON.stringify({ learning: { replay_window: 100000 } });
+    for (const [r, added] of [
+      [116, 40000],
+      [132, 40000],
+      [148, 40000],
+      [164, 40000],
+    ]) {
+      await db
+        .prepare(
+          `INSERT INTO round_metrics (
+             run_id, round, evals_added, total_evals, games_added, rows_added,
+             flops_added, total_flops, loss_total, loss_policy, loss_value, wall_sec,
+             shards_ingested, created_at, telemetry_json
+           )
+           VALUES (?, ?, 100000, 100000, 100, ?, 1e12, 1e12, 1.0, 0.5, 0.5, 10.0, 1, ?, ?)`,
+        )
+        .bind(run.id, r, added, new Date().toISOString(), rwTelemetry)
+        .run();
+    }
+    const satMatches = [
+      {
+        kind: "internal" as const,
+        anchor: "r100",
+        our_budget: 129,
+        anchor_budget: 129,
+        rule: "standard",
+        opponent_milestone: 100,
+        games: 160,
+        wins: 72,
+        draws: 0,
+        losses: 88,
+        score: 0.45,
+      },
+    ];
+    const satMatchesJson = JSON.stringify(satMatches);
+    const runRow = (await db.prepare("SELECT * FROM training_runs WHERE id = ?").bind(run.id).first()) as any;
+    const nowIso = new Date().toISOString();
+
+    // Completed r116 and r132 are both saturated, but eraRows (80k) < replay_window (100k) -> blocked!
+    await db
+      .prepare(
+        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, matches_json, completed_at, created_at)
+         VALUES (?, 116, ?, ?, ?, 'completed', ?, ?, ?)`,
+      )
+      .bind(run.id, up!.id, up!.sha256, up!.size_bytes, satMatchesJson, nowIso, nowIso)
+      .run();
+    expect(
+      await maybeBudgetProbeStatement(db, runRow, 132, up!.id, up!.sha256, up!.size_bytes, satMatches, nowIso),
+    ).toBeNull();
+
+    // Mark r132 completed; r148 reaches 120k >= 100k, but only 1 post-turnover milestone so far (< K=2) -> blocked!
+    await db
+      .prepare(
+        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, matches_json, completed_at, created_at)
+         VALUES (?, 132, ?, ?, ?, 'completed', ?, ?, ?)`,
+      )
+      .bind(run.id, up!.id, up!.sha256, up!.size_bytes, satMatchesJson, nowIso, nowIso)
+      .run();
+    expect(
+      await maybeBudgetProbeStatement(db, runRow, 148, up!.id, up!.sha256, up!.size_bytes, satMatches, nowIso),
+    ).toBeNull();
+
+    // Mark r148 completed; r164 is the 2nd post-turnover saturated milestone -> enqueues probe!
+    await db
+      .prepare(
+        `INSERT INTO eval_results (run_id, milestone, checkpoint_key, checkpoint_sha256, checkpoint_size, status, matches_json, completed_at, created_at)
+         VALUES (?, 148, ?, ?, ?, 'completed', ?, ?, ?)`,
+      )
+      .bind(run.id, up!.id, up!.sha256, up!.size_bytes, satMatchesJson, nowIso, nowIso)
+      .run();
+    const stmt = await maybeBudgetProbeStatement(db, runRow, 164, up!.id, up!.sha256, up!.size_bytes, satMatches, nowIso);
+    expect(stmt).not.toBeNull();
   });
 });
